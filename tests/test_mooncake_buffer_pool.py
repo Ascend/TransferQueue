@@ -544,21 +544,26 @@ def test_public_put_get_and_overwrite_mixed_values(store, monkeypatch):
     values = [matrix, {"step": 1, "labels": ["a", "b"]}, torch.tensor(17), torch.arange(5, dtype=torch.int16), b"v1"]
     shapes = [tuple(matrix.shape), None, (), (5,), None]
     dtypes = [torch.float32, None, torch.int64, torch.int16, None]
+    pack_into = mcc.serial_utils.pack_into
+    packed_ptrs = []
 
+    def record_destination(target, items):
+        packed_ptrs.append(ctypes.addressof(ctypes.c_ubyte.from_buffer(target)))
+        pack_into(target, items)
+
+    monkeypatch.setattr(mcc.serial_utils, "pack_into", record_destination)
     meta = client.put(keys, values)
 
     assert meta[0] is None and meta[2:4] == [None, None]
     for index in [1, 4]:
         assert meta[index] == {"packed_size": len(store.objects[keys[index]])}
+    assert not store.registered
     for batch_keys, ptrs, sizes in store.put_calls:
         if "metadata" in batch_keys:
             assert batch_keys == ["metadata", "payload"]
-            assert ptrs[1] == ptrs[0] + sizes[0]
-            assert store.registered == [(ptrs[0], sum(sizes))]
-            assert store.unregistered == [ptrs[0]]
-        else:
-            for ptr, size in zip(ptrs, sizes, strict=True):
-                assert pool.arena.data_ptr() <= ptr < ptr + size <= pool.arena.data_ptr() + pool.capacity
+            assert ptrs == packed_ptrs
+        for ptr, size in zip(ptrs, sizes, strict=True):
+            assert pool.arena.data_ptr() <= ptr < ptr + size <= pool.arena.data_ptr() + pool.capacity
 
     first = client.get(keys, shapes, dtypes, meta)
     for index in [0, 2, 3]:
@@ -693,3 +698,44 @@ class TestPutBufferPoolGuards:
         assert store.unregistered == [batch.data_ptr()]
         for key, row in zip(keys, batch, strict=True):
             assert store.objects[key] == row.numpy().tobytes()
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["registered", "pooled"])
+def test_failed_put_bytes_releases_source_views_and_lease(store, monkeypatch, pooled):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=pooled)
+    source = bytearray(b"payload")
+    monkeypatch.setattr(mcc.serial_utils, "encode", lambda value: [memoryview(value)])
+    store.transfer_error = RuntimeError("transport is down")
+
+    with pytest.raises(RuntimeError) as exc:
+        client.put(["key"], [source])
+
+    assert exc.value is store.transfer_error
+    assert pool.returned == len(pool.acquired) == int(pooled)
+    # Resizing the source catches any encoded view still owned by the
+    # traceback, even though the caller already received the transfer error.
+    source.clear()
+
+
+def test_put_bytes_over_one_share_registers_the_whole_batch_once(store, monkeypatch):
+    # Each value fits in a share on its own; together they do not, so nothing is leased.
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
+    keys = ["a", "b"]
+    client.put(keys, ["a" * 300, "b" * 300])
+
+    [(sent_keys, ptrs, sizes)] = store.put_calls
+    assert sent_keys == keys
+    assert not pool.acquired
+    assert store.registered == [(ptrs[0], sum(sizes))]
+
+
+def test_put_bytes_releases_pooled_buffer_when_packing_fails(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
+    # The first value fits in its slot. The second reaches pack_into's size check
+    # after the worker has written the first value into the leased buffer.
+    monkeypatch.setattr(mcc.serial_utils, "calc_packed_size", lambda _: 64)
+    with pytest.raises(ValueError, match="target buffer"):
+        client.put(["small", "large"], ["x", "y" * 128])
+
+    assert not store.put_calls
+    assert pool.returned == len(pool.acquired) == 1

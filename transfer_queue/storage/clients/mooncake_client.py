@@ -15,7 +15,7 @@
 
 import time
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from typing import Any, cast
+from typing import Any
 
 import torch
 from torch import Tensor
@@ -77,7 +77,6 @@ except ImportError:
 
 BATCH_SIZE_LIMIT: int = 400
 MAX_BATCH_WORKER_THREADS = 4
-MAX_SERIAL_WORKER_THREADS = 4
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 1.0
 
@@ -444,26 +443,52 @@ class MooncakeStoreClient(StorageKVClient):
         return []
 
     def _put_bytes_thread_worker(self, batch_keys: list[str], batch_values: list[Any]) -> list[int]:
-        """Worker thread for putting batch of non-tensors to MooncakeStore."""
+        """Worker thread for putting batch of non-tensors to MooncakeStore.
 
-        def alloc(sizes: list[int]) -> list[Tensor]:
-            # `batch_packed_sizes` are byte counts. With torch.uint8 (1 byte/element),
+        A batch that fits in one worker's pool share is packed straight into a leased buffer.
+        A larger batch, or one the pool cannot serve, is packed into one region registered once.
+        """
+        batch_items = [serial_utils.encode(value) for value in batch_values]
+        batch_sizes = [serial_utils.calc_packed_size(items) for items in batch_items]
+        offsets, total = _aligned_offsets(batch_sizes)
+        lease = (
+            self._acquire_buffer(total)
+            if self.use_put_buffer_pool and self._buffer_pool is not None and total <= self._pool_share_bytes
+            else None
+        )
+        if lease is None:
+            # `batch_sizes` are byte counts. With torch.uint8 (1 byte/element),
             # a 1-D shape of (N,) corresponds to exactly N bytes. We use
             # `allocate_empty_tensors` to get N uint8 views over a single contiguous,
             # register-able region. These are plain byte buffers, not real tensors;
             # consumers apply the actual dtype/shape interpretation when unpacking.
-            dtypes = [torch.uint8] * len(sizes)
-            shapes = [(s,) for s in sizes]
-            buffers, _, _, _ = allocate_empty_tensors(dtypes, shapes)
-            return buffers
+            dtypes = [torch.uint8] * len(batch_sizes)
+            shapes = [(s,) for s in batch_sizes]
+            buffers, batch_ptrs, _, _ = allocate_empty_tensors(dtypes, shapes)
+            for buf, items in zip(buffers, batch_items, strict=True):
+                with buf.numpy().data as view:
+                    serial_utils.pack_into(view, items)
+            del batch_items, items
+            self._write_from_registered_tensors(batch_keys, batch_ptrs, batch_sizes)
+            return batch_sizes
 
-        buffers, batch_sizes = serial_utils.batch_encode_into(
-            batch_values, alloc, num_workers=MAX_SERIAL_WORKER_THREADS
-        )
-        batch_ptrs = [cast(Tensor, b).data_ptr() for b in buffers]
-
-        self._write_from_registered_tensors(batch_keys, batch_ptrs, batch_sizes)
-
+        # Pack directly on this batch worker with per-item `with` views: avoids nested thread-pool
+        # GIL contention, keeps live GC-tracked memoryviews O(1), and guarantees release on error.
+        try:
+            with memoryview(lease.buffer) as region:
+                for off, size, items in zip(offsets, batch_sizes, batch_items, strict=True):
+                    with region[off : off + size] as view:
+                        serial_utils.pack_into(view, items)
+            del batch_items, items
+            batch_ptrs = [lease.ptr + off for off in offsets]
+            self._batch_upsert_with_retry(batch_keys, batch_ptrs, batch_sizes)
+        except Exception:
+            try:
+                lease.release()
+            except Exception as release_error:
+                logger.warning(f"Returning the pooled send buffer failed: {release_error}")
+            raise
+        lease.release()
         return batch_sizes
 
     def get(
