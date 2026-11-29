@@ -31,6 +31,8 @@ from omegaconf import OmegaConf
 from tensordict import NonTensorStack, TensorDict
 
 import transfer_queue as tq
+from transfer_queue.controller import PUBLIC_PARTITION
+from transfer_queue.metadata import BatchMeta
 
 
 class TQAPIWrapper:
@@ -179,6 +181,17 @@ def assert_tensor_equal(tensor_a, tensor_b, msg=""):
             assert torch.equal(t1, t2), f"{msg} Tensors are not equal: {tensor_a} vs {tensor_b}"
     else:
         assert torch.equal(tensor_a, tensor_b), f"{msg} Tensors are not equal: {tensor_a} vs {tensor_b}"
+
+
+def assert_payload_removed(client, metadata, backend_name):
+    # Check each field separately so a missing field cannot hide another field's leaked payload.
+    for field in metadata.field_names:
+        selected = metadata.select_fields([field])
+        if backend_name == "Yuanrong":
+            assert all(value is None for value in client.get_data(selected)[field])
+        else:
+            with pytest.raises((KeyError, RuntimeError)):
+                client.get_data(selected)
 
 
 def assert_tensor_close(tensor_a, tensor_b, rtol=1e-5, atol=1e-8, msg=""):
@@ -1153,8 +1166,9 @@ class TestKVClearE2E:
         reused = tq_api.kv_batch_get(keys=keys[0], partition_id=partition_id)
         assert_tensor_equal(reused["tokens"][0], torch.tensor([2, 3]))
 
-    def test_kv_clear_rows_without_common_fields(self, tq_api):
-        partition_id = "test_partition"
+    @pytest.mark.parametrize("clear_method", ["keys", "samples", "partition", "unlinked_public"])
+    def test_clear_rows_without_common_fields(self, tq_api, backend_name, clear_method):
+        partition_id = PUBLIC_PARTITION if clear_method == "unlinked_public" else "test_partition"
         tq_api.kv_put(key="prompt", partition_id=partition_id, tag={"status": "finished"})
         tq_api.kv_put(key="tokens", partition_id=partition_id, fields={"tokens": torch.tensor([2, 3])})
         tq_api.kv_put(key="score", partition_id=partition_id, fields={"score": torch.tensor([1.0])})
@@ -1164,14 +1178,62 @@ class TestKVClearE2E:
         assert_tensor_equal(client.get_data(stored[0])["tokens"][0], torch.tensor([2, 3]))
         assert_tensor_equal(client.get_data(stored[1])["score"][0], torch.tensor([1.0]))
 
-        tq_api.kv_clear(keys=["prompt", "tokens", "score"], partition_id=partition_id)
+        tq_api.kv_put(key="keep", partition_id="other_partition", fields={"score": torch.tensor([2.0])})
+        keys = ["prompt", "tokens", "score"]
+        if clear_method == "keys":
+            tq_api.kv_clear(keys=keys, partition_id=partition_id)
+        elif clear_method == "unlinked_public":
+            assert tq_api.kv_clear_unlinked_public(stale_keys=keys) == sorted(keys)
+        elif clear_method == "samples":
+            metadata = client.kv_retrieve_meta(keys, partition_id)
+            if tq_api.use_async:
+                asyncio.run(client.async_clear_samples(metadata))
+            else:
+                client.clear_samples(metadata)
+        elif tq_api.use_async:
+            asyncio.run(client.async_clear_partition(partition_id))
+        else:
+            client.clear_partition(partition_id)
 
-        assert tq_api.kv_list(partition_id=partition_id)[partition_id] == {}
+        assert tq_api.kv_list().get(partition_id, {}) == {}
+        kept = tq_api.kv_batch_get(keys="keep", partition_id="other_partition")
+        assert_tensor_equal(kept["score"][0], torch.tensor([2.0]))
         # Retained metadata bypasses the controller, so removing a key's metadata
         # cannot hide payloads left behind by a partial clear.
         for metadata in stored:
-            with pytest.raises((KeyError, RuntimeError)):
-                client.get_data(metadata)
+            assert_payload_removed(client, metadata, backend_name)
+
+    def test_clear_samples_with_partial_fields_across_partitions(self, tq_api, backend_name):
+        client = tq.get_client()
+        stored = []
+        for partition_id, score in [("train", torch.tensor([1])), ("eval", torch.tensor([0.5, 0.7]))]:
+            tq_api.kv_put(
+                key="sample", partition_id=partition_id, fields={"tokens": torch.tensor([2, 3]), "score": score}
+            )
+            tq_api.kv_put(key="keep", partition_id=partition_id, fields={"tokens": torch.tensor([4, 5])})
+            stored.append(client.kv_retrieve_meta(["sample"], partition_id))
+
+        partial = BatchMeta.concat([metadata.select_fields(["tokens"]) for metadata in stored])
+        if tq_api.use_async:
+            asyncio.run(client.async_clear_samples(partial))
+        else:
+            client.clear_samples(partial)
+
+        for metadata in stored:
+            partition_id = metadata.partition_ids[0]
+            assert tq_api.kv_list(partition_id=partition_id)[partition_id] == {"keep": {}}
+            kept = tq_api.kv_batch_get(keys="keep", partition_id=partition_id)
+            assert_tensor_equal(kept["tokens"][0], torch.tensor([4, 5]))
+            assert_payload_removed(client, metadata, backend_name)
+
+    def test_clear_partition_without_payload(self, tq_api):
+        tq_api.kv_put(key="prompt", partition_id="tags", tag={"status": "finished"})
+        client = tq.get_client()
+        if tq_api.use_async:
+            asyncio.run(client.async_clear_partition("tags"))
+        else:
+            client.clear_partition("tags")
+        assert "tags" not in tq_api.kv_list()
 
     def test_kv_clear_single_key(self, controller, tq_api):
         """Test clearing a single key."""

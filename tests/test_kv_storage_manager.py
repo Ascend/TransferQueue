@@ -497,6 +497,9 @@ def test_clear_data_with_fields_deletes_only_those_keys(test_data_for_put_data):
     asyncio.run(manager.clear_data(metadata, fields=["missing"]))
     mock_storage_client.clear.assert_not_called()
 
+    with pytest.raises(RuntimeError, match="field_names"):
+        asyncio.run(manager.clear_data(metadata.select_fields(["missing"])))
+
 
 @patch.object(KVStorageManager, "_connect_to_controller", lambda self: None)
 def test_put_data_custom_backend_meta_length_mismatch_raises_error(test_data_for_put_data):

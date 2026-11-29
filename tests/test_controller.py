@@ -695,6 +695,30 @@ class TestTransferQueueController:
         ray.get(tq_controller.clear_partition.remote(partition_id))
         print("✓ mark_clearing three-step clear protocol correct")
 
+    def test_mark_clearing_includes_unfinalized_fields(self, ray_setup):
+        controller = TransferQueueController.remote()
+        metadata = ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train", create=True))
+        index = metadata.global_indexes[0]
+        assert ray.get(
+            controller.update_production_status.remote(
+                partition_id="train",
+                global_indexes=[index],
+                field_schema={"tokens": {"dtype": "torch.int64", "shape": (2,)}},
+                custom_backend_meta={index: {"tokens": "stored_value"}},
+                ready=False,
+            )
+        )
+        assert ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train")).field_names == []
+
+        [clearing] = ray.get(controller.mark_clearing.remote(metadata.global_indexes, metadata.partition_ids))
+
+        assert clearing.global_indexes == metadata.global_indexes
+        assert clearing.field_names == ["tokens"]
+        assert clearing._custom_backend_meta == [{"tokens": "stored_value"}, {}]
+        assert not clearing.production_status.any()
+        ray.get(controller.clear_meta.remote(clearing.global_indexes, clearing.partition_ids))
+        assert ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train")).size == 0
+
     def test_controller_mark_clearing_idempotent(self, ray_setup):
         """Test mark_clearing is idempotent and handles edge cases gracefully."""
         gbs = 4

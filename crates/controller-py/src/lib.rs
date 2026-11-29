@@ -69,14 +69,16 @@ impl ControllerEngine {
             .map_err(runtime_err)
     }
 
-    fn mark_clearing(
+    fn mark_clearing<'py>(
         &self,
-        py: Python<'_>,
+        py: Python<'py>,
         global_indexes: Vec<u64>,
         partition_ids: Vec<String>,
-    ) -> PyResult<()> {
-        py.detach(|| self.engine.mark_clearing(&global_indexes, &partition_ids))
-            .map_err(runtime_err)
+    ) -> PyResult<Bound<'py, PyBytes>> {
+        let metadata = py
+            .detach(|| self.engine.mark_clearing(&global_indexes, &partition_ids))
+            .map_err(runtime_err)?;
+        Ok(PyBytes::new(py, &metadata))
     }
 
     fn clear_meta(

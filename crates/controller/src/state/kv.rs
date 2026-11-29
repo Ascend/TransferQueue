@@ -72,7 +72,6 @@ impl ControllerState {
         name: &str,
         keys: &[&str],
         create: bool,
-        for_clear: bool,
     ) -> StateResult<BatchMeta> {
         if create {
             if name == PUBLIC_PARTITION
@@ -90,16 +89,7 @@ impl ControllerState {
             return Ok(BatchMeta::default());
         };
         let rows = partition.rows_for_keys(keys);
-        let fields = if for_clear {
-            partition
-                .fields
-                .iter()
-                .filter(|(_, field)| rows.iter().any(|&row| field.present.get(row)))
-                .map(|(name, _)| name.as_str())
-                .collect()
-        } else {
-            partition.fields_ready_in_all(&rows)
-        };
+        let fields = partition.fields_ready_in_all(&rows);
         Ok(partition.snapshot(name, &rows, &fields, "force_fetch"))
     }
 
@@ -281,7 +271,7 @@ impl ControllerState {
                 ));
             }
         }
-        let metadata = self.kv_retrieve_meta(name, &keys, true, false)?;
+        let metadata = self.kv_retrieve_meta(name, &keys, true)?;
         let partition = &self.partitions[name];
         let merge_plan = fields
             .into_iter()
@@ -436,7 +426,7 @@ mod tests {
         // Read-only retrieve on a missing partition neither creates it nor allocates indexes.
         assert!(
             state
-                .kv_retrieve_meta("p_kv", &["k0"], false, false)
+                .kv_retrieve_meta("p_kv", &["k0"], false)
                 .unwrap()
                 .indexes
                 .is_empty()
@@ -467,25 +457,27 @@ mod tests {
 
         // Unfinalized writes stay invisible to consumers while `kv_describe` and `kv_prepare_update` track them.
         assert_eq!(ready_fields(&state, "p_kv", "k0"), strs(&[]));
-        let hidden = state
-            .kv_retrieve_meta("p_kv", &["k0"], false, false)
-            .unwrap();
+        let hidden = state.kv_retrieve_meta("p_kv", &["k0"], false).unwrap();
         assert!(hidden.schema.is_empty() && hidden.status == vec![0]);
 
         let (_, clear_body) = state
             .execute(&Request {
-                request_type: "KV_RETRIEVE_META".into(),
+                request_type: "MARK_CLEARING".into(),
                 sender_id: "test".into(),
                 body: vec![
-                    ("partition_id".into(), "p_kv".into()),
-                    ("keys".into(), strs(&["k0", "k1"])),
-                    ("for_clear".into(), true.into()),
+                    (
+                        "global_indexes".into(),
+                        Value::Array(prepared.indexes.iter().copied().map(Value::from).collect()),
+                    ),
+                    ("partition_ids".into(), strs(&["p_kv", "p_kv"])),
                 ],
             })
             .unwrap();
-        let Body::Metadata(clear_meta, _) = clear_body else {
-            panic!("expected metadata");
+        let Body::MetadataList(batches) = clear_body else {
+            panic!("expected deletion metadata");
         };
+        assert_eq!(batches.len(), 1);
+        let clear_meta = &batches[0];
         assert_eq!(clear_meta.indexes, prepared.indexes);
         assert_eq!(clear_meta.schema.len(), 1);
         assert_eq!(clear_meta.schema[0].0, "ids");
@@ -549,7 +541,7 @@ mod tests {
     fn kv_clear_fields_and_validate_dump_schema() {
         let mut state = ControllerState::new(1, 1);
         let idx = state
-            .kv_retrieve_meta("p_dump", &["k0"], true, false)
+            .kv_retrieve_meta("p_dump", &["k0"], true)
             .unwrap()
             .indexes[0];
         notify(

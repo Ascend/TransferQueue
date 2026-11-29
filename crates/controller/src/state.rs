@@ -545,12 +545,26 @@ impl PartitionState {
         rows
     }
 
-    fn mark_clearing(&mut self, indexes: &[GlobalIndex]) {
-        for row in indexes.iter().filter_map(|index| self.rows.get(index)) {
+    fn mark_clearing(&mut self, name: &str, indexes: &[GlobalIndex]) -> BatchMeta {
+        let mut rows: Vec<_> = indexes
+            .iter()
+            .filter_map(|index| self.rows.get(index).copied())
+            .collect();
+        rows.sort_unstable_by_key(|&row| self.indexes[row]);
+        rows.dedup();
+        for &row in &rows {
             for field in self.fields.values_mut() {
-                field.ready.set(*row, false);
+                field.ready.set(row, false);
             }
         }
+        // Deletion includes stored but unready fields and fields absent from other rows.
+        let fields: Vec<_> = self
+            .fields
+            .iter()
+            .filter(|(_, field)| rows.iter().any(|&row| field.present.get(row)))
+            .map(|(name, _)| name.as_str())
+            .collect();
+        self.snapshot(name, &rows, &fields, "force_fetch")
     }
 
     fn clear_data(&mut self, indexes: &[GlobalIndex], allocator: &mut IndexAllocator) {
@@ -940,11 +954,8 @@ impl ControllerState {
                 ))
             }
             "MARK_CLEARING" => {
-                self.mark_clearing(body)?;
-                Ok((
-                    "MARK_CLEARING_RESPONSE",
-                    Body::Fields(vec![("message".into(), "Mark clearing completed".into())]),
-                ))
+                let metadata = self.mark_clearing(body)?;
+                Ok(("MARK_CLEARING_RESPONSE", Body::MetadataList(metadata)))
             }
             "CLEAR_META" => {
                 self.clear_meta(body)?;
@@ -997,12 +1008,7 @@ impl ControllerState {
             "KV_RETRIEVE_META" => {
                 let name = text(body, "partition_id")?;
                 let keys = strings(body, "keys")?;
-                let metadata = self.kv_retrieve_meta(
-                    name,
-                    &keys,
-                    flag(body, "create", false)?,
-                    flag(body, "for_clear", false)?,
-                )?;
+                let metadata = self.kv_retrieve_meta(name, &keys, flag(body, "create", false)?)?;
                 Ok((
                     "KV_RETRIEVE_META_RESPONSE",
                     Body::Metadata(metadata, Vec::new()),
@@ -1133,31 +1139,43 @@ impl ControllerState {
         Ok(true)
     }
 
-    fn mark_clearing(&mut self, body: &Map) -> StateResult<()> {
-        self.mark_clearing_grouped(partition_indexes(body)?)
+    fn mark_clearing(&mut self, body: &Map) -> StateResult<Vec<BatchMeta>> {
+        let partitions = if field(body, "partition_id").is_some() {
+            let name = text(body, "partition_id")?;
+            let indexes = self
+                .partitions
+                .get(name)
+                .map(|partition| partition.indexes.clone())
+                .unwrap_or_default();
+            BTreeMap::from([(name, indexes)])
+        } else {
+            partition_indexes(body)?
+        };
+        self.mark_clearing_grouped(partitions)
     }
 
     pub(crate) fn mark_clearing_rows(
         &mut self,
         indexes: &[GlobalIndex],
         partitions: &[String],
-    ) -> StateResult<()> {
+    ) -> StateResult<Vec<BatchMeta>> {
         self.mark_clearing_grouped(group_partition_indexes(indexes, partitions)?)
     }
 
     fn mark_clearing_grouped(
         &mut self,
         partitions: BTreeMap<&str, Vec<GlobalIndex>>,
-    ) -> StateResult<()> {
+    ) -> StateResult<Vec<BatchMeta>> {
         if let Some(indexes) = partitions.get(PUBLIC_PARTITION) {
             self.check_public_not_linked(indexes, None)?;
         }
+        let mut batches = Vec::new();
         for (name, indexes) in partitions {
             if let Some(partition) = self.partitions.get_mut(name) {
-                partition.mark_clearing(&indexes);
+                batches.push(partition.mark_clearing(name, &indexes));
             }
         }
-        Ok(())
+        Ok(batches)
     }
 
     fn clear_meta(&mut self, body: &Map) -> StateResult<()> {
@@ -1849,9 +1867,7 @@ mod tests {
             ))
             .unwrap();
 
-        let p2_meta = state
-            .kv_retrieve_meta("p2", &["k0", "k1"], true, false)
-            .unwrap();
+        let p2_meta = state.kv_retrieve_meta("p2", &["k0", "k1"], true).unwrap();
         assert_eq!(p2_meta.indexes[0], slot);
         assert!(p2_meta.custom_meta.is_empty());
         assert!(

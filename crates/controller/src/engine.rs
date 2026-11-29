@@ -13,6 +13,7 @@ use rmpv::Value;
 use crate::Result;
 use crate::state::ControllerState;
 use crate::transport::Sockets;
+use crate::wire::encode_metadata_list;
 
 pub(crate) fn lock_state(
     state: &Mutex<ControllerState>,
@@ -90,11 +91,14 @@ impl ControllerEngine {
         Ok(self.state_guard()?.partition_index_range(name))
     }
 
-    pub fn mark_clearing(&self, indexes: &[u64], partitions: &[String]) -> Result<()> {
-        self.state_guard()?
+    pub fn mark_clearing(&self, indexes: &[u64], partitions: &[String]) -> Result<Vec<u8>> {
+        let batches = self
+            .state_guard()?
             .mark_clearing_rows(indexes, partitions)
-            .map_err(io::Error::other)
-            .map_err(Into::into)
+            .map_err(io::Error::other)?;
+        let mut frame = Vec::new();
+        encode_metadata_list(&mut frame, &batches)?;
+        Ok(frame)
     }
 
     pub fn clear_meta(&self, indexes: &[u64], partitions: &[String]) -> Result<()> {

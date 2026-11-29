@@ -161,8 +161,8 @@ class RustControllerActor:
         """
         return self._engine.partition_index_range(partition_id)
 
-    def mark_clearing(self, global_indexes: list[int], partition_ids: list[str]) -> None:
-        """Mark samples as pending deletion by zeroing their production status.
+    def mark_clearing(self, global_indexes: list[int], partition_ids: list[str]) -> list[BatchMeta]:
+        """Mark samples unready and return their stored fields, grouped by partition.
 
         This prevents consumers from reading data that is about to be deleted from
         storage, closing the window between storage clear and controller clear.
@@ -171,7 +171,7 @@ class RustControllerActor:
             global_indexes: Global indexes to mark as pending deletion.
             partition_ids: Corresponding partition IDs for each global index.
         """
-        self._engine.mark_clearing(global_indexes, partition_ids)
+        return decode([self._engine.mark_clearing(global_indexes, partition_ids)])
 
     def clear_meta(self, global_indexes: list[int], partition_ids: list[str]) -> None:
         """Clear metadata for individual samples while preserving the partition.

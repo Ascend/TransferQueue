@@ -472,10 +472,7 @@ impl ControllerState {
             .partitions
             .get_mut(PUBLIC_PARTITION)
             .expect("public partition exists");
-        let rows: Vec<_> = indexes.iter().map(|index| public.rows[index]).collect();
-        let fields = public.fields_ready_in_all(&rows);
-        let metadata = public.snapshot(PUBLIC_PARTITION, &rows, &fields, "force_fetch");
-        public.mark_clearing(&indexes);
+        let metadata = public.mark_clearing(PUBLIC_PARTITION, &indexes);
         let mut keys: Vec<_> = indexes
             .iter()
             .filter_map(|index| public.index_keys.get(index).cloned())
@@ -549,7 +546,7 @@ mod tests {
     fn kv_link_validation_and_public_reference_protection() {
         let mut state = ControllerState::new(1, 1);
         let pub_meta = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready", "pub_unready"], true, false)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready", "pub_unready"], true)
             .unwrap();
         notify(
             &mut state,
@@ -590,7 +587,7 @@ mod tests {
         );
 
         let conflict = state
-            .kv_retrieve_meta("conflict_p", &["priv", "other"], true, false)
+            .kv_retrieve_meta("conflict_p", &["priv", "other"], true)
             .unwrap();
         notify(
             &mut state,
@@ -627,7 +624,7 @@ mod tests {
         kv_link(&mut state, "train", &["s0"], &["pub_ready"], &["prompt"]).unwrap();
         assert!(
             state
-                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true, false)
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true)
                 .err()
                 .unwrap()
                 .contains("are linked by keys")
@@ -656,7 +653,7 @@ mod tests {
         );
 
         let alt_idx = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_alt"], true, false)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_alt"], true)
             .unwrap()
             .indexes[0];
         notify(
@@ -669,7 +666,7 @@ mod tests {
         kv_link(&mut state, "train", &["s0"], &["pub_alt"], &["prompt"]).unwrap();
         assert!(
             state
-                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true, false)
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true)
                 .is_ok()
         );
     }
@@ -678,7 +675,7 @@ mod tests {
     fn public_link_refresh_unlink_and_orphan_reclamation() {
         let mut state = ControllerState::new(1, 1);
         let pub_meta = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_used", "pub_staged"], true, false)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_used", "pub_staged"], true)
             .unwrap();
         let used_idx = pub_meta.indexes[0];
         notify(
@@ -712,7 +709,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .kv_retrieve_meta("train", &["s0"], false, false)
+                .kv_retrieve_meta("train", &["s0"], false)
                 .unwrap()
                 .status,
             vec![0]
@@ -725,9 +722,7 @@ mod tests {
             jagged_prompt,
             true,
         );
-        let refreshed = state
-            .kv_retrieve_meta("train", &["s0"], false, false)
-            .unwrap();
+        let refreshed = state.kv_retrieve_meta("train", &["s0"], false).unwrap();
         assert_eq!(refreshed.status, vec![1]);
         let (_, prompt_schema) = refreshed
             .schema
