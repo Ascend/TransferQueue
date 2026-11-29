@@ -243,7 +243,7 @@ class MooncakeStoreClient(StorageKVClient):
         if not MOONCAKE_BUFFER_POOL_IMPORTED and self.protocol == "rdma" and self._gdr_staging is None:
             logger.warning(
                 "mooncake.store.BufferPool is unavailable, so every tensor read and put registers and "
-                "unregisters its own buffer. Upgrade to mooncake-transfer-engine >= 0.3.12 "
+                "unregisters its own buffer. Upgrade to mooncake-transfer-engine >= 0.3.13 "
                 "to lease pre-registered buffers instead."
             )
         # Claim at most half the registered buffer: mooncake stages its own reads from the
@@ -592,9 +592,7 @@ class MooncakeStoreClient(StorageKVClient):
         # transfer) instead of paying it per group.
         fallback: list[int] = []
         for group in split_by_bytes(batch_nbytes, self._pool_share_bytes):
-            fallback += self._read_via_buffer_pool(
-                group, batch_keys, batch_nbytes, batch_buffer_tensors
-            )
+            fallback += self._read_via_buffer_pool(group, batch_keys, batch_nbytes, batch_buffer_tensors)
         if fallback:
             self._read_into_registered_tensors(
                 [batch_keys[i] for i in fallback],

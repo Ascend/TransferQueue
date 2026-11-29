@@ -213,7 +213,6 @@ def make_client(local_buffer_size=1 << 30, **extra):
         "local_buffer_size": local_buffer_size,
         # The pool only runs on RDMA; default to it so the pooled-path tests exercise it.
         "protocol": "rdma",
-        "use_put_buffer_pool": True,
     }
     config.update(extra)
     return mcc.MooncakeStoreClient(config)
@@ -404,7 +403,7 @@ def test_returned_tensors_survive_buffer_reuse(store, monkeypatch):
 
 @pytest.mark.parametrize("operation", ["get", "put"])
 def test_failed_transfer_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, operation):
-    client, pool = make_client_and_pool(monkeypatch)
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=operation == "put")
     store.transfer_error = RuntimeError("transport is down")
 
     with pytest.raises(RuntimeError, match="transport is down") as exc:
@@ -419,7 +418,7 @@ def test_failed_transfer_returns_the_buffer_and_keeps_the_cause(store, monkeypat
 
 @pytest.mark.parametrize("operation", ["get", "put"])
 def test_failed_copy_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, operation):
-    client, pool = make_client_and_pool(monkeypatch)
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=operation == "put")
     error = RuntimeError("copy failed")
 
     def boom(self, source, *args, **kwargs):
@@ -444,7 +443,7 @@ def test_failed_copy_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, 
 def test_concurrent_transfers_stay_within_the_local_buffer(store, monkeypatch, mixed):
     local_buffer_size = 8192
     workers = 8
-    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=local_buffer_size)
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=local_buffer_size, use_put_buffer_pool=mixed)
     barrier = threading.Barrier(workers)
     # Hold every worker inside its transfer, so all of them need memory at the same time.
     store.on_transfer = lambda: barrier.wait(timeout=30)
@@ -538,7 +537,7 @@ def test_empty_tensor_reads_like_the_register_path(store, monkeypatch):
 
 
 def test_public_put_get_and_overwrite_mixed_values(store, monkeypatch):
-    client, pool = make_client_and_pool(monkeypatch)
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
     keys = ["matrix", "metadata", "scalar", "tokens", "payload"]
     matrix = torch.arange(12, dtype=torch.float32).reshape(3, 4).t()
     assert not matrix.is_contiguous()
@@ -584,10 +583,11 @@ def test_put_falls_back_to_registered_buffers(store, monkeypatch, fallback):
     held = None
     if fallback == "missing_pool":
         monkeypatch.setattr(mcc, "MOONCAKE_BUFFER_POOL_IMPORTED", False)
-        client = make_client()
+        client = make_client(use_put_buffer_pool=True)
         pool = None
     else:
-        client, pool = make_client_and_pool(monkeypatch, protocol="tcp" if fallback == "tcp" else "rdma")
+        protocol = "tcp" if fallback == "tcp" else "rdma"
+        client, pool = make_client_and_pool(monkeypatch, protocol=protocol, use_put_buffer_pool=True)
         if fallback == "exhausted":
             held = pool.acquire(pool.capacity)
     tensor = torch.arange(12, dtype=torch.int16).reshape(3, 4).t()
@@ -610,7 +610,7 @@ def test_put_falls_back_to_registered_buffers(store, monkeypatch, fallback):
 
 
 def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatch):
-    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096)
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
     keys = ["big", "small0", "small1", "small2", "object"]
     values = [
         torch.arange(256, dtype=torch.float32),
@@ -632,7 +632,7 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
 
 
 def test_put_repeated_key_preserves_input_order(store, monkeypatch):
-    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096)
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
     values = [torch.arange(256, dtype=torch.float32), torch.arange(4, dtype=torch.float32)]
 
     assert client.put(["repeated", "repeated"], values) == [None, None]
@@ -642,7 +642,7 @@ def test_put_repeated_key_preserves_input_order(store, monkeypatch):
 
 
 def test_put_keeps_the_same_lease_during_partial_retry(store, monkeypatch):
-    client, pool = make_client_and_pool(monkeypatch)
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
     upsert = store.batch_upsert_from
 
     def retry_once(keys, ptrs, sizes, config):
@@ -659,3 +659,37 @@ def test_put_keeps_the_same_lease_during_partial_retry(store, monkeypatch):
     assert retry == (["retry"], [initial[1][0]], [initial[2][0]])
     assert store.objects["retry"] == tensors[0].numpy().tobytes()
     assert pool.active == {} and pool.returned == len(pool.acquired) == 1
+
+
+class TestPutBufferPoolGuards:
+    @pytest.mark.parametrize("config", [{}, {"use_put_buffer_pool": False}], ids=["omitted", "disabled"])
+    def test_opt_out_registers_put_and_still_pools_get(self, store, monkeypatch, config):
+        client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, **config)
+        tensor = torch.arange(4)
+
+        assert client.use_put_buffer_pool is False
+        client.put(["key"], [tensor])
+        assert pool.acquired == []
+
+        (result,) = client.get(["key"], [tensor.shape], [tensor.dtype])
+        assert torch.equal(result, tensor)
+        assert len(pool.acquired) == pool.returned == 1
+        assert store.registered == [(tensor.data_ptr(), tensor.nbytes)]
+        assert store.unregistered == [tensor.data_ptr()]
+
+    def test_non_cpu_tensor_registers_the_whole_batch(self, store, monkeypatch):
+        class NonCPUTensor(torch.Tensor):
+            """Report a device tensor while keeping its storage readable by FakeStore."""
+
+            device = torch.device("privateuseone")
+
+        client, pool = make_client_and_pool(monkeypatch, local_buffer_size=8192, use_put_buffer_pool=True)
+        batch = torch.arange(12).reshape(3, 4)
+        keys = ["first", "device", "last"]
+        client.put(keys, [batch[0], batch[1].as_subclass(NonCPUTensor), batch[2]])
+
+        assert pool.acquired == []
+        assert store.registered == [(batch.data_ptr(), batch.nbytes)]
+        assert store.unregistered == [batch.data_ptr()]
+        for key, row in zip(keys, batch, strict=True):
+            assert store.objects[key] == row.numpy().tobytes()
