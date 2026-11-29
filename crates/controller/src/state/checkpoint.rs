@@ -392,7 +392,9 @@ mod tests {
         let ckpt = TempFile::new();
         let pub_part = super::super::links::PUBLIC_PARTITION;
         let mut source = ControllerState::new(2, 3);
-        let pub_meta = source.kv_retrieve_meta(pub_part, &["pk"], true).unwrap();
+        let pub_meta = source
+            .kv_retrieve_meta(pub_part, &["pk"], true, false)
+            .unwrap();
         source
             .execute(&Request {
                 request_type: "NOTIFY_DATA_UPDATE".into(),
@@ -428,7 +430,7 @@ mod tests {
             ])
             .unwrap();
         let linked = source
-            .kv_retrieve_meta("train", &["k0", "k1"], false)
+            .kv_retrieve_meta("train", &["k0", "k1"], false, false)
             .unwrap();
         source
             .clear_meta_rows(&[linked.indexes[1]], &["train".to_string()])
@@ -446,10 +448,14 @@ mod tests {
             target.partitions["train"].loads.iter().sum::<usize>(),
             target.partitions["train"].indexes.len()
         );
-        assert!(target.kv_retrieve_meta(pub_part, &["pk"], true).is_err());
+        assert!(
+            target
+                .kv_retrieve_meta(pub_part, &["pk"], true, false)
+                .is_err()
+        );
         assert_eq!(
             target
-                .kv_retrieve_meta("train", &["k0"], false)
+                .kv_retrieve_meta("train", &["k0"], false, false)
                 .unwrap()
                 .indexes,
             vec![linked.indexes[0]]
@@ -457,7 +463,7 @@ mod tests {
 
         // New allocations never collide with restored active indexes (`pub_meta` or `k0`).
         let fresh = target
-            .kv_retrieve_meta("eval", &["e0", "e1"], true)
+            .kv_retrieve_meta("eval", &["e0", "e1"], true, false)
             .unwrap();
         assert!(!fresh.indexes.contains(&pub_meta.indexes[0]));
         assert!(!fresh.indexes.contains(&linked.indexes[0]));
@@ -473,7 +479,7 @@ mod tests {
         assert!(ControllerState::read_checkpoint(ckpt.path(), Some(2)).is_err());
 
         let mut valid = ControllerState::new(2, 1);
-        valid.kv_retrieve_meta("p0", &["k0"], true).unwrap();
+        valid.kv_retrieve_meta("p0", &["k0"], true, false).unwrap();
         valid.save_checkpoint(ckpt.path()).unwrap();
         assert!(ControllerState::read_checkpoint(ckpt.path(), None).is_ok());
 
@@ -499,7 +505,9 @@ mod tests {
 
         // 2. Overlapping reusable and active `GlobalIndex` is rejected.
         let mut overlap = ControllerState::new(2, 1);
-        let meta = overlap.kv_retrieve_meta("p0", &["k0"], true).unwrap();
+        let meta = overlap
+            .kv_retrieve_meta("p0", &["k0"], true, false)
+            .unwrap();
         overlap.allocator.reusable[(meta.indexes[0] % 2) as usize].push_back(meta.indexes[0]);
         let mut raw = HEADER.to_vec();
         rmp_serde::encode::write_named(&mut raw, &overlap).unwrap();
@@ -513,7 +521,9 @@ mod tests {
 
         // 3. Corrupt `rows` mapping is rejected.
         let mut bad_rows = ControllerState::new(2, 1);
-        bad_rows.kv_retrieve_meta("p0", &["k0"], true).unwrap();
+        bad_rows
+            .kv_retrieve_meta("p0", &["k0"], true, false)
+            .unwrap();
         bad_rows.partitions.get_mut("p0").unwrap().rows.clear();
         let mut raw = HEADER.to_vec();
         rmp_serde::encode::write_named(&mut raw, &bad_rows).unwrap();

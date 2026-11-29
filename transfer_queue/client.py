@@ -790,6 +790,8 @@ class AsyncTransferQueueClient:
         partition_id: str,
         create: bool = False,
         socket: zmq.asyncio.Socket | None = None,
+        *,
+        for_clear: bool = False,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -798,6 +800,7 @@ class AsyncTransferQueueClient:
             partition_id: Partition containing the keys.
             create: Whether to register missing keys.
             socket: Compatibility argument; RPCs use the client's socket pool.
+            for_clear: Include every stored field, even if absent or unready in some rows.
 
         Raises:
             TypeError: If keys is neither a string nor a list of strings.
@@ -822,6 +825,7 @@ class AsyncTransferQueueClient:
                     "keys": keys,
                     "partition_id": partition_id,
                     "create": create,
+                    "for_clear": for_clear,
                 },
             )
             return response_msg.body.get("metadata", BatchMeta.empty())

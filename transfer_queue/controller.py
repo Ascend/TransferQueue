@@ -1835,6 +1835,8 @@ class TransferQueueController:
         keys: list[str],
         partition_id: str,
         create: bool = False,
+        *,
+        for_clear: bool = False,
     ) -> BatchMeta:
         """
         Retrieve BatchMeta from the controller using a list of keys.
@@ -1844,6 +1846,7 @@ class TransferQueueController:
             keys: List of keys to retrieve from the controller
             partition_id: Partition id to retrieve from the controller
             create: Whether to register new keys if not found.
+            for_clear: Include all stored fields rather than only fields ready in every row.
 
         Returns:
             metadata: BatchMeta of the requested keys
@@ -1900,8 +1903,16 @@ class TransferQueueController:
 
         verified_global_indexes = [idx for idx in global_indexes if idx is not None]
 
-        # must fetch fields that the requested samples all have
-        data_fields = _fields_ready_in_all(partition, verified_global_indexes)
+        if for_clear:
+            # Deletion also needs fields held by only some rows or not yet finalized;
+            # the read path's common ready fields would leave those payloads behind.
+            data_fields = [
+                name
+                for name, meta in partition.field_metadata.items()
+                if not meta.global_indexes.isdisjoint(verified_global_indexes)
+            ]
+        else:
+            data_fields = _fields_ready_in_all(partition, verified_global_indexes)
         return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
 
     def kv_exists(self, keys: list[str], partition_id: str) -> dict[str, list[str]]:
@@ -2675,6 +2686,7 @@ class TransferQueueController:
             keys=params["keys"],
             partition_id=params["partition_id"],
             create=params["create"],
+            for_clear=params.get("for_clear", False),
         )
         return self._make_response(
             request_msg,

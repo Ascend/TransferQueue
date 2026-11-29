@@ -202,7 +202,9 @@ mod tests {
 
         let mut state = ControllerState::new(1, 0);
         state.enable_metrics(vec![1.0]);
-        let meta = state.kv_retrieve_meta("p_m", &["k0", "k1"], true).unwrap();
+        let meta = state
+            .kv_retrieve_meta("p_m", &["k0", "k1"], true, false)
+            .unwrap();
         let [k0_idx, k1_idx] = meta.indexes[..] else {
             panic!("expected two indexes");
         };

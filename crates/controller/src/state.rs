@@ -997,7 +997,12 @@ impl ControllerState {
             "KV_RETRIEVE_META" => {
                 let name = text(body, "partition_id")?;
                 let keys = strings(body, "keys")?;
-                let metadata = self.kv_retrieve_meta(name, &keys, flag(body, "create", false)?)?;
+                let metadata = self.kv_retrieve_meta(
+                    name,
+                    &keys,
+                    flag(body, "create", false)?,
+                    flag(body, "for_clear", false)?,
+                )?;
                 Ok((
                     "KV_RETRIEVE_META_RESPONSE",
                     Body::Metadata(metadata, Vec::new()),
@@ -1844,7 +1849,9 @@ mod tests {
             ))
             .unwrap();
 
-        let p2_meta = state.kv_retrieve_meta("p2", &["k0", "k1"], true).unwrap();
+        let p2_meta = state
+            .kv_retrieve_meta("p2", &["k0", "k1"], true, false)
+            .unwrap();
         assert_eq!(p2_meta.indexes[0], slot);
         assert!(p2_meta.custom_meta.is_empty());
         assert!(

@@ -1137,6 +1137,42 @@ class TestKVListE2E:
 class TestKVClearE2E:
     """End-to-end tests for kv_clear functionality."""
 
+    def test_kv_clear_tag_only_keys(self, tq_api):
+        partition_id = "test_partition"
+        keys = ["prompt_0", "prompt_1"]
+        tq_api.kv_batch_put(keys=keys, partition_id=partition_id, tags=[{"status": "finished"}] * 2)
+        tq_api.kv_put(key="result", partition_id=partition_id, fields={"score": torch.tensor([1.0])})
+        assert tq_api.kv_exists(keys=keys, partition_id=partition_id) == dict.fromkeys(keys, [])
+
+        tq_api.kv_clear(keys=keys, partition_id=partition_id)
+
+        assert tq_api.kv_list(partition_id=partition_id)[partition_id] == {"result": {}}
+        result = tq_api.kv_batch_get(keys="result", partition_id=partition_id)
+        assert_tensor_equal(result["score"][0], torch.tensor([1.0]))
+        tq_api.kv_put(key=keys[0], partition_id=partition_id, fields={"tokens": torch.tensor([2, 3])})
+        reused = tq_api.kv_batch_get(keys=keys[0], partition_id=partition_id)
+        assert_tensor_equal(reused["tokens"][0], torch.tensor([2, 3]))
+
+    def test_kv_clear_rows_without_common_fields(self, tq_api):
+        partition_id = "test_partition"
+        tq_api.kv_put(key="prompt", partition_id=partition_id, tag={"status": "finished"})
+        tq_api.kv_put(key="tokens", partition_id=partition_id, fields={"tokens": torch.tensor([2, 3])})
+        tq_api.kv_put(key="score", partition_id=partition_id, fields={"score": torch.tensor([1.0])})
+        client = tq.get_client()
+        assert client.kv_retrieve_meta(["tokens", "score"], partition_id).field_names == []
+        stored = [client.kv_retrieve_meta([key], partition_id) for key in ("tokens", "score")]
+        assert_tensor_equal(client.get_data(stored[0])["tokens"][0], torch.tensor([2, 3]))
+        assert_tensor_equal(client.get_data(stored[1])["score"][0], torch.tensor([1.0]))
+
+        tq_api.kv_clear(keys=["prompt", "tokens", "score"], partition_id=partition_id)
+
+        assert tq_api.kv_list(partition_id=partition_id)[partition_id] == {}
+        # Retained metadata bypasses the controller, so removing a key's metadata
+        # cannot hide payloads left behind by a partial clear.
+        for metadata in stored:
+            with pytest.raises((KeyError, RuntimeError)):
+                client.get_data(metadata)
+
     def test_kv_clear_single_key(self, controller, tq_api):
         """Test clearing a single key."""
         partition_id = "test_partition"
