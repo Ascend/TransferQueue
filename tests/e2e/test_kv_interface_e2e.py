@@ -187,11 +187,8 @@ def assert_payload_removed(client, metadata, backend_name):
     # Check each field separately so a missing field cannot hide another field's leaked payload.
     for field in metadata.field_names:
         selected = metadata.select_fields([field])
-        if backend_name == "Yuanrong":
-            assert all(value is None for value in client.get_data(selected)[field])
-        else:
-            with pytest.raises((KeyError, RuntimeError)):
-                client.get_data(selected)
+        with pytest.raises((KeyError, RuntimeError), match="Key not found" if backend_name == "Yuanrong" else None):
+            client.get_data(selected)
 
 
 def assert_tensor_close(tensor_a, tensor_b, rtol=1e-5, atol=1e-8, msg=""):
