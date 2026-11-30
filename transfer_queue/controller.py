@@ -1936,9 +1936,9 @@ class TransferQueueController:
         for key, global_index in zip(keys, partition.kv_retrieve_indexes(keys), strict=True):
             if global_index is None:
                 continue
-            row = (partition.production_status[global_index] == 1).tolist()
+            row = partition.production_status[global_index].tolist()
             ready[key] = sorted(
-                name for name, col in partition.field_name_mapping.items() if col < len(row) and row[col]
+                name for name, col in partition.field_name_mapping.items() if col < len(row) and row[col] == 1
             )
         return ready
 
