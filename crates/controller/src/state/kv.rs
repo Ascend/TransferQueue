@@ -460,6 +460,28 @@ mod tests {
         let hidden = state.kv_retrieve_meta("p_kv", &["k0"], false).unwrap();
         assert!(hidden.schema.is_empty() && hidden.status == vec![0]);
 
+        let (_, clear_body) = state
+            .execute(&Request {
+                request_type: "MARK_CLEARING".into(),
+                sender_id: "test".into(),
+                body: vec![
+                    (
+                        "global_indexes".into(),
+                        Value::Array(prepared.indexes.iter().copied().map(Value::from).collect()),
+                    ),
+                    ("partition_ids".into(), strs(&["p_kv", "p_kv"])),
+                ],
+            })
+            .unwrap();
+        let Body::MetadataList(batches) = clear_body else {
+            panic!("expected deletion metadata");
+        };
+        assert_eq!(batches.len(), 1);
+        let clear_meta = &batches[0];
+        assert_eq!(clear_meta.indexes, prepared.indexes);
+        assert_eq!(clear_meta.schema.len(), 1);
+        assert_eq!(clear_meta.schema[0].0, "ids");
+
         let (_, fetch_body) = state
             .execute(&Request {
                 request_type: "GET_META".into(),

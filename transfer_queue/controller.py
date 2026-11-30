@@ -1649,8 +1649,8 @@ class TransferQueueController:
         )
         return batch_meta
 
-    def mark_clearing(self, global_indexes: list[int], partition_ids: list[str]) -> None:
-        """Mark samples as pending deletion by zeroing their production status.
+    def mark_clearing(self, global_indexes: list[int], partition_ids: list[str]) -> list[BatchMeta]:
+        """Mark samples unready and return their stored fields, grouped by partition.
 
         This prevents consumers from reading data that is about to be deleted from
         storage, closing the window between storage clear and controller clear.
@@ -1674,6 +1674,7 @@ class TransferQueueController:
         # Validate first so a refused clear marks nothing.
         self._check_public_not_linked([idx for partition_id, idx in combined if partition_id == PUBLIC_PARTITION])
 
+        batches = []
         for partition_id, group in groupby(combined, key=itemgetter(0)):
             partition = self._get_partition(partition_id)
             if not partition:
@@ -1682,10 +1683,23 @@ class TransferQueueController:
                     f"Skipping operation for this partition."
                 )
                 continue
-            indexes = [idx for _, idx in group]
-            existing = list(set(indexes) & partition.global_indexes)
+            indexes = sorted(
+                {
+                    idx
+                    for _, idx in group
+                    if idx in partition.global_indexes or idx in partition.pre_allocated_global_indexes
+                }
+            )
+            existing = sorted(set(indexes) & partition.global_indexes)
+            # Reads use common ready fields; deletion must include every stored field,
+            # including fields present in only some rows or not yet finalized.
+            fields = [
+                name for name, meta in partition.field_metadata.items() if not meta.global_indexes.isdisjoint(indexes)
+            ]
             if existing and partition.production_status is not None:
                 partition.production_status[existing, :] = 0
+            batches.append(self.generate_batch_meta(partition_id, indexes, fields, mode="force_fetch"))
+        return batches
 
     def _check_public_not_linked(self, global_indexes: list[int], field_names: list[str] | None = None) -> None:
         """Refuse to clear or rewrite public payloads that keys of other partitions still link to."""
@@ -1900,7 +1914,6 @@ class TransferQueueController:
 
         verified_global_indexes = [idx for idx in global_indexes if idx is not None]
 
-        # must fetch fields that the requested samples all have
         data_fields = _fields_ready_in_all(partition, verified_global_indexes)
         return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
 
@@ -2259,10 +2272,7 @@ class TransferQueueController:
         indexes = sorted((public.ever_linked | stale) - linked)
         if not indexes:
             return BatchMeta.empty(), []
-        metadata = self.generate_batch_meta(
-            PUBLIC_PARTITION, indexes, _fields_ready_in_all(public, indexes), mode="force_fetch"
-        )
-        self.mark_clearing(metadata.global_indexes, metadata.partition_ids)
+        [metadata] = self.mark_clearing(indexes, [PUBLIC_PARTITION] * len(indexes))
         return metadata, sorted(public.revert_keys_mapping[idx] for idx in indexes if idx in public.revert_keys_mapping)
 
     def _init_zmq_socket(self):
@@ -2588,11 +2598,20 @@ class TransferQueueController:
 
     def _handle_mark_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body
-        self.mark_clearing(params["global_indexes"], params["partition_ids"])
+        if "partition_id" in params:
+            partition_id = params["partition_id"]
+            partition = self._get_partition(partition_id)
+            if partition is None:
+                batches = []
+            else:
+                indexes = sorted(partition.global_indexes | partition.pre_allocated_global_indexes)
+                batches = self.mark_clearing(indexes, [partition_id] * len(indexes)) if indexes else [BatchMeta.empty()]
+        else:
+            batches = self.mark_clearing(params["global_indexes"], params["partition_ids"])
         return self._make_response(
             request_msg,
             ZMQRequestType.MARK_CLEARING_RESPONSE,
-            {"message": "Mark clearing completed"},
+            {"metadata": batches},
         )
 
     def _handle_clear_meta_request(self, request_msg: ZMQMessage) -> ZMQMessage:
