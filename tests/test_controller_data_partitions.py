@@ -17,6 +17,8 @@ import logging
 import os
 import time
 
+import pytest
+
 # Set up logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -161,6 +163,10 @@ def test_sample_capacity_grows_geometrically(monkeypatch):
     assert partition.production_status is storage
     assert partition.scan_data_status(["x"], "reader") == [0, 2, 3]
 
+    assert partition.update_production_status([4, 1_000], ["x"], schema)
+    assert partition.allocated_samples_num == 8
+    assert partition.scan_data_status(["x"], "reader") == [0, 2, 3, 4, 1_000]
+
 
 def test_sparse_rows_reuse_capacity_without_reusing_consumption():
     """Global ordering and per-task consumption survive reserved, cleared and reused local rows."""
@@ -195,6 +201,31 @@ def test_sparse_rows_reuse_capacity_without_reusing_consumption():
     assert partition.scan_data_status(["x"], "other") == [100_000, 200_000, 300_000]
     partition.reset_consumption()
     assert partition.scan_data_status(["x"], "reader") == [7, 100_000, 200_000, 300_000]
+
+
+@pytest.mark.parametrize("offset", [0, 1_000_000])
+def test_contiguous_rows_survive_partial_clear_and_reuse(offset):
+    """Clearing part of a contiguous layout preserves surviving rows and resets reused ones."""
+    from transfer_queue.controller import DataPartitionStatus
+
+    partition = DataPartitionStatus(partition_id="contiguous")
+    schema = {"x": {"dtype": "torch.int64", "shape": (1,)}}
+    indexes = list(range(offset, offset + 4))
+    assert partition.update_production_status(indexes, ["x"], schema)
+    partition.mark_consumed("reader", indexes[:2])
+
+    partition.clear_data(indexes[:1])
+    assert partition.update_production_status([offset + 4], ["x"], schema)
+    assert partition.allocated_samples_num == 4
+    queried, consumed = partition.get_consumption_status("reader", mask=True)
+    assert queried.tolist() == list(range(offset + 1, offset + 5))
+    assert consumed.tolist() == [1, 0, 0, 0]
+    assert partition.scan_data_status(["x"], "reader") == list(range(offset + 2, offset + 5))
+
+    partition.clear_data(sorted(partition.global_indexes))
+    assert partition.update_production_status(indexes, ["x"], schema)
+    assert partition.allocated_samples_num == 4
+    assert partition.scan_data_status(["x"], "reader") == indexes
 
 
 def test_partition_interface():

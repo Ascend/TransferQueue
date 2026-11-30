@@ -61,10 +61,11 @@ def convert_checkpoint(source: Path, destination: Path) -> None:
             compact = consumed.new_zeros(capacity)
             compact[: len(indexes)] = consumed[rows]
             partition._consumption_status[task] = compact
-        partition.row_mapping = {index: row for row, index in enumerate(indexes)}
-        partition._next_row = len(indexes)
+        partition.row_mapping = range(0)
+        partition._next_row = 0
         partition._free_rows = []
         partition._global_capacity = old_production.shape[0]
+        partition._ensure_rows(indexes)
 
     state["format_version"] = PYTHON_CONTROLLER_CHECKPOINT_VERSION
     destination.parent.mkdir(parents=True, exist_ok=True)

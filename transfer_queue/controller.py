@@ -20,7 +20,7 @@ import pickle
 import time
 import warnings
 from collections import defaultdict, deque
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from itertools import groupby
 from operator import itemgetter
@@ -345,7 +345,8 @@ class DataPartitionStatus:
     # Each tensor tracks which samples have been consumed by that task
     _consumption_status: dict[str, Tensor] = field(default_factory=dict)
 
-    row_mapping: dict[int, int] = field(default_factory=dict)  # global index -> local row
+    # A range maps each index to index - start; irregular layouts need explicit row lookups.
+    row_mapping: range | dict[int, int] = field(default_factory=lambda: range(0))
     _free_rows: list[int] = field(default_factory=list)
     _next_row: int = 0
     # Public snapshots and unmasked queries expose global-indexed tensors.
@@ -476,21 +477,59 @@ class DataPartitionStatus:
         return global_index_to_allocate
 
     # ==================== Dynamic Expansion Methods ====================
+    def _row_for(self, global_index: int) -> int:
+        """Resolve one global index to its assigned row."""
+        if isinstance(self.row_mapping, range):
+            row = global_index - self.row_mapping.start
+            if not 0 <= row < len(self.row_mapping):
+                raise KeyError(global_index)
+            return row
+        return self.row_mapping[global_index]
+
     def _rows_for(self, global_indexes: Sequence[int]) -> Tensor:
         """Resolve global indexes without allocating or activating samples."""
+        if isinstance(self.row_mapping, range):
+            if global_indexes and (
+                min(global_indexes) < self.row_mapping.start or max(global_indexes) >= self.row_mapping.stop
+            ):
+                raise KeyError("Sample index has no assigned row")
+            rows = torch.tensor(global_indexes, dtype=torch.long)
+            if self.row_mapping.start:
+                rows.sub_(self.row_mapping.start)
+            return rows
         return torch.tensor([self.row_mapping[index] for index in global_indexes], dtype=torch.long)
+
+    def _materialize_row_mapping(self) -> dict[int, int]:
+        """Keep existing row assignments when indexes become noncontiguous."""
+        if isinstance(self.row_mapping, range):
+            self.row_mapping = {index: row for row, index in enumerate(self.row_mapping)}
+        return self.row_mapping
 
     def _ensure_rows(self, global_indexes: list[int]) -> None:
         """Assign rows to new indexes, reusing cleared slots before growing the tensors."""
         previous_size = len(self.row_mapping)
-        for index in global_indexes:
-            if index not in self.row_mapping:
-                if self._free_rows:
-                    row = self._free_rows.pop()
-                else:
-                    row = self._next_row
-                    self._next_row += 1
-                self.row_mapping[index] = row
+        if isinstance(self.row_mapping, range) and global_indexes:
+            start = self.row_mapping.start if self.row_mapping else global_indexes[0]
+            stop = self.row_mapping.stop if self.row_mapping else start
+            for index in global_indexes:
+                if index == stop:
+                    stop += 1
+                elif not start <= index < stop:
+                    self._materialize_row_mapping()
+                    break
+            else:
+                self.row_mapping = range(start, stop)
+                self._next_row = len(self.row_mapping)
+
+        if isinstance(self.row_mapping, dict):
+            for index in global_indexes:
+                if index not in self.row_mapping:
+                    if self._free_rows:
+                        row = self._free_rows.pop()
+                    else:
+                        row = self._next_row
+                        self._next_row += 1
+                    self.row_mapping[index] = row
         if len(self.row_mapping) == previous_size:
             return
         self._index_cache.clear()
@@ -500,21 +539,40 @@ class DataPartitionStatus:
             self._global_capacity = max(required, 2 * max(self._global_capacity, 1))
 
     def _indexed_rows(self, include_reserved: bool) -> tuple[Tensor, Tensor]:
-        """Reuse sorted global indexes and row lookups until partition membership changes."""
+        """Generate complete ranges directly; cache sorted lookups for subsets and irregular rows."""
+        include_reserved = include_reserved and bool(self.pre_allocated_global_indexes)
+        sample_count = len(self.global_indexes) + (len(self.pre_allocated_global_indexes) if include_reserved else 0)
+        if isinstance(self.row_mapping, range) and sample_count == len(self.row_mapping):
+            rows = torch.arange(sample_count, dtype=torch.long)
+            index_tensor = rows if self.row_mapping.start == 0 else rows + self.row_mapping.start
+            return index_tensor, rows
         if include_reserved not in self._index_cache:
             indexes = sorted(
                 self.global_indexes | self.pre_allocated_global_indexes if include_reserved else self.global_indexes
             )
-            self._index_cache[include_reserved] = torch.tensor(indexes, dtype=torch.long), self._rows_for(indexes)
+            index_tensor = torch.tensor(indexes, dtype=torch.long)
+            if isinstance(self.row_mapping, range):
+                rows = index_tensor if self.row_mapping.start == 0 else index_tensor - self.row_mapping.start
+            else:
+                rows = self._rows_for(indexes)
+            self._index_cache[include_reserved] = index_tensor, rows
         return self._index_cache[include_reserved]
 
     def _as_global_status(self, status: Tensor) -> Tensor:
         """Materialize global-indexed status only for unmasked queries and public snapshots."""
-        if status.shape[0] == self._global_capacity and all(index == row for index, row in self.row_mapping.items()):
+        indexes: Iterable[int]
+        rows: Iterable[int]
+        if isinstance(self.row_mapping, range):
+            indexes, rows = self.row_mapping, range(len(self.row_mapping))
+            identity = self.row_mapping.start == 0
+        else:
+            indexes, rows = self.row_mapping.keys(), self.row_mapping.values()
+            identity = all(index == row for index, row in self.row_mapping.items())
+        if status.shape[0] == self._global_capacity and identity:
             return status
         result = status.new_zeros((self._global_capacity, *status.shape[1:]))
         if self.row_mapping:
-            result[list(self.row_mapping)] = status[list(self.row_mapping.values())]
+            result[list(indexes)] = status[list(rows)]
         return result
 
     def ensure_samples_capacity(self, required_samples: int) -> None:
@@ -975,17 +1033,23 @@ class DataPartitionStatus:
         """Clear all production and optionally consumption data for given global_indexes."""
         try:
             self._index_cache.clear()
-            rows = [self.row_mapping[index] for index in indexes_to_release if index in self.row_mapping]
+            rows = self._rows_for([index for index in indexes_to_release if index in self.row_mapping])
             if self._production_status is not None:
                 self._production_status[rows, :] = 0
 
             if clear_consumption:
                 for consumption_tensor in self._consumption_status.values():
                     consumption_tensor[rows] = 0
-                for index in indexes_to_release:
-                    row = self.row_mapping.pop(index, None)
-                    if row is not None:
-                        self._free_rows.append(row)
+                if rows.numel():
+                    row_mapping = self._materialize_row_mapping()
+                    for index in indexes_to_release:
+                        row = row_mapping.pop(index, None)
+                        if row is not None:
+                            self._free_rows.append(row)
+                    if not row_mapping:
+                        self.row_mapping = range(0)
+                        self._next_row = 0
+                        self._free_rows.clear()
 
             self.global_indexes.difference_update(indexes_to_release)
 
@@ -1612,12 +1676,16 @@ class TransferQueueController:
                 and all(field_name in partition.field_name_mapping for field_name in data_fields)
             ):
                 field_indices = [partition.field_name_mapping[field_name] for field_name in data_fields]
-                rows = np.fromiter(
-                    (partition.row_mapping.get(index, -1) for index in batch_global_indexes),
-                    dtype=np.int64,
-                    count=batch_size,
-                )
-                in_range = rows >= 0
+                if isinstance(partition.row_mapping, range):
+                    rows = np.asarray(batch_global_indexes, dtype=np.int64) - partition.row_mapping.start
+                    in_range = (rows >= 0) & (rows < len(partition.row_mapping))
+                else:
+                    rows = np.fromiter(
+                        (partition.row_mapping.get(index, -1) for index in batch_global_indexes),
+                        dtype=np.int64,
+                        count=batch_size,
+                    )
+                    in_range = rows >= 0
                 if in_range.any():
                     row_idx = torch.from_numpy(rows[in_range])
                     col_idx = torch.as_tensor(field_indices, dtype=torch.long)
@@ -1937,7 +2005,7 @@ class TransferQueueController:
         for key, global_index in zip(keys, partition.kv_retrieve_indexes(keys), strict=True):
             if global_index is None:
                 continue
-            row = partition._production_status[partition.row_mapping[global_index]].tolist()
+            row = partition._production_status[partition._row_for(global_index)].tolist()
             ready[key] = sorted(
                 name for name, col in partition.field_name_mapping.items() if col < len(row) and row[col] == 1
             )
@@ -2087,7 +2155,7 @@ class TransferQueueController:
                     name
                     for name in fields
                     if not partition._production_status[
-                        partition.row_mapping[global_index], partition.field_name_mapping[name]
+                        partition._row_for(global_index), partition.field_name_mapping[name]
                     ]
                 ],
                 "links": {name: public_keys[source] for name, source in links.items()},
@@ -2214,7 +2282,7 @@ class TransferQueueController:
             for pos, source in enumerate(sources)
             if any(
                 name not in public.field_name_mapping
-                or public._production_status[public.row_mapping[source], public.field_name_mapping[name]] != 1
+                or public._production_status[public._row_for(source), public.field_name_mapping[name]] != 1
                 for name in fields
             )
         ]
