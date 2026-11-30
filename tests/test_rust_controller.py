@@ -147,7 +147,10 @@ def test_rust_checkpoint_validation_and_cross_backend_rejection(monkeypatch, ray
             tq.kv_put("local", partition, {"value": torch.tensor([1])}, tag={"name": "local"})
             tq.kv_put("shared", tq.PUBLIC_PARTITION, {"value": torch.tensor([2])})
             tq.kv_link("linked", partition, "shared", "value")
-            created_at = ray.get(actor.get_partition_snapshot.remote(partition)).created_at
+            snapshot = ray.get(actor.get_partition_snapshot.remote(partition))
+            created_at = snapshot.created_at
+            assert snapshot.allocated_samples_num == 2
+            assert snapshot.get_production_status_for_fields(["value"], mask=True)[1].flatten().tolist() == [1, 1]
             tq.save_checkpoint(rust_checkpoint)
 
             assert validate_checkpoint(rust_checkpoint, "rust", storage_units=1) is True

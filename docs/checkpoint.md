@@ -70,6 +70,25 @@ def load_checkpoint(
 
 Restore with the Controller backend that saved the checkpoint. The experimental Rust Controller writes a versioned `controller_state.msgpack` in place of `controller_state.pkl`. Keep the checkpoint directory stable throughout restore.
 
+### Converting legacy Python checkpoints
+
+The Python Controller now stores production and consumption tensors by partition-local row
+rather than global index. Its checkpoint format is version 2. Unversioned checkpoints from
+before this change must be converted before loading:
+
+```bash
+python scripts/convert_checkpoint.py /path/to/old_checkpoint /path/to/converted_checkpoint
+```
+
+Run this command from the repository with TransferQueue installed, using only trusted
+checkpoint files. The destination must not exist and must be outside the source directory.
+The script converts controller state, copies storage files unchanged, and validates the
+result before making the destination available. The original checkpoint is preserved.
+Load the converted directory with `tq.load_checkpoint` as usual.
+
+Rust checkpoints already use partition-local rows and are unchanged. This script does not
+convert between Python and Rust Controller backends.
+
 ## Checkpoint Directory Layout
 
 ```

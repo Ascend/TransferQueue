@@ -162,6 +162,41 @@ def test_sample_capacity_grows_geometrically(monkeypatch):
     assert partition.scan_data_status(["x"], "reader") == [0, 2, 3]
 
 
+def test_sparse_rows_reuse_capacity_without_reusing_consumption():
+    """Global ordering and per-task consumption survive reserved, cleared and reused local rows."""
+    import pickle
+
+    from transfer_queue.controller import DataPartitionStatus
+
+    partition = DataPartitionStatus(partition_id="sparse")
+    schema = {"x": {"dtype": "torch.int64", "shape": (1,)}}
+    partition.register_pre_allocated_indexes([100_000, 7, 2])
+    assert partition.activate_pre_allocated_indexes(2) == [2, 7]
+    assert partition.update_production_status([7, 2, 7], ["x"], schema)
+    partition.mark_consumed("reader", [2, 7])
+    partition.mark_consumed("other", [7])
+    assert partition.allocated_samples_num == 3
+
+    partition.clear_data([2, 2])
+    assert partition.update_production_status([200_000], ["x"], schema)
+    assert partition.allocated_samples_num == 3
+    indexes, consumed = partition.get_consumption_status("reader", mask=True)
+    assert indexes.tolist() == [7, 100_000, 200_000]
+    assert consumed.tolist() == [1, 0, 0]
+
+    partition.clear_data([7], clear_consumption=False)
+    assert partition.update_production_status([300_000], ["x"], schema)
+    assert partition.allocated_samples_num == 6
+    partition = pickle.loads(pickle.dumps(partition))
+    assert partition.get_statistics()["consumption_statistics"]["reader"]["consumed_samples"] == 1
+    assert partition.scan_data_status(["x"], "reader") == [200_000, 300_000]
+    assert partition.activate_pre_allocated_indexes(1) == [100_000]
+    assert partition.update_production_status([7, 100_000], ["x"], schema)
+    assert partition.scan_data_status(["x"], "other") == [100_000, 200_000, 300_000]
+    partition.reset_consumption()
+    assert partition.scan_data_status(["x"], "reader") == [7, 100_000, 200_000, 300_000]
+
+
 def test_partition_interface():
     """Test the partition interface design."""
     print("Testing partition interface design...")
@@ -212,7 +247,7 @@ def test_dynamic_expansion_scenarios():
         custom_backend_meta=None,
     )
     assert partition.total_samples_num == 3
-    assert partition.allocated_samples_num >= 11  # Should accommodate index 10
+    assert partition.allocated_samples_num == 3
     print("✓ Large index gaps handled correctly")
 
     # Scenario 2: Adding many fields dynamically
@@ -231,13 +266,13 @@ def test_dynamic_expansion_scenarios():
     # Scenario 3: Multiple tasks consuming same partition
     tasks = ["task1", "task2", "task3"]
     for task in tasks:
-        partition.get_consumption_status(task)
-        partition.mark_consumed(task, [0, 1])
+        partition.get_consumption_status(task, mask=True)
+        partition.mark_consumed(task, [0, 5])
 
     assert len(partition.consumption_status) == 3
     for task in tasks:
-        assert partition.consumption_status[task][0] == 1
-        assert partition.consumption_status[task][1] == 1
+        _, consumed = partition.get_consumption_status(task, mask=True)
+        assert consumed[:2].tolist() == [1, 1]
 
     print("✓ Multiple task consumption works")
 
@@ -595,10 +630,13 @@ def test_get_production_status_for_fields():
         if mask:
             assert torch.equal(status, expected)
         else:
-            assert status.shape == (partition.allocated_samples_num, 2)
+            assert status.shape == (1001, 2)
             assert torch.equal(status[indexes], expected)
             assert status.sum().item() == 3
         status.zero_()
+        global_index.zero_()
+
+    assert partition.allocated_samples_num == 3
 
     global_index, status = partition.get_production_status_for_fields(["field_b"], mask=True)
     assert torch.equal(global_index, indexes)
@@ -1288,15 +1326,13 @@ class TestFieldMetaIntegration:
 
     def test_clear_fields_keeps_samples_and_other_columns(self):
         """Clearing one sample's field leaves the field's schema for other samples intact."""
-        import torch
-
         partition = self._make_partition()
         t4 = {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}
         partition.update_production_status([0, 1, 2], ["pv", "ids"], {"pv": t4, "ids": t4})
         partition.keys_mapping = {"a": 0, "b": 1, "c": 2}
         partition.custom_meta = {0: {"tag": "a"}}
         partition.field_custom_backend_meta = {0: {"pv": "m0", "ids": "i0"}}
-        partition.consumption_status["task"] = torch.ones(3, dtype=torch.int8)
+        partition.mark_consumed("task", [0, 1, 2])
 
         partition.clear_fields([0], ["pv"])
 

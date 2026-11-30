@@ -22,6 +22,9 @@ Run with:
 import json
 import os
 import pickle
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 import ray
@@ -182,9 +185,13 @@ class TestCheckpointRoundtrip:
             gidx = snapshot.keys_mapping[key]
             assert snapshot.custom_meta[gidx]["idx"] == i
 
-    def test_multiple_partitions(self, tq_system, checkpoint_dir, controller):
+    @pytest.mark.parametrize("legacy_checkpoint", [False, True])
+    def test_multiple_partitions(self, tq_system, checkpoint_dir, controller, legacy_checkpoint):
+        if legacy_checkpoint and ray.get(controller.get_config.remote()).controller.backend == "rust":
+            pytest.skip("Legacy Python checkpoint conversion does not apply to Rust")
         # Define test data
         partitions_data = {f"part_{i}": (torch.full((2, 4), i, dtype=torch.long), torch.ones(2, 4)) for i in range(3)}
+        consumed_indexes = {}
 
         # Put
         for pid, (iids, mask) in partitions_data.items():
@@ -194,12 +201,70 @@ class TestCheckpointRoundtrip:
                 fields=TensorDict({"input_ids": iids, "attention_mask": mask}, batch_size=2),
                 tags=[{}, {}],
             )
+            consumed_indexes[pid] = (
+                tq.get_client().get_meta(["input_ids"], 1, pid, task_name="reader").global_indexes[0]
+            )
+
+        if legacy_checkpoint:
+            ray.get(controller.get_metadata.remote([], "cleared", mode="insert", batch_size=1))
+            cleared = ray.get(
+                controller.get_metadata.remote([], "cleared", mode="fetch", batch_size=1, task_name="reader")
+            )
+            ray.get(
+                controller.clear_meta.remote(cleared.global_indexes, cleared.partition_ids, clear_consumption=False)
+            )
 
         # Save
         tq.save_checkpoint(checkpoint_dir)
 
+        if legacy_checkpoint:
+            controller_file = checkpoint_dir / "controller_state.pkl"
+            with controller_file.open("rb") as stream:
+                state = pickle.load(stream)
+            state.pop("format_version")
+            for partition in state["partitions"].values():
+                production = partition.production_status.clone()
+                consumption = {task: tensor.clone() for task, tensor in partition.consumption_status.items()}
+                for name in (
+                    "row_mapping",
+                    "_next_row",
+                    "_free_rows",
+                    "_global_capacity",
+                    "_production_status",
+                    "_consumption_status",
+                ):
+                    vars(partition).pop(name)
+                vars(partition).update(production_status=production, consumption_status=consumption)
+            with controller_file.open("wb") as stream:
+                pickle.dump(state, stream)
+            with pytest.raises(RuntimeError, match="convert_checkpoint.py"):
+                ray.get(controller.load_checkpoint.remote(str(controller_file)))
+
+            original_files = {
+                path.relative_to(checkpoint_dir): path.read_bytes()
+                for path in checkpoint_dir.rglob("*")
+                if path.is_file()
+            }
+            converted = checkpoint_dir.with_name("converted")
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(Path(__file__).resolve().parents[2] / "scripts/convert_checkpoint.py"),
+                    str(checkpoint_dir),
+                    str(converted),
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            for relative_path, content in original_files.items():
+                assert (checkpoint_dir / relative_path).read_bytes() == content
+                if relative_path.name != "controller_state.pkl":
+                    assert (converted / relative_path).read_bytes() == content
+            checkpoint_dir = converted
+
         # Wipe
-        for pid in partitions_data:
+        for pid in ray.get(controller.list_partitions.remote()):
             ray.get(controller.clear_partition.remote(pid))
 
         # Load
@@ -209,6 +274,13 @@ class TestCheckpointRoundtrip:
         for pid, (iids, _) in partitions_data.items():
             retrieved = tq.kv_batch_get(keys=[f"{pid}_k0", f"{pid}_k1"], partition_id=pid, select_fields=["input_ids"])
             _assert_tensor_equal(retrieved["input_ids"], iids)
+            indexes, consumed = tq.get_client().get_consumption_status("reader", pid)
+            assert len(indexes) == 2
+            assert consumed.tolist() == [int(index == consumed_indexes[pid]) for index in indexes.tolist()]
+        if legacy_checkpoint:
+            cleared_snapshot = ray.get(controller.get_partition_snapshot.remote("cleared"))
+            assert cleared_snapshot.global_indexes == set()
+            assert cleared_snapshot.get_statistics()["consumption_statistics"]["reader"]["consumed_samples"] == 1
 
     def test_user_metadata_preserved(self, tq_system, checkpoint_dir):
         # Define test data

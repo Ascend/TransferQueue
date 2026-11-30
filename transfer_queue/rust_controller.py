@@ -17,7 +17,6 @@ import os
 from uuid import uuid4
 
 import ray
-import torch
 import zmq
 from msgspec import msgpack
 from omegaconf import DictConfig
@@ -44,8 +43,7 @@ def _partition_from_snapshot(name: str, snapshot: dict) -> DataPartitionStatus:
     """Materialize a Python ``DataPartitionStatus`` view from a Rust partition snapshot."""
     indexes = snapshot["indexes"]
     partition = DataPartitionStatus(partition_id=name, created_at=snapshot["created_at"])
-    if indexes:
-        partition.ensure_samples_capacity(max(indexes) + 1)
+    partition._ensure_rows(indexes)
     partition.ensure_fields_capacity(len(snapshot["fields"]))
     partition.global_indexes = set(_bitmap_indexes(snapshot["active"], indexes))
     partition.pre_allocated_global_indexes = set(snapshot["reserved"])
@@ -63,7 +61,7 @@ def _partition_from_snapshot(name: str, snapshot: dict) -> DataPartitionStatus:
             partition.linked_by.setdefault(source, set()).add(index)
     for col, (name, field) in enumerate(snapshot["fields"].items()):
         partition.field_name_mapping[name] = col
-        partition.production_status[_bitmap_indexes(field["ready"], indexes), col] = 1
+        partition._production_status[partition._rows_for(_bitmap_indexes(field["ready"], indexes)), col] = 1
         schema = field["schema"]
         if schema is not None:
             dtype = schema["dtype"]
@@ -79,9 +77,7 @@ def _partition_from_snapshot(name: str, snapshot: dict) -> DataPartitionStatus:
                 },
             )
     for task, bitmap in snapshot["consumed"].items():
-        consumed = torch.zeros(partition.allocated_samples_num, dtype=torch.int8)
-        consumed[_bitmap_indexes(bitmap, indexes)] = 1
-        partition.consumption_status[task] = consumed
+        partition.mark_consumed(task, _bitmap_indexes(bitmap, indexes))
     return partition
 
 

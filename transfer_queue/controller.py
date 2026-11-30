@@ -40,6 +40,7 @@ from transfer_queue.metadata import (
 )
 from transfer_queue.sampler import BaseSampler, SequentialSampler
 from transfer_queue.utils import serial_utils
+from transfer_queue.utils.checkpoint_utils import PYTHON_CONTROLLER_CHECKPOINT_VERSION
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
@@ -67,7 +68,8 @@ PUBLIC_PARTITION = "__public__"
 
 def _fields_ready_in_all(partition: "DataPartitionStatus", global_indexes: list[int]) -> list[str]:
     """Return the fields every one of ``global_indexes`` has produced, all fields for no rows."""
-    col_mask = (partition.production_status[global_indexes, :].sum(dim=0) == len(global_indexes)).tolist()
+    rows = partition._rows_for(global_indexes)
+    col_mask = (partition._production_status[rows, :].sum(dim=0) == len(global_indexes)).tolist()
     return [name for name, col in partition.field_name_mapping.items() if col < len(col_mask) and col_mask[col]]
 
 
@@ -323,28 +325,33 @@ class FieldMeta:
 
 @dataclass
 class DataPartitionStatus:
-    """
-    Robust status information for a data partition with dynamic expansion support.
+    """Track a partition's production, consumption and metadata with expandable state tensors.
 
-    This class tracks the production and consumption status of data within a specific
-    partition (e.g., "train@global_batch_0", "inference@kv_cache_1") with full support
-    for dynamic row and column expansion.
+    State tensors use local rows; metadata and public status views use global indexes.
     """
 
     partition_id: str
     created_at: float = field(default_factory=time.time)
 
-    # Production status tensor - dynamically expandable
+    # State tensors use partition-local rows; payloads and metadata keep global indexes.
     # Values: 0 = not produced, 1 = ready for consumption
     TQ_PRE_ALLOC_SAMPLE_NUM = int(os.environ.get("TQ_PRE_ALLOC_SAMPLE_NUM", 1))
 
-    production_status: Tensor = field(
+    _production_status: Tensor = field(
         default_factory=lambda: torch.zeros(DataPartitionStatus.TQ_PRE_ALLOC_SAMPLE_NUM, 1, dtype=torch.int8)
     )
 
     # Consumption status per task - task_name -> consumption_tensor
     # Each tensor tracks which samples have been consumed by that task
-    consumption_status: dict[str, Tensor] = field(default_factory=dict)
+    _consumption_status: dict[str, Tensor] = field(default_factory=dict)
+
+    row_mapping: dict[int, int] = field(default_factory=dict)  # global index -> local row
+    _free_rows: list[int] = field(default_factory=list)
+    _next_row: int = 0
+    # Public snapshots and unmasked queries expose global-indexed tensors.
+    # Track their extent without reserving those empty rows in live state.
+    _global_capacity: int = field(default_factory=lambda: DataPartitionStatus.TQ_PRE_ALLOC_SAMPLE_NUM)
+    _index_cache: dict[bool, tuple[Tensor, Tensor]] = field(default_factory=dict, repr=False)
 
     # Global indexes
     global_indexes: set[int] = field(
@@ -378,7 +385,10 @@ class DataPartitionStatus:
 
     def __setstate__(self, state: dict[str, Any]) -> None:
         # Controller checkpoints pickle partitions; ones saved before kv_link have no links.
-        self.__dict__.update({"links": {}, "linked_by": {}, "ever_linked": set(), **state})
+        self.__dict__.update({"links": {}, "linked_by": {}, "ever_linked": set(), "_index_cache": {}, **state})
+
+    def __getstate__(self) -> dict[str, Any]:
+        return {name: value for name, value in self.__dict__.items() if name != "_index_cache"}
 
     # Dynamic configuration - these are computed from the current state
     @property
@@ -394,12 +404,22 @@ class DataPartitionStatus:
     @property
     def allocated_fields_num(self) -> int:
         """Current number of allocated columns in the tensor."""
-        return self.production_status.shape[1]
+        return self._production_status.shape[1]
 
     @property
     def allocated_samples_num(self) -> int:
-        """Current number of allocated rows in the tensor."""
-        return self.production_status.shape[0]
+        """Allocated partition-local rows, including spare capacity."""
+        return self._production_status.shape[0]
+
+    @property
+    def production_status(self) -> Tensor:
+        """Global-indexed readiness; sparse partitions materialize a copy on access."""
+        return self._as_global_status(self._production_status)
+
+    @property
+    def consumption_status(self) -> dict[str, Tensor]:
+        """Global-indexed consumption per task; sparse partitions materialize copies."""
+        return {task: self._as_global_status(status) for task, status in self._consumption_status.items()}
 
     # ==================== Index Pre-Allocation Methods ====================
     def register_pre_allocated_indexes(self, allocated_indexes: list[int]):
@@ -419,12 +439,9 @@ class DataPartitionStatus:
             return
 
         self.pre_allocated_global_indexes.update(allocated_indexes)
+        self._index_cache.clear()
 
-        # Expand the state matrices
-        max_sample_idx = max(allocated_indexes)
-        required_samples = max_sample_idx + 1
-
-        self.ensure_samples_capacity(required_samples)
+        self._ensure_rows(allocated_indexes)
 
         logger.debug(f"Pre-allocated indexes in {self.partition_id}: {allocated_indexes}")
 
@@ -454,10 +471,52 @@ class DataPartitionStatus:
 
         self.global_indexes.update(global_index_to_allocate)
         self.pre_allocated_global_indexes.difference_update(set(global_index_to_allocate))
+        self._index_cache.clear()
 
         return global_index_to_allocate
 
     # ==================== Dynamic Expansion Methods ====================
+    def _rows_for(self, global_indexes: Sequence[int]) -> Tensor:
+        """Resolve global indexes without allocating or activating samples."""
+        return torch.tensor([self.row_mapping[index] for index in global_indexes], dtype=torch.long)
+
+    def _ensure_rows(self, global_indexes: list[int]) -> None:
+        """Assign rows to new indexes, reusing cleared slots before growing the tensors."""
+        previous_size = len(self.row_mapping)
+        for index in global_indexes:
+            if index not in self.row_mapping:
+                if self._free_rows:
+                    row = self._free_rows.pop()
+                else:
+                    row = self._next_row
+                    self._next_row += 1
+                self.row_mapping[index] = row
+        if len(self.row_mapping) == previous_size:
+            return
+        self._index_cache.clear()
+        self.ensure_samples_capacity(self._next_row)
+        required = max(global_indexes, default=-1) + 1
+        if required > self._global_capacity:
+            self._global_capacity = max(required, 2 * max(self._global_capacity, 1))
+
+    def _indexed_rows(self, include_reserved: bool) -> tuple[Tensor, Tensor]:
+        """Reuse sorted global indexes and row lookups until partition membership changes."""
+        if include_reserved not in self._index_cache:
+            indexes = sorted(
+                self.global_indexes | self.pre_allocated_global_indexes if include_reserved else self.global_indexes
+            )
+            self._index_cache[include_reserved] = torch.tensor(indexes, dtype=torch.long), self._rows_for(indexes)
+        return self._index_cache[include_reserved]
+
+    def _as_global_status(self, status: Tensor) -> Tensor:
+        """Materialize global-indexed status only for unmasked queries and public snapshots."""
+        if status.shape[0] == self._global_capacity and all(index == row for index, row in self.row_mapping.items()):
+            return status
+        result = status.new_zeros((self._global_capacity, *status.shape[1:]))
+        if self.row_mapping:
+            result[list(self.row_mapping)] = status[list(self.row_mapping.values())]
+        return result
+
     def ensure_samples_capacity(self, required_samples: int) -> None:
         """
         Ensure the production status tensor has enough rows for the required samples.
@@ -470,17 +529,17 @@ class DataPartitionStatus:
         if required_samples > current_sample_space:
             # Leave room for incremental inserts so they do not copy every status tensor on each append.
             new_samples = max(required_samples, 2 * max(current_sample_space, 1))
-            new_fields = self.production_status.shape[1]
+            new_fields = self._production_status.shape[1]
 
             expanded_tensor = torch.zeros(new_samples, new_fields, dtype=torch.int8)
-            expanded_tensor[:current_sample_space, :] = self.production_status
-            self.production_status = expanded_tensor
+            expanded_tensor[:current_sample_space, :] = self._production_status
+            self._production_status = expanded_tensor
 
             # Update consumption tensors for all tasks
-            for task_name, consumption_tensor in self.consumption_status.items():
+            for task_name, consumption_tensor in self._consumption_status.items():
                 expanded_consumption = torch.zeros(new_samples, dtype=torch.int8)
                 expanded_consumption[:current_sample_space] = consumption_tensor
-                self.consumption_status[task_name] = expanded_consumption
+                self._consumption_status[task_name] = expanded_consumption
 
             logger.debug(f"Expanded partition {self.partition_id} from {current_sample_space} to {new_samples} samples")
 
@@ -492,16 +551,16 @@ class DataPartitionStatus:
             required_fields: Minimum number of fields needed
         """
 
-        current_fields = self.production_status.shape[1]
+        current_fields = self._production_status.shape[1]
         if required_fields > current_fields:
             # Expand columns
             expansion_needed = required_fields - current_fields
             new_fields = current_fields + expansion_needed
-            new_samples = self.production_status.shape[0]
+            new_samples = self._production_status.shape[0]
 
             expanded_tensor = torch.zeros(new_samples, new_fields, dtype=torch.int8)
-            expanded_tensor[:, :current_fields] = self.production_status
-            self.production_status = expanded_tensor
+            expanded_tensor[:, :current_fields] = self._production_status
+            self._production_status = expanded_tensor
 
             logger.debug(f"Expanded partition {self.partition_id} from {current_fields} to {new_fields} fields")
 
@@ -549,12 +608,8 @@ class DataPartitionStatus:
             # Derive field_names from field_schema to guarantee consistency
             field_names = list(field_schema.keys())
 
-            # Determine required capacity
-            max_sample_idx = max(global_indices) if global_indices else -1
-            required_samples = max_sample_idx + 1
-
-            # Ensure we have enough rows
-            self.ensure_samples_capacity(required_samples)
+            self._ensure_rows(global_indices)
+            rows = self._rows_for(global_indices)
 
             # Register new fields if needed
             new_fields = [f for f in field_names if f not in self.field_name_mapping]
@@ -567,14 +622,16 @@ class DataPartitionStatus:
                 self.ensure_fields_capacity(required_fields)
 
             # Update production status
-            if self.production_status is not None and global_indices and field_names:
+            if self._production_status is not None and global_indices and field_names:
                 field_indices = [self.field_name_mapping.get(f) for f in field_names]
-                self.production_status[torch.tensor(global_indices)[:, None], torch.tensor(field_indices)] = int(ready)
+                self._production_status[rows[:, None], torch.tensor(field_indices)] = int(ready)
 
             # Update field metadata
             self._update_field_metadata(global_indices, field_schema, custom_backend_meta)
 
             # Save these global_indexes and promote any pre-allocated slots now holding data.
+            if not self.global_indexes.issuperset(global_indices):
+                self._index_cache.clear()
             self.global_indexes.update(global_indices)
             if self.pre_allocated_global_indexes:
                 self.pre_allocated_global_indexes.difference_update(global_indices)
@@ -645,10 +702,10 @@ class DataPartitionStatus:
 
     def _get_consumption_tensor(self, task_name: str) -> Tensor:
         """Return a task's consumption tensor, creating it at the current sample capacity."""
-        status = self.consumption_status.get(task_name)
+        status = self._consumption_status.get(task_name)
         if status is None:
             status = torch.zeros(self.allocated_samples_num, dtype=torch.int8)
-            self.consumption_status[task_name] = status
+            self._consumption_status[task_name] = status
         return status
 
     def mark_consumed(self, task_name: str, global_indices: list[int]):
@@ -664,7 +721,7 @@ class DataPartitionStatus:
             consumption_status = self._get_consumption_tensor(task_name)
 
             if consumption_status.numel() > 0 and global_indices:
-                consumption_status[global_indices] = 1
+                consumption_status[self._rows_for(global_indices)] = 1
         except Exception as e:
             logger.error(
                 f"Error marking samples consumed for partition {self.partition_id}, task {task_name}: {e}. "
@@ -690,18 +747,13 @@ class DataPartitionStatus:
 
         consumption_status = self._get_consumption_tensor(task_name)
 
-        # Get consumption status for requested task
-        partition_global_index = torch.tensor(
-            sorted(self.global_indexes | self.pre_allocated_global_indexes), dtype=torch.long
-        )
+        partition_global_index, rows = self._indexed_rows(include_reserved=True)
 
         if mask:
-            if partition_global_index.numel() == 0:
-                empty_status = consumption_status.new_zeros(0)
-                return partition_global_index, empty_status
-            self.ensure_samples_capacity(int(partition_global_index[-1]) + 1)
-            consumption_status = self.consumption_status[task_name][partition_global_index]
-        return partition_global_index, consumption_status
+            consumption_status = consumption_status[rows]
+        else:
+            consumption_status = self._as_global_status(consumption_status)
+        return partition_global_index.clone(), consumption_status
 
     def reset_consumption(self, task_name: str | None = None):
         """
@@ -716,12 +768,12 @@ class DataPartitionStatus:
         """
         if task_name is not None:
             # Reset specific task
-            if task_name in self.consumption_status:
-                self.consumption_status[task_name].zero_()
+            if task_name in self._consumption_status:
+                self._consumption_status[task_name].zero_()
                 logger.debug(f"Reset consumption status for task '{task_name}' in partition {self.partition_id}")
         else:
             # Reset all tasks
-            for name, status_tensor in self.consumption_status.items():
+            for name, status_tensor in self._consumption_status.items():
                 status_tensor.zero_()
             logger.debug(f"Reset consumption status for all tasks in partition {self.partition_id}")
 
@@ -753,16 +805,14 @@ class DataPartitionStatus:
         # are reordered or repeated.
         field_indices = sorted({self.field_name_mapping[field] for field in field_names})
 
-        partition_global_index = torch.tensor(
-            sorted(self.global_indexes | self.pre_allocated_global_indexes), dtype=torch.long
-        )
+        partition_global_index, rows = self._indexed_rows(include_reserved=True)
 
         if mask:
-            production_status = self.production_status[partition_global_index[:, None], field_indices]
+            production_status = self._production_status[rows[:, None], field_indices]
         else:
-            production_status = self.production_status[:, field_indices]
+            production_status = self._as_global_status(self._production_status[:, field_indices])
 
-        return partition_global_index, production_status
+        return partition_global_index.clone(), production_status
 
     # ==================== Data Scanning and Query Methods ====================
     def scan_data_status(self, field_names: list[str], task_name: str) -> list[int]:
@@ -789,13 +839,14 @@ class DataPartitionStatus:
             return []
 
         # Scan active rows in index order so spare capacity never enters filtering or empty-field fetches.
-        active = torch.tensor(sorted(self.global_indexes), dtype=torch.long)
-        unconsumed = active[consumption_status[active] == 0]
+        active, rows = self._indexed_rows(include_reserved=False)
+        not_consumed = consumption_status[rows] == 0
+        unconsumed = active[not_consumed]
         if not field_names or unconsumed.numel() == 0:
             return unconsumed.tolist()
 
         field_indices = [self.field_name_mapping[field] for field in field_names]
-        relevant_status = self.production_status[unconsumed[:, None], field_indices]
+        relevant_status = self._production_status[rows[not_consumed, None], field_indices]
         all_fields_ready = torch.all(relevant_status, dim=1)
         return unconsumed[all_fields_ready].tolist()
 
@@ -879,11 +930,11 @@ class DataPartitionStatus:
             "total_fields_num": self.total_fields_num,
             "allocated_samples_num": self.allocated_samples_num,
             "allocated_fields_num": self.allocated_fields_num,
-            "registered_tasks": list(self.consumption_status.keys()),
+            "registered_tasks": list(self._consumption_status.keys()),
         }
 
-        if self.production_status is not None:
-            produced_samples = torch.any(self.production_status == 1, dim=1).sum().item()
+        if self._production_status is not None:
+            produced_samples = torch.any(self._production_status == 1, dim=1).sum().item()
             stats["produced_samples"] = produced_samples
             stats["production_progress"] = (
                 produced_samples / self.total_samples_num if self.total_samples_num > 0 else 0
@@ -892,7 +943,7 @@ class DataPartitionStatus:
             # Field-wise production statistics
             field_stats = {}
             for field_name, field_idx in self.field_name_mapping.items():
-                field_produced = (self.production_status[:, field_idx] == 1).sum().item()
+                field_produced = (self._production_status[:, field_idx] == 1).sum().item()
                 field_stats[field_name] = {
                     "produced_samples": field_produced,
                     "production_progress": (
@@ -903,7 +954,7 @@ class DataPartitionStatus:
 
         # Consumption statistics per task
         consumption_stats = {}
-        for task_name, consumption_tensor in self.consumption_status.items():
+        for task_name, consumption_tensor in self._consumption_status.items():
             consumed_samples = (consumption_tensor == 1).sum().item()
             consumption_stats[task_name] = {
                 "consumed_samples": consumed_samples,
@@ -917,34 +968,24 @@ class DataPartitionStatus:
 
     # ==================== Serialization ====================
     def to_snapshot(self):
-        """
-        Get a snapshot of partition status information.
-
-        Returns:
-            DataPartitionStatus object
-        """
-
-        cls = self.__class__
-        snapshot = cls.__new__(cls)
-
-        for name, value in self.__dict__.items():
-            if isinstance(value, Tensor):
-                new_val = value.clone().detach()
-            else:
-                new_val = copy.deepcopy(value)
-
-            setattr(snapshot, name, new_val)
-        return snapshot
+        """Return an isolated copy; public tensor views retain global indexing."""
+        return copy.deepcopy(self)
 
     def clear_data(self, indexes_to_release: list[int], clear_consumption: bool = True):
         """Clear all production and optionally consumption data for given global_indexes."""
         try:
-            if self.production_status is not None:
-                self.production_status[indexes_to_release, :] = 0
+            self._index_cache.clear()
+            rows = [self.row_mapping[index] for index in indexes_to_release if index in self.row_mapping]
+            if self._production_status is not None:
+                self._production_status[rows, :] = 0
 
             if clear_consumption:
-                for consumption_tensor in self.consumption_status.values():
-                    consumption_tensor[indexes_to_release] = 0
+                for consumption_tensor in self._consumption_status.values():
+                    consumption_tensor[rows] = 0
+                for index in indexes_to_release:
+                    row = self.row_mapping.pop(index, None)
+                    if row is not None:
+                        self._free_rows.append(row)
 
             self.global_indexes.difference_update(indexes_to_release)
 
@@ -976,10 +1017,11 @@ class DataPartitionStatus:
 
     def clear_fields(self, global_indexes: list[int], field_names: list[str]):
         """Mark fields as never written for these samples; keys, tags, consumption and indexes stay."""
+        rows = self._rows_for(global_indexes)
         for field_name in field_names:
             col = self.field_name_mapping.get(field_name)
             if col is not None:
-                self.production_status[global_indexes, col] = 0
+                self._production_status[rows, col] = 0
             field_meta = self.field_metadata.get(field_name)
             if field_meta is not None:
                 field_meta.remove_samples(global_indexes)
@@ -1213,8 +1255,7 @@ class TransferQueueController:
             indexes.extend(self.index_manager.allocate_indexes(partition.partition_id, count - len(indexes)))
 
         partition.global_indexes.update(indexes)
-        if indexes:
-            partition.ensure_samples_capacity(max(indexes) + 1)
+        partition._ensure_rows(indexes)
         return indexes
 
     def get_partition_index_range(self, partition_id: str) -> list[int]:
@@ -1566,18 +1607,22 @@ class TransferQueueController:
         else:  # force_fetch
             production_status = np.zeros(batch_size, dtype=np.int8)
             if (
-                partition.production_status is not None
+                partition._production_status is not None
                 and data_fields
                 and all(field_name in partition.field_name_mapping for field_name in data_fields)
             ):
                 field_indices = [partition.field_name_mapping[field_name] for field_name in data_fields]
-                rows = np.fromiter(batch_global_indexes, dtype=np.int64, count=batch_size)
-                in_range = rows < partition.production_status.shape[0]
+                rows = np.fromiter(
+                    (partition.row_mapping.get(index, -1) for index in batch_global_indexes),
+                    dtype=np.int64,
+                    count=batch_size,
+                )
+                in_range = rows >= 0
                 if in_range.any():
                     row_idx = torch.from_numpy(rows[in_range])
                     col_idx = torch.as_tensor(field_indices, dtype=torch.long)
                     ready = (
-                        (partition.production_status[row_idx[:, None], col_idx] == 1).all(dim=1).to(torch.int8).numpy()
+                        (partition._production_status[row_idx[:, None], col_idx] == 1).all(dim=1).to(torch.int8).numpy()
                     )
                     production_status[in_range] = ready
 
@@ -1660,8 +1705,8 @@ class TransferQueueController:
             fields = [
                 name for name, meta in partition.field_metadata.items() if not meta.global_indexes.isdisjoint(indexes)
             ]
-            if existing and partition.production_status is not None:
-                partition.production_status[existing, :] = 0
+            if existing and partition._production_status is not None:
+                partition._production_status[partition._rows_for(existing), :] = 0
             batches.append(self.generate_batch_meta(partition_id, indexes, fields, mode="force_fetch"))
         return batches
 
@@ -1892,7 +1937,7 @@ class TransferQueueController:
         for key, global_index in zip(keys, partition.kv_retrieve_indexes(keys), strict=True):
             if global_index is None:
                 continue
-            row = partition.production_status[global_index].tolist()
+            row = partition._production_status[partition.row_mapping[global_index]].tolist()
             ready[key] = sorted(
                 name for name, col in partition.field_name_mapping.items() if col < len(row) and row[col] == 1
             )
@@ -2041,7 +2086,9 @@ class TransferQueueController:
                 "unfinalized": [
                     name
                     for name in fields
-                    if not partition.production_status[global_index, partition.field_name_mapping[name]]
+                    if not partition._production_status[
+                        partition.row_mapping[global_index], partition.field_name_mapping[name]
+                    ]
                 ],
                 "links": {name: public_keys[source] for name, source in links.items()},
                 "tag": partition.custom_meta.get(global_index, {}),
@@ -2167,7 +2214,7 @@ class TransferQueueController:
             for pos, source in enumerate(sources)
             if any(
                 name not in public.field_name_mapping
-                or public.production_status[source, public.field_name_mapping[name]] != 1
+                or public._production_status[public.row_mapping[source], public.field_name_mapping[name]] != 1
                 for name in fields
             )
         ]
@@ -2787,8 +2834,9 @@ class TransferQueueController:
         """
         try:
             state = {
+                "format_version": PYTHON_CONTROLLER_CHECKPOINT_VERSION,
                 "controller_id": self.controller_id,
-                "partitions": {pid: p.to_snapshot() for pid, p in self.partitions.items()},
+                "partitions": copy.deepcopy(self.partitions),
                 "index_manager": {
                     "partition_to_indexes": dict(copy.deepcopy(self.index_manager.partition_to_indexes)),
                     "reusable_indexes": list(self.index_manager.reusable_indexes),
@@ -2815,6 +2863,12 @@ class TransferQueueController:
         try:
             with open(path, "rb") as f:
                 state = pickle.load(f)
+
+            if state.get("format_version") != PYTHON_CONTROLLER_CHECKPOINT_VERSION:
+                raise ValueError(
+                    "Unsupported Python controller checkpoint format; "
+                    "convert older checkpoints with scripts/convert_checkpoint.py"
+                )
 
             self.controller_id = state["controller_id"]
             self.partitions = state["partitions"]

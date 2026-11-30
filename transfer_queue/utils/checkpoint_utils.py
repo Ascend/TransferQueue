@@ -24,6 +24,8 @@ from transfer_queue.utils.serial_utils import validate_metadata_dicts
 
 logger = get_logger(__name__)
 
+PYTHON_CONTROLLER_CHECKPOINT_VERSION = 2
+
 _METADATA_FILE = "metadata.json"
 _CONTROLLER_FILE = "controller_state.pkl"
 _RUST_CONTROLLER_FILE = "controller_state.msgpack"
@@ -82,6 +84,12 @@ def validate_checkpoint(
             or not isinstance(state["partitions"], dict)
         ):
             raise ValueError("controller checkpoint is missing required top-level keys")
+
+        if state.get("format_version") != PYTHON_CONTROLLER_CHECKPOINT_VERSION:
+            raise ValueError(
+                "Unsupported Python controller checkpoint format; "
+                "convert older checkpoints with scripts/convert_checkpoint.py"
+            )
 
         im = state["index_manager"]
         if (
