@@ -177,8 +177,8 @@ class RoutingGroup(NamedTuple):
     batch_positions: list[int]  # corresponding positions in the original batch
 
 
-class _ReadRow(NamedTuple):
-    """A source row and parser argument shared by its output positions."""
+class _ReadMapping(NamedTuple):
+    """Map a source row and parser argument to output positions."""
 
     global_index: int
     parser_arg: Any
@@ -765,13 +765,13 @@ class AsyncSimpleStorageManager(StorageManager):
 
         # Parsers see each row's fields together. Own rows keep each occurrence's argument;
         # links share a read only when the source, field set and parser argument match.
-        rows_by_fields: dict[tuple[str, ...], list[_ReadRow]] = defaultdict(list)
-        linked_rows: dict[tuple, _ReadRow] = {}
+        rows_by_fields: dict[tuple[str, ...], list[_ReadMapping]] = defaultdict(list)
+        linked_rows: dict[tuple, _ReadMapping] = {}
         for pos, (global_index, links) in enumerate(zip(metadata.global_indexes, metadata._links, strict=True)):
             parser_arg = None if parser_args is None else parser_args[pos]
             own = tuple(f for f in metadata.field_names if f not in links)
             if own:
-                rows_by_fields[own].append(_ReadRow(global_index, parser_arg, [pos]))
+                rows_by_fields[own].append(_ReadMapping(global_index, parser_arg, [pos]))
             fields_by_source: dict[int, list[str]] = defaultdict(list)
             for field in metadata.field_names:
                 if field in links:
@@ -780,7 +780,7 @@ class AsyncSimpleStorageManager(StorageManager):
                 fields = tuple(source_fields)
                 linked = (source, fields, _parser_arg_identity(parser_arg, pos))
                 if linked not in linked_rows:
-                    linked_rows[linked] = _ReadRow(source, parser_arg, [])
+                    linked_rows[linked] = _ReadMapping(source, parser_arg, [])
                     rows_by_fields[fields].append(linked_rows[linked])
                 linked_rows[linked].output_positions.append(pos)
 
