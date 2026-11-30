@@ -67,7 +67,7 @@ PUBLIC_PARTITION = "__public__"
 
 def _fields_ready_in_all(partition: "DataPartitionStatus", global_indexes: list[int]) -> list[str]:
     """Return the fields every one of ``global_indexes`` has produced, all fields for no rows."""
-    col_mask = partition.production_status[global_indexes, :].sum(dim=0).reshape(-1) == len(global_indexes)
+    col_mask = (partition.production_status[global_indexes, :].sum(dim=0) == len(global_indexes)).tolist()
     return [name for name, col in partition.field_name_mapping.items() if col < len(col_mask) and col_mask[col]]
 
 
@@ -728,7 +728,7 @@ class DataPartitionStatus:
             if partition_global_index.numel() == 0:
                 empty_status = self.consumption_status[task_name].new_zeros(0)
                 return partition_global_index, empty_status
-            self.ensure_samples_capacity(max(partition_global_index) + 1)
+            self.ensure_samples_capacity(int(partition_global_index[-1]) + 1)
             consumption_status = self.consumption_status[task_name][partition_global_index]
         else:
             consumption_status = self.consumption_status[task_name]
@@ -780,20 +780,18 @@ class DataPartitionStatus:
             if field_name not in self.field_name_mapping:
                 return None, None
 
-        # Create column mask for requested fields
-        col_mask = torch.zeros(self.allocated_fields_num, dtype=torch.bool)
-        field_indices = [self.field_name_mapping[field] for field in field_names]
-        if field_indices:
-            col_mask[field_indices] = True
-
-        production_status = self.production_status[:, col_mask]
+        # Status columns follow registration order, even when requested fields
+        # are reordered or repeated.
+        field_indices = sorted({self.field_name_mapping[field] for field in field_names})
 
         partition_global_index = torch.tensor(
             sorted(self.global_indexes | self.pre_allocated_global_indexes), dtype=torch.long
         )
 
         if mask:
-            production_status = production_status[partition_global_index]
+            production_status = self.production_status[partition_global_index[:, None], field_indices]
+        else:
+            production_status = self.production_status[:, field_indices]
 
         return partition_global_index, production_status
 
@@ -1938,7 +1936,7 @@ class TransferQueueController:
         for key, global_index in zip(keys, partition.kv_retrieve_indexes(keys), strict=True):
             if global_index is None:
                 continue
-            row = partition.production_status[global_index]
+            row = partition.production_status[global_index].tolist()
             ready[key] = sorted(
                 name for name, col in partition.field_name_mapping.items() if col < len(row) and row[col] == 1
             )

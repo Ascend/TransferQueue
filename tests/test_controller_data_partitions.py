@@ -569,66 +569,40 @@ class TestUpdateFieldMetadata:
 
 
 def test_get_production_status_for_fields():
-    """Test get_production_status_for_fields method with mask parameter."""
-    print("Testing get_production_status_for_fields...")
-
+    """Queries preserve column order and include reserved rows without exposing spare capacity."""
     import torch
 
     from transfer_queue.controller import DataPartitionStatus
 
     partition = DataPartitionStatus(partition_id="production_status_test")
-
-    # Add some data first (using non-contiguous indices)
-    partition.update_production_status(
-        global_indices=[0, 1, 2, 3, 9],
-        field_names=["field_a", "field_b"],
+    partition.register_pre_allocated_indexes([2, 7, 1000])
+    assert partition.update_production_status(
+        global_indices=[2, 7],
+        field_names=["field_b", "field_a"],
         field_schema={
-            "field_a": {"dtype": "torch.int64", "shape": (32,)},
             "field_b": {"dtype": "torch.bool", "shape": (32,)},
+            "field_a": {"dtype": "torch.int64", "shape": (32,)},
         },
     )
+    partition.clear_fields([7], ["field_b"])
 
-    # Test get_production_status_for_fields WITHOUT mask (mask=False)
-    global_index, production_status = partition.get_production_status_for_fields(
-        field_names=["field_a", "field_b"], mask=False
-    )
-    assert torch.equal(global_index, torch.tensor([0, 1, 2, 3, 9], dtype=torch.long))
-    # Without mask, should return all allocated samples
-    assert production_status.shape[0] == partition.allocated_samples_num
-    # Production status should be 1 for produced samples (0, 1, 2, 3, 9), 0 for others
-    # Check that produced samples have all fields produced (all 1s)
-    assert torch.all(production_status[0] == 1), "Sample 0 should be produced"
-    assert torch.all(production_status[1] == 1), "Sample 1 should be produced"
-    assert torch.all(production_status[2] == 1), "Sample 2 should be produced"
-    assert torch.all(production_status[3] == 1), "Sample 3 should be produced"
-    assert torch.all(production_status[9] == 1), "Sample 9 should be produced"
-    # Verify shape - should have 2 fields (columns)
-    assert production_status.shape[1] == 2
+    indexes = torch.tensor([2, 7, 1000], dtype=torch.long)
+    expected = torch.tensor([[1, 1], [0, 1], [0, 0]], dtype=torch.int8)
+    fields = ["field_a", "field_b", "field_a"]
+    for mask in (False, True):
+        global_index, status = partition.get_production_status_for_fields(fields, mask=mask)
+        assert torch.equal(global_index, indexes)
+        if mask:
+            assert torch.equal(status, expected)
+        else:
+            assert status.shape == (partition.allocated_samples_num, 2)
+            assert torch.equal(status[indexes], expected)
+            assert status.sum().item() == 3
+        status.zero_()
 
-    print("✓ get_production_status_for_fields without mask works")
-
-    # Test get_production_status_for_fields WITH mask (mask=True)
-    global_index_masked, production_status_masked = partition.get_production_status_for_fields(
-        field_names=["field_a", "field_b"], mask=True
-    )
-    assert torch.equal(global_index_masked, torch.tensor([0, 1, 2, 3, 9], dtype=torch.long))
-    # Masked status should be same as original for these indices
-    assert production_status_masked.shape == (len([0, 1, 2, 3, 9]), 2)
-    # All returned samples should be produced
-    assert torch.all(production_status_masked == 1)
-
-    print("✓ get_production_status_for_fields with mask works")
-
-    # Test get_production_status_for_fields with subset of fields
-    global_index_subset, production_status_subset = partition.get_production_status_for_fields(
-        field_names=["field_a"], mask=True
-    )
-    assert global_index_subset.shape[0] == len([0, 1, 2, 3, 9])
-    assert production_status_subset.shape == (len([0, 1, 2, 3, 9]), 1)  # Only one field
-
-    print("✓ get_production_status_for_fields with subset fields works")
-
-    print("get_production_status_for_fields tests passed!\n")
+    global_index, status = partition.get_production_status_for_fields(["field_b"], mask=True)
+    assert torch.equal(global_index, indexes)
+    assert torch.equal(status, expected[:, :1])
 
 
 def test_get_consumption_status_parameter():
