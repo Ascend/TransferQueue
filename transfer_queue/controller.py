@@ -228,10 +228,9 @@ class PartitionIndexManager:
 
 @dataclass
 class FieldMeta:
-    """Metadata for one populated field in a partition.
+    """Metadata for one field in a partition.
 
     Regular tensors share a shape; nested tensors keep shapes by global index.
-    The partition discards this metadata when its last sample is removed.
     """
 
     global_indexes: set[int] = field(default_factory=set)
@@ -285,9 +284,16 @@ class FieldMeta:
         self.global_indexes.update(incoming_global_indexes)
 
     def remove_samples(self, indexes: list[int]) -> None:
-        """Remove sample-level data for the given indexes."""
+        """Remove samples, resetting metadata when none remain."""
         self.global_indexes.difference_update(indexes)
-        if not self.global_indexes or not self.per_sample_shapes:
+        if not self.global_indexes:
+            self.dtype = None
+            self.shape = None
+            self.is_nested = False
+            self.is_non_tensor = False
+            self.per_sample_shapes.clear()
+            return
+        if not self.per_sample_shapes:
             return
         for idx in indexes:
             self.per_sample_shapes.pop(idx, None)
@@ -944,16 +950,14 @@ class DataPartitionStatus:
 
             self.global_indexes.difference_update(indexes_to_release)
 
-            empty_fields = []
-            for field_name, field_meta in self.field_metadata.items():
-                field_meta.remove_samples(indexes_to_release)
-                if len(field_meta.global_indexes) == 0:
-                    empty_fields.append(field_name)
-            if len(self.global_indexes) == 0:
-                # clear the whole field_meta if the whole partition is empty
+            if not self.global_indexes:
                 self.field_metadata.clear()
             else:
-                # only clear empty fields
+                empty_fields = []
+                for field_name, field_meta in self.field_metadata.items():
+                    field_meta.remove_samples(indexes_to_release)
+                    if not field_meta.global_indexes:
+                        empty_fields.append(field_name)
                 for field_name in empty_fields:
                     self.field_metadata.pop(field_name)
             self._drop_links(indexes_to_release)

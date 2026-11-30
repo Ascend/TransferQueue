@@ -1248,28 +1248,37 @@ class TestFieldMetaIntegration:
         assert partition.field_metadata["field_b"].global_indexes == {1, 3}
 
     def test_clear_data_all_samples_clears_fieldmeta_when_empty_partition(self):
-        """Test that clear_data clears all FieldMeta when partition becomes empty."""
+        """Clearing the last rows removes their metadata while optionally keeping consumption."""
         partition = self._make_partition()
 
-        # Set up some data using update_production_status
-        partition.update_production_status(
+        assert partition.update_production_status(
             global_indices=[0, 1, 2],
             field_names=["field_a", "field_b"],
             field_schema={
                 "field_a": {"dtype": "torch.int32", "shape": (16,)},
-                "field_b": {"dtype": "torch.float32", "shape": (32,)},
+                "field_b": {
+                    "dtype": "torch.float32",
+                    "is_nested": True,
+                    "per_sample_shapes": {0: (16,), 1: (32,), 2: (64,)},
+                },
             },
+            custom_backend_meta={0: {"field_a": "a0"}, 2: {"field_b": "b2"}},
         )
+        partition.set_custom_meta({0: {"tag": "a"}, 2: {"tag": "c"}})
+        partition.keys_mapping = {"a": 0, "b": 1, "c": 2}
+        partition.revert_keys_mapping = {0: "a", 1: "b", 2: "c"}
+        partition.mark_consumed("reader", [0, 1])
 
-        # Verify initial state
-        assert len(partition.field_metadata) == 2
-        assert partition.global_indexes == {0, 1, 2}
-
-        # Clear all samples - should clear field_metadata when partition is empty
         partition.clear_data([0, 1, 2], clear_consumption=False)
 
-        # After clearing all samples, field_metadata should be cleared
         assert partition.field_metadata == {}
+        assert partition.global_indexes == set()
+        assert partition.production_status.count_nonzero().item() == 0
+        assert partition.consumption_status["reader"][:3].tolist() == [1, 1, 0]
+        assert partition.custom_meta == {}
+        assert partition.field_custom_backend_meta == {}
+        assert partition.keys_mapping == {}
+        assert partition.revert_keys_mapping == {}
 
     def test_clear_data_nested_field_becomes_regular(self):
         """Test that nested FieldMeta becomes regular when remaining samples have same shape."""
@@ -1334,14 +1343,27 @@ class TestFieldMetaIntegration:
         assert partition.field_metadata["pv"].per_sample_shapes == {1: (4,), 2: (4,), 3: (3,), 4: (7,)}
 
     def test_clear_fields_drops_fieldmeta_when_no_sample_holds_it(self):
+        from transfer_queue.controller import FieldMeta
+
         partition = self._make_partition()
         t4 = {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}
-        partition.update_production_status([0, 1], ["pv"], {"pv": t4})
+        schema = {
+            "pv": t4,
+            "ragged": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,), 1: (7,)}},
+            "text": {"dtype": None, "is_non_tensor": True},
+        }
+        assert partition.update_production_status([0, 1], list(schema), schema)
+        removed_metadata = list(partition.field_metadata.values())
 
-        partition.clear_fields([0, 1], ["pv", "missing"])
+        partition.clear_fields([0, 1], [*schema, "missing"])
 
-        assert "pv" not in partition.field_metadata
+        assert partition.field_metadata == {}
         assert partition.global_indexes == {0, 1}
+        assert all(meta == FieldMeta() for meta in removed_metadata)
+
+        new_schema = {**t4, "dtype": "torch.int64", "shape": (2,)}
+        assert partition.update_production_status([0, 1], ["pv"], {"pv": new_schema})
+        assert partition.field_metadata["pv"].to_batch_schema([0, 1]) == new_schema
 
     def test_unfinalized_write_records_metadata_but_stays_hidden(self):
         partition = self._make_partition()
