@@ -986,7 +986,6 @@ class TestTransferQueueControllerCustomMeta:
         # Build custom_backend_meta (per-sample per-field metadata)
         custom_backend_meta = {
             0: {"prompt_ids": {"token_count": 100}, "attention_mask": {"mask_ratio": 0.1}},
-            1: {"prompt_ids": {"token_count": 120}, "attention_mask": {"mask_ratio": 0.15}},
             2: {"prompt_ids": {"token_count": 90}, "attention_mask": {"mask_ratio": 0.12}},
         }
 
@@ -1011,7 +1010,7 @@ class TestTransferQueueControllerCustomMeta:
 
         # Verify custom_backend_meta via get_field_custom_backend_meta
         result = partition.get_field_custom_backend_meta(list(range(batch_size)), ["prompt_ids", "attention_mask"])
-        assert len(result) == batch_size
+        assert len(result) == 2
         assert result[0]["prompt_ids"]["token_count"] == 100
         assert result[2]["attention_mask"]["mask_ratio"] == 0.12
 
@@ -1039,6 +1038,21 @@ class TestTransferQueueControllerCustomMeta:
         assert 1 in result
         assert result[1]["sample_score"] == 0.8
         assert 2 not in result
+
+        requested_indexes = [2, 0, 2, 1]
+        batch = ray.get(
+            tq_controller.generate_batch_meta.remote(
+                partition_id, requested_indexes, ["attention_mask"], mode="force_fetch"
+            )
+        )
+        assert batch.global_indexes == requested_indexes
+        assert batch.custom_meta == [{}, custom_meta[partition_id][0], {}, custom_meta[partition_id][1]]
+        assert batch._custom_backend_meta == [
+            {"attention_mask": {"mask_ratio": 0.12}},
+            {"attention_mask": {"mask_ratio": 0.1}},
+            {"attention_mask": {"mask_ratio": 0.12}},
+            {},
+        ]
 
         # Init another partition
         new_partition_id = "custom_meta_test2"

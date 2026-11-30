@@ -228,117 +228,78 @@ class PartitionIndexManager:
 
 @dataclass
 class FieldMeta:
-    """
-    Single source of truth for one field's metadata in a partition.
+    """Metadata for one populated field in a partition.
 
-    Field-level attributes (dtype/shape/is_nested/is_non_tensor) are shared across all samples, O(1) storage.
-    Sample-level attributes (per_sample_shapes) are only needed for nested tensors,
-    indexed by global_idx, O(B_nested) storage.
+    Regular tensors share a shape; nested tensors keep shapes by global index.
+    The partition discards this metadata when its last sample is removed.
     """
 
     global_indexes: set[int] = field(default_factory=set)
     dtype: Any | None = None
-    shape: tuple | None = None  # None when is_nested=True
-    is_nested: bool | None = None
-    is_non_tensor: bool | None = None
+    shape: tuple | None = None
+    is_nested: bool = False
+    is_non_tensor: bool = False
 
     per_sample_shapes: dict[int, tuple | None] = field(default_factory=dict)  # {global_idx: shape}
 
-    # TODO: FieldMeta needs to be refactored to prevent these complicated and fragile logics
     def update(self, incoming: dict[str, Any], incoming_global_indexes: list[int]) -> None:
-        """Update this field's metadata from an incoming schema dict.
-
-        Encapsulates dtype consistency check, shape conflict detection,
-        and automatic is_nested inference.
+        """Merge a schema, expanding the shared shape only when per-sample shapes are needed.
 
         Args:
-            incoming: Schema dict with optional keys:
-                      global_indexes, dtype, shape, is_nested, is_non_tensor, per_sample_shapes
-            incoming_global_indexes: global indexes of the input meta
+            incoming: Field types and tuple shapes, with per-sample shapes keyed by global index.
+            incoming_global_indexes: Samples written by this update.
+
         Raises:
-            ValueError: If incoming dtype conflicts with existing dtype.
+            ValueError: If dtypes conflict or tensor shape information is missing.
         """
-        # dtype consistency check
         new_dtype = incoming.get("dtype")
         if new_dtype is not None:
-            if self.dtype is None:
-                self.dtype = new_dtype
-            elif self.dtype != new_dtype:
+            if self.dtype is not None and self.dtype != new_dtype:
                 raise ValueError(
                     f"dtype mismatch: existing={self.dtype}, incoming={new_dtype}. "
                     f"All batches for the same field must have the same dtype."
                 )
+            self.dtype = new_dtype
 
-        new_is_nested = incoming.get("is_nested")
-        new_is_non_tensor = incoming.get("is_non_tensor")
-
-        if new_is_nested:
-            new_per_sample_shapes = incoming.get("per_sample_shapes", None)
-            if new_per_sample_shapes is None:
+        shapes = None
+        if incoming.get("is_nested"):
+            shapes = incoming.get("per_sample_shapes")
+            if shapes is None:
                 raise ValueError("Receiving a nested field without 'per_sample_shapes'!")
-            if self.is_nested is not None and not self.is_nested:
-                # new input is nested, but original is regular tensor.
-                # We need to write old shape into per_sample_shapes
+        elif not incoming.get("is_non_tensor"):
+            shape = incoming.get("shape")
+            if shape is None:
+                raise ValueError("Receiving a regular tensor without 'shape'!")
+            if self.is_nested or (not self.is_non_tensor and self.shape != shape):
+                shapes = dict.fromkeys(incoming_global_indexes, shape)
+
+        if shapes is not None:
+            if not self.is_nested:
                 assert self.shape is not None
                 for gi in self.global_indexes:
                     self.per_sample_shapes[gi] = self.shape
                 self.is_nested = True
                 self.shape = None
-
-            # Update newly provided per_sample_shapes
-            self.per_sample_shapes.update(new_per_sample_shapes)
-
-        else:
-            if not new_is_non_tensor:
-                # newly input is regular tensor
-                new_shape = incoming.get("shape", None)
-                if new_shape is None:
-                    raise ValueError("Receiving a regular tensor without 'shape'!")
-                if self.is_nested:
-                    # we need to update incoming shape into per_sample_shapes
-                    for gi in incoming_global_indexes:
-                        self.per_sample_shapes[gi] = new_shape
-                else:
-                    if self.is_non_tensor is not None and not self.is_non_tensor:
-                        # original data is also regular tensor
-                        assert self.shape is not None
-                        if self.shape != new_shape:
-                            for gi in self.global_indexes:
-                                self.per_sample_shapes[gi] = self.shape
-                            for gi in incoming_global_indexes:
-                                self.per_sample_shapes[gi] = new_shape
-
-                            self.shape = None
-                            self.is_nested = True
+            self.per_sample_shapes.update(shapes)
 
         self.global_indexes.update(incoming_global_indexes)
 
-    def remove_samples(self, indexes: list[int]):
+    def remove_samples(self, indexes: list[int]) -> None:
         """Remove sample-level data for the given indexes."""
+        self.global_indexes.difference_update(indexes)
+        if not self.global_indexes or not self.per_sample_shapes:
+            return
         for idx in indexes:
             self.per_sample_shapes.pop(idx, None)
-            self.global_indexes.discard(idx)
 
-        # After removing samples, check if we can update is_nested and shape
-        if len(self.global_indexes) == 0:
-            # If no samples remain, fully reset field-level metadata.
-            self.is_nested = None
-            self.is_non_tensor = None
-            self.shape = None
-            self.dtype = None
+        if not self.is_nested or self.is_non_tensor or len(self.per_sample_shapes) != len(self.global_indexes):
+            return
+        remaining_shapes = iter(self.per_sample_shapes.values())
+        shape = next(remaining_shapes, None)
+        if shape is not None and all(other == shape for other in remaining_shapes):
+            self.is_nested = False
+            self.shape = shape
             self.per_sample_shapes.clear()
-        else:
-            if self.is_nested and not self.is_non_tensor and len(self.per_sample_shapes) == len(self.global_indexes):
-                # Check if all remaining shapes are the same
-                remaining_shapes = set(
-                    tuple(shape) if isinstance(shape, list) else shape for shape in self.per_sample_shapes.values()
-                )
-                if len(remaining_shapes) == 1 and None not in remaining_shapes:
-                    # All remaining samples have the same shape - update to non-nested
-                    self.is_nested = False
-                    self.shape = next(iter(remaining_shapes))
-                    # Clear per-sample shapes since we are no longer nested
-                    self.per_sample_shapes.clear()
 
     def to_batch_schema(self, batch_global_indexes: list[int]) -> dict[str, Any]:
         """Export as a BatchMeta.field_schema-compatible dict for generate_batch_meta."""
@@ -676,6 +637,14 @@ class DataPartitionStatus:
                     self.field_custom_backend_meta[global_idx] = {}
                 self.field_custom_backend_meta[global_idx].update(per_field_meta)
 
+    def _get_consumption_tensor(self, task_name: str) -> Tensor:
+        """Return a task's consumption tensor, creating it at the current sample capacity."""
+        status = self.consumption_status.get(task_name)
+        if status is None:
+            status = torch.zeros(self.allocated_samples_num, dtype=torch.int8)
+            self.consumption_status[task_name] = status
+        return status
+
     def mark_consumed(self, task_name: str, global_indices: list[int]):
         """
         Mark specific samples as consumed by a task.
@@ -686,7 +655,7 @@ class DataPartitionStatus:
 
         """
         try:
-            _, consumption_status = self.get_consumption_status(task_name, mask=False)
+            consumption_status = self._get_consumption_tensor(task_name)
 
             if consumption_status.numel() > 0 and global_indices:
                 consumption_status[global_indices] = 1
@@ -713,11 +682,7 @@ class DataPartitionStatus:
             - Consumption status tensor for the specified task. 1 for consumed, 0 for not consumed.
         """
 
-        if task_name not in self.consumption_status:
-            if self.production_status is not None:
-                self.consumption_status[task_name] = torch.zeros(self.allocated_samples_num, dtype=torch.int8)
-            else:
-                self.consumption_status[task_name] = torch.zeros(0, dtype=torch.int8)
+        consumption_status = self._get_consumption_tensor(task_name)
 
         # Get consumption status for requested task
         partition_global_index = torch.tensor(
@@ -726,12 +691,10 @@ class DataPartitionStatus:
 
         if mask:
             if partition_global_index.numel() == 0:
-                empty_status = self.consumption_status[task_name].new_zeros(0)
+                empty_status = consumption_status.new_zeros(0)
                 return partition_global_index, empty_status
             self.ensure_samples_capacity(max(partition_global_index) + 1)
             consumption_status = self.consumption_status[task_name][partition_global_index]
-        else:
-            consumption_status = self.consumption_status[task_name]
         return partition_global_index, consumption_status
 
     def reset_consumption(self, task_name: str | None = None):
@@ -816,10 +779,7 @@ class DataPartitionStatus:
             if field_name not in self.field_name_mapping:
                 return []
 
-        consumption_status = self.consumption_status.get(task_name)
-        if consumption_status is None:
-            consumption_status = torch.zeros(self.allocated_samples_num, dtype=torch.int8)
-            self.consumption_status[task_name] = consumption_status
+        consumption_status = self._get_consumption_tensor(task_name)
 
         if not self.global_indexes:
             return []
@@ -1244,6 +1204,17 @@ class TransferQueueController:
         return list(self.partitions.keys())
 
     # ==================== Partition Index Management API ====================
+    def _allocate_partition_indexes(self, partition: DataPartitionStatus, count: int) -> list[int]:
+        """Allocate active indexes and size their status tensors, using reserved indexes first."""
+        indexes = partition.activate_pre_allocated_indexes(count)
+        if len(indexes) < count:
+            indexes.extend(self.index_manager.allocate_indexes(partition.partition_id, count - len(indexes)))
+
+        partition.global_indexes.update(indexes)
+        if indexes:
+            partition.ensure_samples_capacity(max(indexes) + 1)
+        return indexes
+
     def get_partition_index_range(self, partition_id: str) -> list[int]:
         """
         Get all indexes for a specific partition.
@@ -1446,27 +1417,11 @@ class TransferQueueController:
             if data_fields is None:
                 raise RuntimeError("Must provide data_fields for inserting new data")
 
-            # This is called during put_data call without providing metadata.
-            # try to use pre-allocated global index first
-
             if batch_size is None:
                 raise ValueError("must provide batch_size for inserting new data")
 
             assert partition is not None
-            batch_global_indexes = partition.activate_pre_allocated_indexes(batch_size)
-
-            if len(batch_global_indexes) < batch_size:
-                new_global_indexes = self.index_manager.allocate_indexes(
-                    partition_id, count=(batch_size - len(batch_global_indexes))
-                )
-                batch_global_indexes.extend(new_global_indexes)
-
-            # register global_indexes in partition
-            partition.global_indexes.update(batch_global_indexes)
-            if batch_global_indexes:
-                # Keep status tensors sized to all active rows before production is committed.
-                partition.ensure_samples_capacity(max(batch_global_indexes) + 1)
-
+            batch_global_indexes = self._allocate_partition_indexes(partition, batch_size)
             return self.generate_batch_meta(partition_id, batch_global_indexes, data_fields, mode)
 
         if mode == "fetch":
@@ -1624,15 +1579,22 @@ class TransferQueueController:
                     )
                     production_status[in_range] = ready
 
-        custom_meta_dict = partition.get_custom_meta(batch_global_indexes)
-        custom_backend_meta = partition.get_field_custom_backend_meta(batch_global_indexes, data_fields)
+        custom_meta_list = None
+        if partition.custom_meta:
+            custom_meta_list = [partition.custom_meta.get(idx, {}) for idx in batch_global_indexes]
 
-        # Convert controller dict[int, dict] → BatchMeta list[dict] (aligned with batch_global_indexes)
-        custom_meta_list = [custom_meta_dict.get(global_index, {}) for global_index in batch_global_indexes]
-        custom_backend_meta_list = [custom_backend_meta.get(global_index, {}) for global_index in batch_global_indexes]
+        wanted = set(data_fields)
+        backend_meta_by_index = partition.field_custom_backend_meta
+        custom_backend_meta_list = None
+        if backend_meta_by_index:
+            custom_backend_meta_list = [
+                {name: value for name, value in backend_meta_by_index[idx].items() if name in wanted}
+                if idx in backend_meta_by_index
+                else {}
+                for idx in batch_global_indexes
+            ]
         links_list = None
         if partition.links:
-            wanted = set(data_fields)
             links_list = [
                 {name: source for name, source in partition.links.get(global_index, {}).items() if name in wanted}
                 for global_index in batch_global_indexes
@@ -1894,23 +1856,13 @@ class TransferQueueController:
             else:
                 # Deduplicate missing keys so duplicate entries in `keys` do not leak orphan slots.
                 unique_missing = list(dict.fromkeys(keys[i] for i in none_indexes))
-                batch_global_indexes = partition.activate_pre_allocated_indexes(len(unique_missing))
-
-                if len(batch_global_indexes) < len(unique_missing):
-                    new_global_indexes = self.index_manager.allocate_indexes(
-                        partition_id, count=(len(unique_missing) - len(batch_global_indexes))
-                    )
-                    batch_global_indexes.extend(new_global_indexes)
-
-                partition.global_indexes.update(batch_global_indexes)
+                batch_global_indexes = self._allocate_partition_indexes(partition, len(unique_missing))
 
                 for key, global_idx in zip(unique_missing, batch_global_indexes, strict=True):
                     partition.keys_mapping[key] = global_idx
                     partition.revert_keys_mapping[global_idx] = key
                 for i in none_indexes:
                     global_indexes[i] = partition.keys_mapping[keys[i]]
-
-                partition.ensure_samples_capacity(max(batch_global_indexes) + 1)
 
         verified_global_indexes = [idx for idx in global_indexes if idx is not None]
 
