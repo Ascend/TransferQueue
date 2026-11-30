@@ -26,7 +26,6 @@ from transfer_queue.interface import _single_update_batch, async_kv_batch_update
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage.managers.base import KVStorageManager
 from transfer_queue.storage.managers.mooncake_manager import MooncakeStorageManager
-from transfer_queue.storage.managers.simple_storage_manager import _build_update_field_schema
 from transfer_queue.storage.managers.yuanrong_manager import YuanrongStorageManager
 from transfer_queue.storage.simple_storage import HybridStorageUnitData, StorageKeyNotFoundError, StorageUnitData
 
@@ -226,37 +225,6 @@ def test_apply_update_is_atomic_when_a_later_field_fails_to_reach_ssd(tmp_path, 
         assert (data.ssd_active_values, data.ssd_active_bytes) == (2, prompt.nbytes + mask.nbytes)
     finally:
         data.close()
-
-
-def test_build_update_field_schema_orders_shapes_across_units():
-    described = _build_update_field_schema(
-        [0, 1, 2, 3],
-        [
-            ([0, 2], {"tokens": {"dtype": torch.int64, "shapes": [(4,), (4,)]}}),
-            ([1, 3], {"tokens": {"dtype": torch.int64, "shapes": [(9,), (9,)]}}),
-        ],
-    )
-
-    assert described["tokens"]["is_nested"] is True
-    assert described["tokens"]["shape"] is None
-    assert described["tokens"]["per_sample_shapes"] == [(4,), (9,), (4,), (9,)]
-
-
-def test_build_update_field_schema_keeps_uniform_column_flat():
-    described = _build_update_field_schema(
-        [0, 1],
-        [
-            ([0], {"tokens": {"dtype": torch.int64, "shapes": [(4,)]}}),
-            ([1], {"tokens": {"dtype": torch.int64, "shapes": [(4,)]}}),
-        ],
-    )
-
-    assert described["tokens"] == {
-        "dtype": torch.int64,
-        "shape": (4,),
-        "is_nested": False,
-        "is_non_tensor": False,
-    }
 
 
 @pytest.mark.asyncio

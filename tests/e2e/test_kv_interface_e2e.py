@@ -1507,13 +1507,14 @@ class TestKVUpdateE2E:
                 batch_size=8,
             ),
         )
+        order = [5, 2, 7, 0, 6, 1, 4, 3]
         tq_api.kv_batch_update(
-            keys=keys,
+            keys=[keys[i] for i in order],
             partition_id=partition_id,
             fields=TensorDict(
                 {
-                    "tokens": torch.arange(100, 108).reshape(8, 1),
-                    "score": torch.arange(200, 208).reshape(8, 1),
+                    "tokens": torch.arange(100, 108).reshape(8, 1)[order],
+                    "score": torch.arange(200, 208).reshape(8, 1)[order],
                 },
                 batch_size=8,
             ),
@@ -1540,6 +1541,46 @@ class TestKVUpdateE2E:
         assert "tokens" not in partition.field_metadata
         assert "score" not in partition.field_metadata
         assert set(tq_api.kv_list(partition_id=partition_id)[partition_id]) == set(keys)
+
+    def test_metadata_update_repeated_rows_describes_last_written_values(self, backend_name):
+        if backend_name != "SimpleStorage":
+            pytest.skip("merge-backed metadata updates are implemented only for SimpleStorage")
+
+        partition_id = "test_partition"
+        tq.kv_batch_put(
+            ["a", "b"],
+            partition_id,
+            TensorDict({"tokens": torch.tensor([[1], [2]]), "score": torch.tensor([[0], [1]])}, batch_size=2),
+        )
+        client = tq.get_client()
+        metadata, plan = client.kv_prepare_update(["b", "a", "b"], partition_id, ["tokens", "score"])
+        values = [torch.tensor([20]), torch.tensor([30, 31]), torch.tensor([40, 41, 42])]
+        scores = [torch.tensor([20]), torch.tensor([30, 31]), torch.tensor([40, 41])]
+
+        updated = client.update(
+            metadata,
+            TensorDict(
+                {
+                    "tokens": torch.nested.as_nested_tensor(values, layout=torch.jagged),
+                    "score": torch.nested.as_nested_tensor(scores, layout=torch.jagged),
+                },
+                batch_size=3,
+            ),
+            lambda old, new: new,
+            plan,
+        )
+
+        assert updated.field_schema["tokens"]["per_sample_shapes"] == [(3,), (2,), (3,)]
+        assert updated.field_schema["tokens"]["shape"] is None
+        assert updated.field_schema["score"] == {
+            "dtype": torch.int64,
+            "shape": (2,),
+            "is_nested": False,
+            "is_non_tensor": False,
+        }
+        retrieved = client.get_data(updated)
+        assert_nested_tensor_equal(retrieved["tokens"], [values[2], values[1], values[2]])
+        assert_tensor_equal(retrieved["score"], torch.stack([scores[2], scores[1], scores[2]]))
 
     def test_unfinalized_updates_stay_hidden_until_finalize(self, controller, tq_api, backend_name):
         if backend_name != "SimpleStorage":
