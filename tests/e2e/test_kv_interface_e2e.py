@@ -1555,12 +1555,16 @@ class TestKVUpdateE2E:
         client = tq.get_client()
         metadata, plan = client.kv_prepare_update(["b", "a", "b"], partition_id, ["tokens", "score"])
         values = [torch.tensor([20]), torch.tensor([30, 31]), torch.tensor([40, 41, 42])]
-        scores = torch.tensor([[20, 21], [30, 31], [40, 41]])
+        scores = [torch.tensor([20]), torch.tensor([30, 31]), torch.tensor([40, 41])]
 
         updated = client.update(
             metadata,
             TensorDict(
-                {"tokens": torch.nested.as_nested_tensor(values, layout=torch.jagged), "score": scores}, batch_size=3
+                {
+                    "tokens": torch.nested.as_nested_tensor(values, layout=torch.jagged),
+                    "score": torch.nested.as_nested_tensor(scores, layout=torch.jagged),
+                },
+                batch_size=3,
             ),
             lambda old, new: new,
             plan,
@@ -1576,7 +1580,7 @@ class TestKVUpdateE2E:
         }
         retrieved = client.get_data(updated)
         assert_nested_tensor_equal(retrieved["tokens"], [values[2], values[1], values[2]])
-        assert_tensor_equal(retrieved["score"], scores[[2, 1, 2]])
+        assert_tensor_equal(retrieved["score"], torch.stack([scores[2], scores[1], scores[2]]))
 
     def test_unfinalized_updates_stay_hidden_until_finalize(self, controller, tq_api, backend_name):
         if backend_name != "SimpleStorage":

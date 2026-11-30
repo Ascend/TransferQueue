@@ -152,6 +152,8 @@ def _build_update_field_schema(
             field_schema[field_name] = {"dtype": None, "shape": None, "is_nested": False, "is_non_tensor": True}
             continue
         ordered = shapes[field_name]
+        if None in ordered:
+            raise ValueError(f"Missing stored shape for field {field_name!r}")
         if repeated_positions is not None:
             ordered = [ordered[pos] for pos in repeated_positions]
         is_nested = len(set(ordered)) > 1
@@ -785,21 +787,21 @@ class AsyncSimpleStorageManager(StorageManager):
                 linked_rows[linked].output_positions.append(pos)
 
         requests = []
+        tasks = []
         for fields, rows in rows_by_fields.items():
             routing = self._group_by_hash([row.global_index for row in rows])
             for su_id, group in routing.items():
-                requests.append((su_id, fields, [rows[p] for p in group.batch_positions]))
-
-        tasks = [
-            self._get_from_single_storage_unit(
-                [row.global_index for row in rows],
-                list(fields),
-                target_storage_unit=su_id,
-                data_parser=data_parser,
-                parser_args=None if parser_args is None else [row.parser_arg for row in rows],
-            )
-            for su_id, fields, rows in requests
-        ]
+                unit_rows = [rows[p] for p in group.batch_positions]
+                requests.append((fields, unit_rows))
+                tasks.append(
+                    self._get_from_single_storage_unit(
+                        group.global_indexes,
+                        list(fields),
+                        target_storage_unit=su_id,
+                        data_parser=data_parser,
+                        parser_args=None if parser_args is None else [row.parser_arg for row in unit_rows],
+                    )
+                )
         try:
             results = await asyncio.gather(*tasks)
         except Exception as e:
@@ -816,10 +818,9 @@ class AsyncSimpleStorageManager(StorageManager):
             raise
 
         ordered_data: dict[str, list[Any]] = {field: [None] * metadata.size for field in metadata.field_names}
-        for (_, fields, rows), (_, su_data) in zip(requests, results, strict=True):
+        for (fields, rows), (_, su_data) in zip(requests, results, strict=True):
             for field in fields:
-                for i, row in enumerate(rows):
-                    value = su_data[field][i]
+                for row, value in zip(rows, su_data[field], strict=True):
                     for pos in row.output_positions:
                         ordered_data[field][pos] = value
 

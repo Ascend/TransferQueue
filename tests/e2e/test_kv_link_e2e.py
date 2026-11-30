@@ -351,10 +351,9 @@ def _per_value(parse):
 
 def test_data_parser_slices_a_linked_field_per_key(tq_system):
     keys = _put_group(0) + _put_group(10)
-    tq.kv_batch_put(
-        keys, PARTITION, fields=TensorDict({"response": torch.arange(len(keys)).unsqueeze(1)}, batch_size=len(keys))
-    )
-    tq.kv_put("own", PARTITION, fields={"prompt": _prompt(20), "response": torch.tensor([len(keys)])})
+    responses = torch.arange((len(keys) + 1) * 3).reshape(-1, 3)
+    tq.kv_batch_put(keys, PARTITION, fields=TensorDict({"response": responses[:-1]}, batch_size=len(keys)))
+    tq.kv_put("own", PARTITION, fields={"prompt": _prompt(20), "response": responses[-1]})
     keys.append("own")
     prompts = [_prompt(0)] * N + [_prompt(10)] * N + [_prompt(20)]
     order = [4, 0, 2, 4, 0, 6, 3]
@@ -368,7 +367,7 @@ def test_data_parser_slices_a_linked_field_per_key(tq_system):
     )
 
     assert _rows(data["prompt"]) == [prompts[i][:length].tolist() for i, length in zip(order, lengths, strict=True)]
-    assert _rows(data["response"]) == [[i] for i in order]
+    assert _rows(data["response"]) == [responses[i, :length].tolist() for i, length in zip(order, lengths, strict=True)]
 
 
 def test_data_parser_selects_elements_of_a_linked_field_per_key(tq_system):
