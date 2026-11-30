@@ -1611,12 +1611,14 @@ class TestKVUpdateE2E:
         assert "tokens" not in tq_api.kv_batch_get_by_meta(meta).keys()
         row = tq_api.kv_describe(keys=key, partition_id=partition_id)[key]
         assert row == {"fields": ["prompt", "tokens"], "unfinalized": ["tokens"], "links": {}}
+        assert tq_api.kv_exists(keys=key, partition_id=partition_id) == {key: ["prompt"]}
         with pytest.raises(RuntimeError, match="not found"):
             tq_api.kv_describe(keys=[key, "absent"], partition_id=partition_id)
 
         tq_api.kv_update(key=key, partition_id=partition_id, fields={"tokens": torch.tensor([3])}, merge_fn=concat)
         assert tokens_ready()
         assert tq_api.kv_describe(keys=key, partition_id=partition_id)[key]["unfinalized"] == []
+        assert tq_api.kv_exists(keys=key, partition_id=partition_id) == {key: ["prompt", "tokens"]}
         data = tq_api.kv_batch_get(keys=key, partition_id=partition_id, select_fields="tokens")
         assert_tensor_equal(data["tokens"][0], torch.tensor([1, 2, 3]))
         tq_api.kv_clear(keys=key, partition_id=partition_id)
