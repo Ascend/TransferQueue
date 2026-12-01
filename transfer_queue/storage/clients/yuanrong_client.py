@@ -98,7 +98,7 @@ class NPUTensorKVClientAdapter(StorageStrategy):
         self.device_id = torch.npu.current_device()
         torch.npu.set_device(self.device_id)
 
-        self._ds_client = datasystem.DsTensorClient(host, port, self.device_id)
+        self._ds_client = datasystem.DsTensorClient(host, port, self.device_id, enable_remote_h2d=True)
         self._ds_client.init()
         logger.info("YuanrongStorageClient: Create DsTensorClient to connect with yuanrong-datasystem backend!")
 
