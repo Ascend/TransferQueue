@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pooled receive and send buffers on the MooncakeStore tensor read and put paths.
+"""Pooled receive and send buffers on the MooncakeStore tensor read and tensor/non-tensor put paths.
 
 The store and the buffer pool are faked, so these tests need neither mooncake nor RDMA.
 The fake pool keeps the upstream properties this path depends on: buffers are carved out
@@ -739,3 +739,13 @@ def test_put_bytes_releases_pooled_buffer_when_packing_fails(store, monkeypatch)
 
     assert not store.put_calls
     assert pool.returned == len(pool.acquired) == 1
+
+
+@pytest.mark.parametrize("pooled", [False, True], ids=["registered", "pooled"])
+def test_put_bytes_empty_batch_is_a_noop(store, monkeypatch, pooled):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=pooled)
+
+    assert client._put_bytes_thread_worker([], []) == []
+    assert not pool.acquired
+    assert not store.put_calls
+    assert not store.registered

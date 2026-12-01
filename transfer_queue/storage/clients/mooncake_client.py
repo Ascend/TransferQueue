@@ -13,7 +13,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import contextlib
 import time
+from collections.abc import Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -79,6 +81,21 @@ BATCH_SIZE_LIMIT: int = 400
 MAX_BATCH_WORKER_THREADS = 4
 MAX_RETRIES = 3
 RETRY_DELAY_SECONDS = 1.0
+
+
+@contextlib.contextmanager
+def _leased_buffer(lease: Any, role: str) -> Iterator[None]:
+    """Release a pooled buffer on exit without masking an in-flight failure."""
+    try:
+        yield
+    except BaseException:
+        # A failed transfer can leave the buffer unreturnable; keep the original cause.
+        try:
+            lease.release()
+        except Exception as release_error:
+            logger.warning(f"Returning the pooled {role} buffer failed: {release_error}")
+        raise
+    lease.release()
 
 
 def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list[int], *, to_buffer: bool) -> None:
@@ -241,8 +258,8 @@ class MooncakeStoreClient(StorageKVClient):
         self._pool_fallback_warned = False
         if not MOONCAKE_BUFFER_POOL_IMPORTED and self.protocol == "rdma" and self._gdr_staging is None:
             logger.warning(
-                "mooncake.store.BufferPool is unavailable, so every tensor read and put registers and "
-                "unregisters its own buffer. Upgrade to mooncake-transfer-engine >= 0.3.13 "
+                "mooncake.store.BufferPool is unavailable, so tensor reads and CPU/non-tensor puts register "
+                "and unregister their own buffers. Upgrade to mooncake-transfer-engine >= 0.3.13 "
                 "to lease pre-registered buffers instead."
             )
         # Claim at most half the registered buffer: mooncake stages its own reads from the
@@ -429,17 +446,10 @@ class MooncakeStoreClient(StorageKVClient):
         if lease is None:
             return group
 
-        try:
+        with _leased_buffer(lease, "send"):
             _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=True)
             keys = [batch_keys[i] for i in group]
             self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
-        except Exception:
-            try:
-                lease.release()
-            except Exception as release_error:
-                logger.warning(f"Returning the pooled send buffer failed: {release_error}")
-            raise
-        lease.release()
         return []
 
     def _put_bytes_thread_worker(self, batch_keys: list[str], batch_values: list[Any]) -> list[int]:
@@ -448,14 +458,17 @@ class MooncakeStoreClient(StorageKVClient):
         A batch that fits in one worker's pool share is packed straight into a leased buffer.
         A larger batch, or one the pool cannot serve, is packed into one region registered once.
         """
+        if not batch_values:
+            return []
+
         batch_items = [serial_utils.encode(value) for value in batch_values]
         batch_sizes = [serial_utils.calc_packed_size(items) for items in batch_items]
-        offsets, total = _aligned_offsets(batch_sizes)
-        lease = (
-            self._acquire_buffer(total)
-            if self.use_put_buffer_pool and self._buffer_pool is not None and total <= self._pool_share_bytes
-            else None
-        )
+        lease = None
+        offsets: list[int] = []
+        if self.use_put_buffer_pool and self._buffer_pool is not None:
+            offsets, total = _aligned_offsets(batch_sizes)
+            if total <= self._pool_share_bytes:
+                lease = self._acquire_buffer(total)
         if lease is None:
             # `batch_sizes` are byte counts. With torch.uint8 (1 byte/element),
             # a 1-D shape of (N,) corresponds to exactly N bytes. We use
@@ -474,7 +487,7 @@ class MooncakeStoreClient(StorageKVClient):
 
         # Pack directly on this batch worker with per-item `with` views: avoids nested thread-pool
         # GIL contention, keeps live GC-tracked memoryviews O(1), and guarantees release on error.
-        try:
+        with _leased_buffer(lease, "send"):
             with memoryview(lease.buffer) as region:
                 for off, size, items in zip(offsets, batch_sizes, batch_items, strict=True):
                     with region[off : off + size] as view:
@@ -482,13 +495,6 @@ class MooncakeStoreClient(StorageKVClient):
             del batch_items, items
             batch_ptrs = [lease.ptr + off for off in offsets]
             self._batch_upsert_with_retry(batch_keys, batch_ptrs, batch_sizes)
-        except Exception:
-            try:
-                lease.release()
-            except Exception as release_error:
-                logger.warning(f"Returning the pooled send buffer failed: {release_error}")
-            raise
-        lease.release()
         return batch_sizes
 
     def get(
@@ -638,17 +644,9 @@ class MooncakeStoreClient(StorageKVClient):
             return group
 
         keys = [batch_keys[i] for i in group]
-        try:
+        with _leased_buffer(lease, "receive"):
             self._batch_get_into_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
             _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=False)
-        except Exception:
-            # A failed read can leave the buffer unreturnable; keep the original cause.
-            try:
-                lease.release()
-            except Exception as release_error:
-                logger.warning(f"Returning the pooled receive buffer failed: {release_error}")
-            raise
-        lease.release()
         return []
 
     def _acquire_buffer(self, nbytes: int):
