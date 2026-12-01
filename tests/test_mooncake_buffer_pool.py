@@ -671,16 +671,21 @@ class TestPutBufferPoolGuards:
     def test_opt_out_registers_put_and_still_pools_get(self, store, monkeypatch, config):
         client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, **config)
         tensor = torch.arange(4)
+        payload = {"step": 1}
 
         assert client.use_put_buffer_pool is False
-        client.put(["key"], [tensor])
+        meta = client.put(["tensor", "object"], [tensor, payload])
         assert pool.acquired == []
+        # Tensor and non-tensor chunks run on separate workers, so registration order is unspecified.
+        obj_ptr = next(ptrs[0] for keys, ptrs, _ in store.put_calls if keys == ["object"])
+        assert len(store.registered) == len(store.unregistered) == 2
+        assert set(store.registered) == {(tensor.data_ptr(), tensor.nbytes), (obj_ptr, meta[1]["packed_size"])}
+        assert set(store.unregistered) == {tensor.data_ptr(), obj_ptr}
 
-        (result,) = client.get(["key"], [tensor.shape], [tensor.dtype])
-        assert torch.equal(result, tensor)
+        got_tensor, got_payload = client.get(["tensor", "object"], [tensor.shape, None], [tensor.dtype, None], meta)
+        assert torch.equal(got_tensor, tensor)
+        assert got_payload == payload
         assert len(pool.acquired) == pool.returned == 1
-        assert store.registered == [(tensor.data_ptr(), tensor.nbytes)]
-        assert store.unregistered == [tensor.data_ptr()]
 
     def test_non_cpu_tensor_registers_the_whole_batch(self, store, monkeypatch):
         class NonCPUTensor(torch.Tensor):
@@ -721,24 +726,34 @@ def test_put_bytes_over_one_share_registers_the_whole_batch_once(store, monkeypa
     # Each value fits in a share on its own; together they do not, so nothing is leased.
     client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
     keys = ["a", "b"]
-    client.put(keys, ["a" * 300, "b" * 300])
+    values = ["a" * 300, "b" * 300]
+    meta = client.put(keys, values)
 
     [(sent_keys, ptrs, sizes)] = store.put_calls
     assert sent_keys == keys
     assert not pool.acquired
     assert store.registered == [(ptrs[0], sum(sizes))]
+    assert store.unregistered == [ptrs[0]]
+    assert client.get(keys, [None, None], [None, None], meta) == values
 
 
-def test_put_bytes_releases_pooled_buffer_when_packing_fails(store, monkeypatch):
-    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
+@pytest.mark.parametrize("pooled", [False, True], ids=["registered", "pooled"])
+def test_put_bytes_releases_views_and_lease_when_packing_fails(store, monkeypatch, pooled):
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=pooled)
+    first = bytearray(b"x")
+    second = bytearray(b"y" * 128)
     # The first value fits in its slot. The second reaches pack_into's size check
-    # after the worker has written the first value into the leased buffer.
+    # after the worker has written the first value into the destination buffer.
+    monkeypatch.setattr(mcc.serial_utils, "encode", lambda value: [memoryview(value)])
     monkeypatch.setattr(mcc.serial_utils, "calc_packed_size", lambda _: 64)
-    with pytest.raises(ValueError, match="target buffer"):
-        client.put(["small", "large"], ["x", "y" * 128])
+    with pytest.raises(ValueError, match="target buffer") as exc:
+        client.put(["small", "large"], [first, second])
 
+    assert exc.value is not None
     assert not store.put_calls
-    assert pool.returned == len(pool.acquired) == 1
+    assert pool.returned == len(pool.acquired) == int(pooled)
+    first.clear()
+    second.clear()
 
 
 @pytest.mark.parametrize("pooled", [False, True], ids=["registered", "pooled"])

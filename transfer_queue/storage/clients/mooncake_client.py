@@ -98,6 +98,16 @@ def _leased_buffer(lease: Any, role: str) -> Iterator[None]:
     lease.release()
 
 
+def _release_encoded_items(batch_items: list[list[serial_utils.bytestr]]) -> None:
+    """Release views produced by ``serial_utils.encode`` so tracebacks cannot pin source buffers."""
+    for encoded in batch_items:
+        for item in encoded:
+            if isinstance(item, memoryview):
+                item.release()
+        encoded.clear()
+    batch_items.clear()
+
+
 def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list[int], *, to_buffer: bool) -> None:
     """Copy between the pooled buffer and tensors; ``to_buffer=True`` copies into the pool.
 
@@ -478,21 +488,25 @@ class MooncakeStoreClient(StorageKVClient):
             dtypes = [torch.uint8] * len(batch_sizes)
             shapes = [(s,) for s in batch_sizes]
             buffers, batch_ptrs, _, _ = allocate_empty_tensors(dtypes, shapes)
-            for buf, items in zip(buffers, batch_items, strict=True):
-                with buf.numpy().data as view:
-                    serial_utils.pack_into(view, items)
-            del batch_items, items
+            try:
+                for buf, items in zip(buffers, batch_items, strict=True):
+                    with buf.numpy().data as view:
+                        serial_utils.pack_into(view, items)
+            finally:
+                _release_encoded_items(batch_items)
             self._write_from_registered_tensors(batch_keys, batch_ptrs, batch_sizes)
             return batch_sizes
 
         # Pack directly on this batch worker with per-item `with` views: avoids nested thread-pool
         # GIL contention, keeps live GC-tracked memoryviews O(1), and guarantees release on error.
         with _leased_buffer(lease, "send"):
-            with memoryview(lease.buffer) as region:
-                for off, size, items in zip(offsets, batch_sizes, batch_items, strict=True):
-                    with region[off : off + size] as view:
-                        serial_utils.pack_into(view, items)
-            del batch_items, items
+            try:
+                with memoryview(lease.buffer) as region:
+                    for off, size, items in zip(offsets, batch_sizes, batch_items, strict=True):
+                        with region[off : off + size] as view:
+                            serial_utils.pack_into(view, items)
+            finally:
+                _release_encoded_items(batch_items)
             batch_ptrs = [lease.ptr + off for off in offsets]
             self._batch_upsert_with_retry(batch_keys, batch_ptrs, batch_sizes)
         return batch_sizes
