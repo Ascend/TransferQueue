@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 import weakref
+from functools import wraps
 from typing import Any, Callable
 
 import torch
@@ -62,6 +63,28 @@ def _status_tensor(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.int8).reshape(shape)
 
 
+def _finish_before_cancelling(operation):
+    """Finish a clear operation before propagating the caller's cancellation."""
+
+    @wraps(operation)
+    async def run(*args, **kwargs):
+        # Controller mutations and payload deletion must finish together, even when
+        # a timeout or repeated cancellation arrives while the SDK is still running.
+        task = asyncio.create_task(operation(*args, **kwargs))
+        cancellation = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        result = task.result()
+        if cancellation is not None:
+            raise cancellation
+        return result
+
+    return run
+
+
 class AsyncTransferQueueClient:
     """Async access to controller metadata and storage payloads.
 
@@ -70,7 +93,9 @@ class AsyncTransferQueueClient:
     when the caller has no event loop.
 
     The optional ``socket`` arguments remain for call compatibility. Controller
-    RPCs always lease a socket from this client's pool.
+    RPCs always lease a socket from this client's pool. Clear operations finish
+    payload deletion and controller cleanup before propagating cancellation,
+    so a timeout may take longer than its requested duration.
     """
 
     def __init__(
@@ -519,6 +544,7 @@ class AsyncTransferQueueClient:
 
         return results
 
+    @_finish_before_cancelling
     async def async_clear_partition(self, partition_id: str):
         """Remove a partition's payloads and controller metadata.
 
@@ -549,6 +575,7 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"Error in clear operation: {str(e)}") from e
 
+    @_finish_before_cancelling
     async def async_clear_samples(self, metadata: BatchMeta):
         """Remove the samples described by metadata from storage and the controller.
 
@@ -848,6 +875,7 @@ class AsyncTransferQueueClient:
         merge_plan = serial_utils.decode_field_schema(response_msg.body["merge_plan"])
         return response_msg.body["metadata"], merge_plan
 
+    @_finish_before_cancelling
     async def async_kv_clear_fields(self, keys: list[str], partition_id: str, fields: list[str]) -> None:
         """Clear fields of existing keys while keeping the keys, tags and consumption status.
 
@@ -1052,6 +1080,7 @@ class AsyncTransferQueueClient:
             body={"global_indexes": global_indexes},
         )
 
+    @_finish_before_cancelling
     async def async_clear_unlinked_public(self, stale_keys: list[str] | None = None) -> list[str]:
         """Delete unlinked public keys and return their names; see ``kv_clear_unlinked_public``."""
         metadata, keys = await self._mark_unlinked_public_clearing(stale_keys)
