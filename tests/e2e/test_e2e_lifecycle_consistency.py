@@ -669,6 +669,9 @@ def test_core_consistency(e2e_client, backend_name):
         # 2. Get data
         retrieved_meta = poll_for_meta(client, partition_id, fields, batch_size, task_name, mode="fetch")
         assert retrieved_meta is not None and retrieved_meta.size == batch_size, "Failed to retrieve metadata"
+        # Recycled indexes can make fetch order differ from write order.
+        # Reorder the complete metadata so shapes and backend handles stay aligned.
+        retrieved_meta.reorder(recover_local_index(meta.global_indexes, retrieved_meta.global_indexes))
         retrieved_data = client.get_data(retrieved_meta)
 
         # 3. Verify Standard Tensors (may be returned as nested tensors)
