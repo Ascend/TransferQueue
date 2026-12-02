@@ -196,6 +196,91 @@ def test_async_storage_wait_allows_other_coroutines(e2e_client, backend_name, mo
         e2e_client.clear_partition(partition)
 
 
+@pytest.mark.parametrize("clear", ["partition", "samples", "fields", "unlinked_public"])
+def test_cancelled_clear_finishes_before_keys_are_reused(e2e_client, backend_name, monkeypatch, clear):
+    from transfer_queue.controller import PUBLIC_PARTITION
+
+    client = e2e_client
+    manager = client.storage_manager
+    key = f"cancel-clear-{uuid4().hex}"
+    partition = PUBLIC_PARTITION if clear == "unlinked_public" else key
+    entered, release = Event(), Event()
+
+    async def run():
+        data = TensorDict({"tokens": torch.tensor([[1, 2]]), "score": torch.tensor([[3]])}, batch_size=1)
+        metadata = await client.async_kv_retrieve_meta([key], partition, create=True)
+        await client.async_put(data, metadata)
+        metadata = await client.async_kv_retrieve_meta([key], partition)
+
+        with monkeypatch.context() as patch:
+            if backend_name == "SimpleStorage":
+                storage_clear = manager.clear_data
+
+                async def wait_then_clear(*args, **kwargs):
+                    entered.set()
+                    if not await asyncio.to_thread(release.wait, 10):
+                        raise TimeoutError("Clear was not released")
+                    return await storage_clear(*args, **kwargs)
+
+                patch.setattr(manager, "clear_data", wait_then_clear)
+            else:
+                sdk_clear = manager.storage_client.clear
+
+                def wait_then_clear(*args, **kwargs):
+                    entered.set()
+                    if not release.wait(10):
+                        raise TimeoutError("Clear was not released")
+                    return sdk_clear(*args, **kwargs)
+
+                patch.setattr(manager.storage_client, "clear", wait_then_clear)
+
+            if clear == "partition":
+                operation = client.async_clear_partition(partition)
+            elif clear == "samples":
+                operation = client.async_clear_samples(metadata)
+            elif clear == "fields":
+                operation = client.async_kv_clear_fields([key], partition, ["tokens"])
+            else:
+                operation = client.async_clear_unlinked_public([key])
+            task = asyncio.create_task(operation)
+            try:
+                assert await asyncio.to_thread(entered.wait, 5)
+                for _ in range(2):
+                    task.cancel()
+                    await asyncio.sleep(0)
+                    await asyncio.sleep(0)
+                    assert not task.done(), "Cancellation returned while deletion was still in flight"
+            finally:
+                release.set()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(task, timeout=10)
+
+        remaining = await client.async_kv_retrieve_meta([key], partition)
+        if clear == "fields":
+            assert remaining.global_indexes == metadata.global_indexes
+            assert remaining.field_names == ["score"]
+            torch.testing.assert_close((await client.async_get_data(remaining))["score"][0].cpu(), data["score"][0])
+        else:
+            assert remaining.size == 0
+
+        replacement = TensorDict({"tokens": torch.tensor([[8, 9]])}, batch_size=1)
+        metadata = await client.async_kv_retrieve_meta([key], partition, create=True)
+        await client.async_put(replacement, metadata)
+        metadata = await client.async_kv_retrieve_meta([key], partition)
+        result = await client.async_get_data(metadata.select_fields(["tokens"]))
+        torch.testing.assert_close(result["tokens"][0].cpu(), replacement["tokens"][0])
+        await client.async_clear_samples(metadata)
+
+    try:
+        asyncio.run(run())
+    finally:
+        release.set()
+        if clear == "unlinked_public":
+            client.clear_unlinked_public([key])
+        else:
+            client.clear_partition(partition)
+
+
 def test_kv_close_releases_workers_and_transfer_buffers(e2e_client, backend_name):
     if backend_name not in ("MooncakeStore", "MooncakeStore_GDR"):
         pytest.skip("Requires client-hosted storage segments")
@@ -205,10 +290,11 @@ def test_kv_close_releases_workers_and_transfer_buffers(e2e_client, backend_name
     partition = f"close-storage-{uuid4().hex}"
     data = TensorDict({"tokens": torch.arange(6).reshape(2, 3), "score": torch.tensor([[1.0], [2.0]])}, batch_size=2)
     try:
-        e2e_client.put(data=data, partition_id=partition)
+        written = e2e_client.put(data=data, partition_id=partition)
         metadata = poll_for_meta(e2e_client, partition, list(data.keys()), 2, partition, mode="fetch")
+        expected = data["tokens"][written.global_indexes.index(metadata.global_indexes[1])]
         result = asyncio.run(manager.get_data(metadata))
-        torch.testing.assert_close(result["tokens"][1].cpu(), data["tokens"][1])
+        torch.testing.assert_close(result["tokens"][1].cpu(), expected)
         worker = manager._get_executor().submit(current_thread).result()
         io_executor = getattr(manager, "_io_executor", None)
         io_worker = io_executor.submit(current_thread).result() if io_executor is not None else None
@@ -220,7 +306,7 @@ def test_kv_close_releases_workers_and_transfer_buffers(e2e_client, backend_name
         assert client._gdr_staging is None
         # Closing a reader releases its resources without removing shared data.
         remaining = e2e_client.get_data(metadata)
-        torch.testing.assert_close(remaining["tokens"][1].cpu(), data["tokens"][1])
+        torch.testing.assert_close(remaining["tokens"][1].cpu(), expected)
     finally:
         manager.close()
         e2e_client.clear_partition(partition)
