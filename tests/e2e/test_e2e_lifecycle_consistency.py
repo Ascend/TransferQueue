@@ -161,8 +161,9 @@ def test_async_storage_wait_allows_other_coroutines(e2e_client, backend_name, mo
     manager = e2e_client.storage_manager
     partition = f"async-storage-{uuid4().hex}"
     data = TensorDict({"tokens": torch.arange(6).reshape(2, 3), "score": torch.tensor([[1.0], [2.0]])}, batch_size=2)
-    e2e_client.put(data=data, partition_id=partition)
+    written = e2e_client.put(data=data, partition_id=partition)
     metadata = poll_for_meta(e2e_client, partition, list(data.keys()), 2, partition, mode="fetch")
+    metadata.reorder(recover_local_index(written.global_indexes, metadata.global_indexes))
     entered, release = Event(), Event()
     sdk_call = getattr(manager.storage_client, operation)
 
@@ -327,12 +328,13 @@ def test_async_get_preserves_accelerator_context(e2e_client, backend_name, monke
         manager = type(original)(controller_info=original.controller_info, config=dict(original.config))
         tensor = torch.arange(6, device=stream.device).reshape(2, 3)
         data = TensorDict({"tokens": tensor}, batch_size=2)
-        metadata = e2e_client.get_meta(
+        written = e2e_client.get_meta(
             partition_id=partition, data_fields=["tokens"], batch_size=2, mode="insert", task_name=partition
         )
         try:
-            asyncio.run(manager.put_data(data, metadata))
+            asyncio.run(manager.put_data(data, written))
             metadata = poll_for_meta(e2e_client, partition, ["tokens"], 2, partition, mode="fetch")
+            metadata.reorder(recover_local_index(written.global_indexes, metadata.global_indexes))
             sdk_get = manager.storage_client.get
 
             def get_on_caller_device(*args, **kwargs):
