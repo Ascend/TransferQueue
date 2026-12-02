@@ -613,7 +613,13 @@ class KVStorageManager(StorageManager):
             raise ValueError("Missing client_name in config")
         super().__init__(controller_info, config)
         self.storage_client = StorageClientFactory.create(client_name, config)
-        self._io_executor = ThreadPoolExecutor(thread_name_prefix="KVStorageIO")
+        context = ray.get_runtime_context() if ray.is_initialized() else None
+        if context is not None and (context.get_actor_id() is not None or context.get_task_id() is not None):
+            cpus = int(context.get_assigned_resources().get("CPU", 1))
+            self._num_threads = min(max(2, cpus), LIMIT_THREADS_PER_MANAGER_IN_RAY_ACTOR)
+        else:
+            self._num_threads = min(max(2, os.cpu_count() or 2), LIMIT_THREADS_PER_MANAGER_IN_DRIVER)
+        self._io_executor = ThreadPoolExecutor(max_workers=self._num_threads, thread_name_prefix="KVStorageIO")
         self._multi_threads_executor: ThreadPoolExecutor | None = None
 
     async def _run_storage_operation(self, operation: Callable, *args, **kwargs) -> Any:
@@ -693,22 +699,6 @@ class KVStorageManager(StorageManager):
     def _get_executor(self) -> ThreadPoolExecutor:
         """Lazy Creating multi-thread executor for speeding up '_merge_tensors_to_tensordict'"""
         if self._multi_threads_executor is None:
-            ray_context = ray.get_runtime_context()
-            is_in_ray_actor_or_task = ray_context.get_actor_id() is not None or ray_context.get_task_id() is not None
-
-            if is_in_ray_actor_or_task:
-                # In ray actor:
-                ray_assigned_cpus = ray_context.get_assigned_resources().get("CPU", 1)
-                # num_threads must be 2 at least.
-                num_threads = max(2, int(ray_assigned_cpus))
-                num_threads = min(num_threads, LIMIT_THREADS_PER_MANAGER_IN_RAY_ACTOR)
-            else:
-                # In Driver:
-                # num_threads must be 2 at least.
-                num_threads = max(2, os.cpu_count() or 2)
-                num_threads = min(num_threads, LIMIT_THREADS_PER_MANAGER_IN_DRIVER)
-
-            self._num_threads = num_threads
             self._multi_threads_executor = ThreadPoolExecutor(
                 max_workers=self._num_threads, thread_name_prefix="KVStorageManager"
             )
