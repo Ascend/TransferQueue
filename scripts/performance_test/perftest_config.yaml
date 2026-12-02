@@ -8,6 +8,8 @@ metrics:
   port: 0
 
 controller:
+  # Select python or rust. The Rust controller uses built-in FIFO sampling and ignores controller.sampler.
+  backend: rust
   # User-defined sampler. User can pass sampler instance to overwrite this string config.
   sampler: SequentialSampler
   # ZMQ Server IP & Ports (automatically generated during init)
@@ -40,7 +42,7 @@ backend:
     auto_init: true
     # Address of the metadata coordination server.
     # Set to "P2PHANDSHAKE" to use peer-to-peer handshake mode (recommended for multi-NIC environments).
-    metadata_server: localhost:50050
+    metadata_server: P2PHANDSHAKE
     # Address of the Mooncake master server.
     master_server_address: localhost:50051
     # Local host address visible to the Mooncake cluster.
@@ -56,7 +58,7 @@ backend:
     # WARNING: When `true`, a timed-out PUT still in flight may read a pooled buffer after it is
     # released and overwritten by a later PUT, causing silent data corruption.
     # See https://github.com/kvcache-ai/Mooncake/issues/4491
-    use_put_buffer_pool: false
+    use_put_buffer_pool: true
     # Network device name.
     # Set to "" to let Mooncake auto-select available devices.
     device_name: ""

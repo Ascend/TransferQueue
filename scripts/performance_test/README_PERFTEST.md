@@ -34,13 +34,14 @@ python perftest.py \
 |----------|-------------|---------|----------|
 | `--backend_config` | Path to backend config YAML file | - | Yes |
 | `--backend` | Override `storage_backend` in config (`SimpleStorage`, `Yuanrong`, `MooncakeStore`) | None | No |
+| `--controller_backend` | Override `controller.backend` in config (`python` or `rust`) | None | No |
 | `--device` | Device: `cpu`, `npu`, `gpu` | `cpu` | No |
 | `--global_batch_size` | Global batch size | 1024 | No |
 | `--field_num` | Number of fields in the TensorDict | 10 | No |
 | `--seq_len` | Sequence length | 8192 | No |
 | `--num_test_iterations` | Number of test iterations | 4 | No |
 | `--head_node_ip` | Head node IP address | - | Yes |
-| `--worker_node_ip` | Worker node IP address (required for Yuanrong) | None | No |
+| `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
 | `--use_complex_case` | Use complex test case with nested tensors and NonTensorStack fields | False | No |
 
@@ -80,14 +81,17 @@ backend:
   storage_backend: MooncakeStore
   MooncakeStore:
     auto_init: true
-    metadata_server: localhost:50050
+    metadata_server: P2PHANDSHAKE
     master_server_address: localhost:50051
     local_hostname: ""
     protocol: rdma
     global_segment_size: 86294967296
     local_buffer_size: 86294967296
+    use_put_buffer_pool: true
     device_name: ""
 ```
+
+When `--worker_node_ip` is provided for MooncakeStore, writer runs on the head node and reader runs on the worker node. Loopback hosts (`localhost`, `127.0.0.1`, `::1`) in `master_server_address` and `metadata_server` are automatically rewritten to `--head_node_ip` for cross-node runs.
 
 ## Test Scenarios
 
@@ -137,9 +141,12 @@ Configure via environment variables:
 |----------|-------------|---------|
 | `HEAD_NODE_IP` | Head node IP address | `127.0.0.1` |
 | `WORKER_NODE_IP` | Worker node IP address | `127.0.0.1` |
+| `CONTROLLER_BACKEND` | Controller backend (`python` or `rust`) | `rust` |
 | `DEVICE` | Device type (`cpu`, `npu`, `gpu`) | `cpu` |
 | `NUM_TEST_ITERATIONS` | Number of iterations per test | `4` |
 | `USE_COMPLEX_CASE` | Run with complex test case (nested + nontensor fields) | `false` |
+| `DROP_WORST` | Number of lowest-throughput iterations excluded when plotting | `1` |
+| `BACKENDS` | Space-separated storage backends to benchmark | `SimpleStorage Yuanrong MooncakeStore` |
 
 Example:
 ```bash
@@ -161,7 +168,7 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 ### Output
 
 - CSV results: `results/{backend}_{size}.csv` (e.g., `results/simplestorage_small.csv`, `results/ray_baseline_medium.csv`)
-- Performance chart: `results/performance_comparison.pdf`
+- Performance charts: `results/performance_comparison.pdf` and `results/performance_comparison.jpeg`
 
 ### Ray Baseline
 
@@ -169,7 +176,7 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 ### draw_figure.py
 
-After running the tests, `draw_figure.py` reads all CSV files from `results/` and generates a grouped bar chart comparing total throughput (Gbps) across backends and data sizes.
+After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`) and generates grouped bar charts (`performance_comparison.pdf` and `performance_comparison.jpeg`) comparing total throughput (Gbps) across backends and data sizes. Pass `--drop_worst=1` when plotting raw multi-iteration CSVs to exclude the slowest iteration per configuration.
 
 ## Examples
 
@@ -191,10 +198,10 @@ python perftest.py --backend_config=perftest_config.yaml --backend=Yuanrong \
   --head_node_ip=192.168.0.1 --worker_node_ip=192.168.0.2
 ```
 
-### MooncakeStore backend
+### MooncakeStore backend (inter-node)
 ```bash
 python perftest.py --backend_config=perftest_config.yaml --backend=MooncakeStore \
-  --head_node_ip=192.168.0.1
+  --head_node_ip=192.168.0.1 --worker_node_ip=192.168.0.2
 ```
 
 ### NPU device test (Yuanrong)
@@ -225,6 +232,7 @@ Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per s
 |--------|-------------|
 | `backend` | Backend name |
 | `device` | Device type |
+| `use_gdr` | Whether GPUDirect RDMA is enabled |
 | `total_data_size_gb` | Data size in GB |
 | `put_time` | PUT duration (seconds) |
 | `get_time` | GET duration (seconds) |
