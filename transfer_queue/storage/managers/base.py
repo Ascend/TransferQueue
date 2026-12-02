@@ -35,7 +35,6 @@ from torch import Tensor
 
 from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.storage.clients.base import StorageClientFactory
-from transfer_queue.storage.clients.mooncake_client import MooncakeStoreClient
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import _pack_tensor_values
@@ -652,9 +651,6 @@ class KVStorageManager(StorageManager):
                 executor = getattr(self, name, None)
                 if executor is not None:
                     executor.shutdown(wait=True)
-            client = getattr(self, "storage_client", None)
-            if isinstance(client, MooncakeStoreClient):
-                client.close(unmount=False)
         finally:
             super().close()
 

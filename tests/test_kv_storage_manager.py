@@ -255,8 +255,11 @@ def test_merge_tensors_to_tensordict(mock_create, test_data):
             assert complex_tensordict[key] == complex_data[key]
 
     worker = manager._get_executor().submit(threading.current_thread).result()
+    io_worker = asyncio.run(manager._run_storage_operation(threading.current_thread))
+    assert io_worker is not threading.current_thread()
     manager.close()
     assert not worker.is_alive()
+    assert not io_worker.is_alive()
 
 
 def test_get_shape_type_custom_backend_meta_list_without_custom_backend_meta(test_data):
