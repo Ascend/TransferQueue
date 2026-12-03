@@ -30,6 +30,7 @@ TransferQueue offers **fine-grained, sub-sample-level** data management and **lo
 </p>
 
 <h2 id="updates">🔄 Updates</h2>
+
  - **December 3, 2026**: 🔥 **TransferQueue v0.2.0 is released!** This release introduces an optional **Rust Controller** backend (`controller.backend="rust"`, bundled in prebuilt Linux wheels) with native MessagePack metadata to eliminate control-plane GIL contention ([RFC#220](https://github.com/Ascend/TransferQueue/issues/220), [PR#221](https://github.com/Ascend/TransferQueue/pull/221), [PR#223](https://github.com/Ascend/TransferQueue/pull/223)), and a pluggable **`PayloadTransfer`** transport abstraction for `SimpleStorage` to decouple storage from wire transport for future high-performance backends such as RDMA/UCX ([RFC#208](https://github.com/Ascend/TransferQueue/issues/208), [PR#214](https://github.com/Ascend/TransferQueue/pull/214)).
  - **September 8, 2026**: 🔥 TransferQueue has been adopted in [Meshy](https://github.com/OpenBMB/Meshy). Meshy models each role as a dedicated service, and TransferQueue serves as the data flow manager that connects each role.
  - **August 14, 2026**: 🔥 TransferQueue has been adopted in [Dressage](https://github.com/Accio-Lab/Dressage). By integrating TQ, peak memory usage of the data plane on the master node is reduced by 91% in a 32-node GLM-5.2 setup. Refer to the [report](https://github.com/Accio-Lab/Dressage/blob/main/docs/trajectory-storage-refactor-en.md) for details.
