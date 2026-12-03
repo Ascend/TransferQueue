@@ -560,7 +560,7 @@ def test_public_put_get_and_overwrite_mixed_values(store, monkeypatch):
     assert not store.registered
     for batch_keys, ptrs, sizes in store.put_calls:
         if "metadata" in batch_keys:
-            assert batch_keys == ["metadata", "payload"]
+            assert set(batch_keys) == {"metadata", "payload"}
             assert ptrs == packed_ptrs
         for ptr, size in zip(ptrs, sizes, strict=True):
             assert pool.arena.data_ptr() <= ptr < ptr + size <= pool.arena.data_ptr() + pool.capacity
@@ -722,19 +722,93 @@ def test_failed_put_bytes_releases_source_views_and_lease(store, monkeypatch, po
     source.clear()
 
 
-def test_put_bytes_over_one_share_registers_the_whole_batch_once(store, monkeypatch):
-    # Each value fits in a share on its own; together they do not, so nothing is leased.
+def test_put_bytes_over_one_share_pools_in_multiple_rounds(store, monkeypatch):
+    # Two items in one round exercise non-zero offsets inside a leased buffer.
     client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
-    keys = ["a", "b"]
-    values = ["a" * 300, "b" * 300]
+    keys = ["a", "b", "c", "d"]
+    values = ["a" * 300, "b" * 10, "c" * 10, "d" * 10]
     meta = client.put(keys, values)
 
-    [(sent_keys, ptrs, sizes)] = store.put_calls
-    assert sent_keys == keys
-    assert not pool.acquired
+    assert [sent_keys for sent_keys, _, _ in store.put_calls] == [["b", "c"], ["d"], ["a"]]
+    assert pool.acquired == [512, 256, 512]
+    assert pool.returned == len(pool.acquired) and pool.active == {}
+    assert not store.registered
+    assert client.get(keys, [None] * len(keys), [None] * len(keys), meta) == values
+
+
+def test_put_bytes_coalesces_oversized_and_pools_small_values(store, monkeypatch):
+    # Non-adjacent small items share one lease; non-adjacent oversized items share one registration.
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
+    keys = ["big0", "small0", "big1", "small1"]
+    values = ["x" * 600, "s0", "y" * 600, "s1"]
+
+    meta = client.put(keys, values)
+
+    assert [sent_keys for sent_keys, _, _ in store.put_calls] == [["small0", "small1"], ["big0", "big1"]]
+    assert len(pool.acquired) == pool.returned == 1 and pool.active == {}
+    assert all(nbytes <= client._pool_share_bytes for nbytes in pool.acquired)
+    _, big_ptrs, big_sizes = store.put_calls[1]
+    assert store.registered == [(big_ptrs[0], sum(big_sizes))]
+    assert store.unregistered == [big_ptrs[0]]
+    assert client.get(keys, [None] * len(keys), [None] * len(keys), meta) == values
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ["a" * 300, "b" * 300],
+        ["x" * 600, "small"],
+        ["small", "x" * 600],
+    ],
+    ids=["pooled_rounds", "oversized_then_small", "small_then_oversized"],
+)
+def test_put_bytes_repeated_key_preserves_input_order(store, monkeypatch, values):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
+
+    meta = client.put(["dup", "dup"], values)
+
+    assert client.get(["dup"], [None], [None], [meta[-1]]) == [values[-1]]
+    assert pool.active == {} and pool.returned == len(pool.acquired)
+    assert len(store.registered) == len(store.unregistered)
+
+
+@pytest.mark.parametrize(
+    ("capacity", "expected_batches"),
+    [(0, [["a", "b", "c"]]), (ALIGN, [["a"], ["b", "c"]])],
+    ids=["upfront", "mid_batch"],
+)
+def test_put_bytes_registers_fallback_once_on_lease_failure(store, monkeypatch, capacity, expected_batches):
+    client, pool = make_client_and_pool(
+        monkeypatch, local_buffer_size=4096, capacity=capacity, use_put_buffer_pool=True
+    )
+    keys = ["a", "b", "c"]
+    # The smallest item fits a 256-byte pool; the two 512-byte items miss and coalesce into one registration.
+    values = ["first", "b" * 300, "c" * 300]
+
+    meta = client.put(keys, values)
+
+    assert [sent_keys for sent_keys, _, _ in store.put_calls] == expected_batches
+    _, ptrs, sizes = store.put_calls[-1]
     assert store.registered == [(ptrs[0], sum(sizes))]
     assert store.unregistered == [ptrs[0]]
-    assert client.get(keys, [None, None], [None, None], meta) == values
+    assert not pool.active
+    assert pool.returned == len(pool.acquired) == len(expected_batches) - 1
+    assert client.get(keys, [None] * len(keys), [None] * len(keys), meta) == values
+
+
+def test_put_bytes_round_failure_releases_later_round_views_and_lease(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
+    sources = [bytearray(b"a" * 300), bytearray(b"b" * 300), bytearray(b"c" * 300)]
+    monkeypatch.setattr(mcc.serial_utils, "encode", lambda value: [memoryview(value)])
+    store.transfer_error = RuntimeError("transport is down")
+
+    with pytest.raises(RuntimeError) as exc:
+        client.put(["k0", "k1", "k2"], sources)
+
+    assert exc.value is store.transfer_error
+    assert pool.active == {} and pool.returned == len(pool.acquired) == 1
+    for source in sources:
+        source.clear()
 
 
 @pytest.mark.parametrize("pooled", [False, True], ids=["registered", "pooled"])
@@ -749,6 +823,7 @@ def test_put_bytes_releases_views_and_lease_when_packing_fails(store, monkeypatc
     with pytest.raises(ValueError, match="target buffer") as exc:
         client.put(["small", "large"], [first, second])
 
+    # Keep exc (and its traceback) alive while resizing the source buffers.
     assert exc.value is not None
     assert not store.put_calls
     assert pool.returned == len(pool.acquired) == int(pooled)

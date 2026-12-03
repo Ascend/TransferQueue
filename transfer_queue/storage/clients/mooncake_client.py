@@ -15,7 +15,7 @@
 
 import contextlib
 import time
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -98,14 +98,13 @@ def _leased_buffer(lease: Any, role: str) -> Iterator[None]:
     lease.release()
 
 
-def _release_encoded_items(batch_items: list[list[serial_utils.bytestr]]) -> None:
+def _release_encoded_items(encoded_batch: Iterable[list[serial_utils.bytestr]]) -> None:
     """Release views produced by ``serial_utils.encode`` so tracebacks cannot pin source buffers."""
-    for encoded in batch_items:
+    for encoded in encoded_batch:
         for item in encoded:
             if isinstance(item, memoryview):
                 item.release()
         encoded.clear()
-    batch_items.clear()
 
 
 def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list[int], *, to_buffer: bool) -> None:
@@ -462,54 +461,83 @@ class MooncakeStoreClient(StorageKVClient):
             self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
         return []
 
-    def _put_bytes_thread_worker(self, batch_keys: list[str], batch_values: list[Any]) -> list[int]:
-        """Worker thread for putting batch of non-tensors to MooncakeStore.
+    def _write_bytes_via_buffer_pool(
+        self,
+        group: list[int],
+        batch_keys: list[str],
+        batch_sizes: list[int],
+        batch_items: list[list[serial_utils.bytestr]],
+    ) -> list[int]:
+        """Pack one group directly into a pooled buffer and upsert it from there.
 
-        A batch that fits in one worker's pool share is packed straight into a leased buffer.
-        A larger batch, or one the pool cannot serve, is packed into one region registered once.
+        Returns the group unwritten when the pool cannot serve it, so the caller can register
+        those keys in one batch. As on the tensor paths, a group larger than one worker's
+        share is never leased.
         """
+        sizes = [batch_sizes[i] for i in group]
+        offsets, total = _aligned_offsets(sizes)
+        lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
+        if lease is None:
+            return group
+
+        with _leased_buffer(lease, "send"):
+            with memoryview(lease.buffer) as region:
+                for off, size, i in zip(offsets, sizes, group, strict=True):
+                    with region[off : off + size] as view:
+                        serial_utils.pack_into(view, batch_items[i])
+            _release_encoded_items(batch_items[i] for i in group)
+            keys = [batch_keys[i] for i in group]
+            self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], sizes)
+        return []
+
+    def _put_bytes_registered(
+        self,
+        keys: list[str],
+        sizes: list[int],
+        batch_items: list[list[serial_utils.bytestr]],
+    ) -> None:
+        # All uint8 views share one allocation so the fallback registers a single region.
+        buffers, batch_ptrs, _, _ = allocate_empty_tensors([torch.uint8] * len(sizes), [(size,) for size in sizes])
+        try:
+            for buf, items in zip(buffers, batch_items, strict=True):
+                with buf.numpy().data as view:
+                    serial_utils.pack_into(view, items)
+        finally:
+            _release_encoded_items(batch_items)
+        self._write_from_registered_tensors(keys, batch_ptrs, sizes)
+
+    def _put_bytes_thread_worker(self, batch_keys: list[str], batch_values: list[Any]) -> list[int]:
+        """Pack non-tensors into pooled buffers when possible; register the rest in one batch."""
         if not batch_values:
             return []
 
-        batch_items = [serial_utils.encode(value) for value in batch_values]
-        batch_sizes = [serial_utils.calc_packed_size(items) for items in batch_items]
-        lease = None
-        offsets: list[int] = []
-        if self.use_put_buffer_pool and self._buffer_pool is not None:
-            offsets, total = _aligned_offsets(batch_sizes)
-            if total <= self._pool_share_bytes:
-                lease = self._acquire_buffer(total)
-        if lease is None:
-            # `batch_sizes` are byte counts. With torch.uint8 (1 byte/element),
-            # a 1-D shape of (N,) corresponds to exactly N bytes. We use
-            # `allocate_empty_tensors` to get N uint8 views over a single contiguous,
-            # register-able region. These are plain byte buffers, not real tensors;
-            # consumers apply the actual dtype/shape interpretation when unpacking.
-            dtypes = [torch.uint8] * len(batch_sizes)
-            shapes = [(s,) for s in batch_sizes]
-            buffers, batch_ptrs, _, _ = allocate_empty_tensors(dtypes, shapes)
-            try:
-                for buf, items in zip(buffers, batch_items, strict=True):
-                    with buf.numpy().data as view:
-                        serial_utils.pack_into(view, items)
-            finally:
-                _release_encoded_items(batch_items)
-            self._write_from_registered_tensors(batch_keys, batch_ptrs, batch_sizes)
-            return batch_sizes
+        batch_items: list[list[serial_utils.bytestr]] = []
+        try:
+            for value in batch_values:
+                batch_items.append(serial_utils.encode(value))
+            batch_sizes = [serial_utils.calc_packed_size(items) for items in batch_items]
 
-        # Pack directly on this batch worker with per-item `with` views: avoids nested thread-pool
-        # GIL contention, keeps live GC-tracked memoryviews O(1), and guarantees release on error.
-        with _leased_buffer(lease, "send"):
-            try:
-                with memoryview(lease.buffer) as region:
-                    for off, size, items in zip(offsets, batch_sizes, batch_items, strict=True):
-                        with region[off : off + size] as view:
-                            serial_utils.pack_into(view, items)
-            finally:
-                _release_encoded_items(batch_items)
-            batch_ptrs = [lease.ptr + off for off in offsets]
-            self._batch_upsert_with_retry(batch_keys, batch_ptrs, batch_sizes)
-        return batch_sizes
+            if (
+                self.use_put_buffer_pool
+                and self._buffer_pool is not None
+                and len(set(batch_keys)) == len(batch_keys)
+            ):
+                fallback: list[int] = []
+                for group in split_by_bytes(batch_sizes, self._pool_share_bytes):
+                    fallback += self._write_bytes_via_buffer_pool(group, batch_keys, batch_sizes, batch_items)
+                if not fallback:
+                    return batch_sizes
+                self._put_bytes_registered(
+                    [batch_keys[i] for i in fallback],
+                    [batch_sizes[i] for i in fallback],
+                    [batch_items[i] for i in fallback],
+                )
+                return batch_sizes
+
+            self._put_bytes_registered(batch_keys, batch_sizes, batch_items)
+            return batch_sizes
+        finally:
+            _release_encoded_items(batch_items)
 
     def get(
         self,
