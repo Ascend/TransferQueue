@@ -577,25 +577,29 @@ def calc_packed_size(items: Sequence[bytestr]) -> int:
 
 def pack_into(target_buffer: bytestr, items: Sequence[bytestr]) -> None:
     """Concatenate ``items`` into ``target_buffer``, which must be at least ``calc_packed_size(items)`` bytes."""
-    target_mv = memoryview(target_buffer).cast("B")
-    # Materialise the views once: they are needed for both the size check and the
-    # copy, and calc_packed_size would otherwise walk every item a second time.
-    item_mvs = [memoryview(item).cast("B") for item in items]
-    count = len(item_mvs)
-    required = _PACK_HEADER_SIZE + count * _PACK_ENTRY_SIZE + sum(mv.nbytes for mv in item_mvs)
-    if target_mv.nbytes < required:
-        raise ValueError(f"pack_into: target buffer has {target_mv.nbytes} bytes, requires {required}")
-    struct.pack_into(_PACK_HEADER_FMT, target_mv, 0, count)
+    with memoryview(target_buffer) as raw_mv, raw_mv.cast("B") as target_mv:
+        # Materialise the views once: they are needed for both the size check and the
+        # copy, and calc_packed_size would otherwise walk every item a second time.
+        item_mvs = [memoryview(item).cast("B") for item in items]
+        try:
+            count = len(item_mvs)
+            required = _PACK_HEADER_SIZE + count * _PACK_ENTRY_SIZE + sum(mv.nbytes for mv in item_mvs)
+            if target_mv.nbytes < required:
+                raise ValueError(f"pack_into: target buffer has {target_mv.nbytes} bytes, requires {required}")
+            struct.pack_into(_PACK_HEADER_FMT, target_mv, 0, count)
 
-    entry_offset = _PACK_HEADER_SIZE
-    payload_offset = _PACK_HEADER_SIZE + count * _PACK_ENTRY_SIZE
+            entry_offset = _PACK_HEADER_SIZE
+            payload_offset = _PACK_HEADER_SIZE + count * _PACK_ENTRY_SIZE
 
-    for item_mv in item_mvs:
-        nbytes = item_mv.nbytes
-        struct.pack_into(_PACK_ENTRY_FMT, target_mv, entry_offset, payload_offset, nbytes)
-        target_mv[payload_offset : payload_offset + nbytes] = item_mv
-        entry_offset += _PACK_ENTRY_SIZE
-        payload_offset += nbytes
+            for item_mv in item_mvs:
+                nbytes = item_mv.nbytes
+                struct.pack_into(_PACK_ENTRY_FMT, target_mv, entry_offset, payload_offset, nbytes)
+                target_mv[payload_offset : payload_offset + nbytes] = item_mv
+                entry_offset += _PACK_ENTRY_SIZE
+                payload_offset += nbytes
+        finally:
+            for item_mv in item_mvs:
+                item_mv.release()
 
 
 def unpack_from(source_buffer: bytestr) -> list[memoryview]:

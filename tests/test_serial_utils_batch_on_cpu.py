@@ -64,6 +64,19 @@ def test_unpack_from_zero_item_buffer():
     assert serial_utils.unpack_from(buf) == []
 
 
+def test_pack_into_releases_views_on_error():
+    target = bytearray(4)
+    source = bytearray(b"payload")
+
+    with pytest.raises(ValueError, match="target buffer") as exc:
+        serial_utils.pack_into(target, [source])
+
+    assert exc.value is not None
+    # Resizing both buffers catches any view still held by the traceback frame.
+    target.clear()
+    source.clear()
+
+
 # ============================================================================
 # batch_encode_into + batch_decode_from (high-level batch layer)
 # ============================================================================
