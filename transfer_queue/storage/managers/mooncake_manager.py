@@ -39,3 +39,10 @@ class MooncakeStorageManager(KVStorageManager):
     ):
         config["client_name"] = "MooncakeStoreClient"
         super().__init__(controller_info, config, zmq_context=zmq_context)
+
+    def close(self) -> None:
+        """Drain workers and release transfer buffers while keeping shared storage mounted."""
+        super().close()
+        client = getattr(self, "storage_client", None)
+        if client is not None:
+            client.close(unmount=False)

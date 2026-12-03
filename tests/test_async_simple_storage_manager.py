@@ -172,10 +172,7 @@ async def test_async_storage_manager_mock_operations(mock_async_storage_manager)
 
     manager._put_to_single_storage_unit = AsyncMock()
     manager._get_from_single_storage_unit = AsyncMock(
-        return_value=(
-            ["test_field"],
-            {"test_field": [torch.tensor([1.0, 2.0]), torch.tensor([3.0, 4.0])]},
-        )
+        side_effect=lambda indexes, fields, **_: (fields, {field: test_data[field][indexes] for field in fields})
     )
     manager._clear_single_storage_unit = AsyncMock()
     manager.notify_data_update = AsyncMock()
@@ -186,7 +183,7 @@ async def test_async_storage_manager_mock_operations(mock_async_storage_manager)
 
     # Test get_data
     retrieved_data = await manager.get_data(batch_meta)
-    assert "test_field" in retrieved_data
+    torch.testing.assert_close(torch.stack(retrieved_data["test_field"].unbind()), test_data["test_field"])
 
     # Test clear_data
     await manager.clear_data(batch_meta)

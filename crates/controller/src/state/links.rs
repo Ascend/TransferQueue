@@ -472,10 +472,7 @@ impl ControllerState {
             .partitions
             .get_mut(PUBLIC_PARTITION)
             .expect("public partition exists");
-        let rows: Vec<_> = indexes.iter().map(|index| public.rows[index]).collect();
-        let fields = public.fields_ready_in_all(&rows);
-        let metadata = public.snapshot(PUBLIC_PARTITION, &rows, &fields, "force_fetch");
-        public.mark_clearing(&indexes);
+        let metadata = public.mark_clearing(PUBLIC_PARTITION, &indexes);
         let mut keys: Vec<_> = indexes
             .iter()
             .filter_map(|index| public.index_keys.get(index).cloned())

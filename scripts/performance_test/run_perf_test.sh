@@ -13,13 +13,16 @@ mkdir -p "${RESULTS_DIR}"
 # Modify these based on your environment
 HEAD_NODE_IP="${HEAD_NODE_IP:-127.0.0.1}"
 WORKER_NODE_IP="${WORKER_NODE_IP:-127.0.0.1}"
+CONTROLLER_BACKEND="${CONTROLLER_BACKEND:-rust}"
 DEVICE="${DEVICE:-cpu}"
 NUM_TEST_ITERATIONS="${NUM_TEST_ITERATIONS:-4}"
 USE_COMPLEX_CASE="${USE_COMPLEX_CASE:-false}"
+DROP_WORST="${DROP_WORST:-1}"
+# Space-separated backends to test (passed via --backend to perftest.py)
+BACKENDS="${BACKENDS:-SimpleStorage Yuanrong MooncakeStore}"
 # ========================================
 
-# Backends to test (passed via --backend to perftest.py)
-BACKENDS=("SimpleStorage" "Yuanrong" "MooncakeStore")
+read -ra BACKEND_LIST <<< "${BACKENDS}"
 
 # Test settings: global_batch_size, field_num, seq_len, name
 declare -a SETTINGS=(
@@ -36,7 +39,7 @@ else
 fi
 
 # ---- TransferQueue perftest ----
-for backend in "${BACKENDS[@]}"; do
+for backend in "${BACKEND_LIST[@]}"; do
     echo "=========================================="
     echo "Testing backend: ${backend}"
     echo "=========================================="
@@ -48,6 +51,7 @@ for backend in "${BACKENDS[@]}"; do
         echo "  Setting: ${name} (batch=${batch_size}, fields=${field_num}, seq=${seq_len})"
 
         python "${PERFTEST_PY}" --backend_config="${CONFIG_YAML}" --backend="${backend}" \
+            --controller_backend="${CONTROLLER_BACKEND}" \
             --device="${DEVICE}" \
             --global_batch_size="${batch_size}" --field_num="${field_num}" --seq_len="${seq_len}" \
             --num_test_iterations="${NUM_TEST_ITERATIONS}" \
@@ -78,7 +82,7 @@ for setting in "${SETTINGS[@]}"; do
 done
 
 # ---- Draw figures ----
-python "${SCRIPT_DIR}/draw_figure.py"
+python "${SCRIPT_DIR}/draw_figure.py" --results_dir="${RESULTS_DIR}" --drop_worst="${DROP_WORST}"
 
 echo ""
 echo "All tests completed!"

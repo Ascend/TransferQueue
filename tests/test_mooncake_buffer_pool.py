@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Pooled receive and send buffers on the MooncakeStore tensor read and tensor/non-tensor put paths.
+"""Pooled receive and send buffers on the MooncakeStore read and put paths.
 
 The store and the buffer pool are faked, so these tests need neither mooncake nor RDMA.
 The fake pool keeps the upstream properties this path depends on: buffers are carved out
@@ -26,6 +26,7 @@ import logging
 import threading
 import weakref
 
+import numpy as np
 import pytest
 import torch
 
@@ -565,7 +566,9 @@ def test_public_put_get_and_overwrite_mixed_values(store, monkeypatch):
         for ptr, size in zip(ptrs, sizes, strict=True):
             assert pool.arena.data_ptr() <= ptr < ptr + size <= pool.arena.data_ptr() + pool.capacity
 
+    registered_after_put = len(store.registered)
     first = client.get(keys, shapes, dtypes, meta)
+    assert len(store.registered) == registered_after_put
     for index in [0, 2, 3]:
         assert first[index].dtype == values[index].dtype
         assert first[index].shape == values[index].shape
@@ -574,13 +577,121 @@ def test_public_put_get_and_overwrite_mixed_values(store, monkeypatch):
 
     updated = [matrix + 10, {"step": 2, "labels": []}, torch.tensor(-3), values[3] + 4, b"updated"]
     meta = client.put(keys, updated)
+    registered_after_second_put = len(store.registered)
     second = client.get(keys, shapes, dtypes, meta)
+    assert len(store.registered) == registered_after_second_put
     for index in [0, 2, 3]:
         assert torch.equal(second[index], updated[index])
         # Reusing pooled memory must not overwrite tensors returned by an earlier read.
         assert torch.equal(first[index], values[index])
     assert second[1] == updated[1] and second[4] == updated[4]
     assert pool.active == {} and pool.returned == len(pool.acquired)
+
+
+def test_non_tensor_reads_use_buffer_pool_and_preserve_zero_copy_views(store, monkeypatch):
+    # Small pool forces buffer reuse across two reads; embedded tensors and ndarrays decoded
+    # via batch_decode_from must reference caller-owned uint8 buffers, not the leased slab.
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096)
+    keys = ["text", "embedded", "raw"]
+    first_values = [
+        "alpha" * 20,
+        {"tensor": torch.arange(8, dtype=torch.float32), "array": np.arange(6, dtype=np.int32)},
+        b"first-payload",
+    ]
+    second_values = [
+        "omega" * 20,
+        {"tensor": torch.arange(100, 108, dtype=torch.float32), "array": np.arange(50, 56, dtype=np.int32)},
+        b"second-payload",
+    ]
+
+    meta1 = client.put(keys, first_values)
+    store.registered.clear()
+    store.unregistered.clear()
+    first = client.get(keys, [None] * len(keys), [None] * len(keys), meta1)
+    first_rounds = len(pool.acquired)
+    assert first_rounds >= 1 and store.registered == [] and pool.active == {}
+
+    meta2 = client.put(keys, second_values)
+    store.registered.clear()
+    store.unregistered.clear()
+    second = client.get(keys, [None] * len(keys), [None] * len(keys), meta2)
+    assert store.registered == []
+    assert pool.offsets[first_rounds:] == pool.offsets[:first_rounds]
+    assert pool.active == {} and pool.returned == len(pool.acquired)
+
+    assert first[0] == first_values[0] and first[2] == first_values[2]
+    assert torch.equal(first[1]["tensor"], first_values[1]["tensor"])
+    assert np.array_equal(first[1]["array"], first_values[1]["array"])
+
+    assert second[0] == second_values[0] and second[2] == second_values[2]
+    assert torch.equal(second[1]["tensor"], second_values[1]["tensor"])
+    assert np.array_equal(second[1]["array"], second_values[1]["array"])
+
+    client.close()
+    assert pool.closed and store.closed
+
+
+def test_non_tensor_reads_split_rounds_and_register_only_oversized_or_exhausted(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096)
+    keys = ["big", "s0", "s1", "s2", "s3"]
+    values = ["B" * 1024, "a" * 160, "b" * 160, "c" * 160, "d" * 160]
+    meta = client.put(keys, values)
+    store.registered.clear()
+    store.unregistered.clear()
+
+    result = client.get(keys, [None] * len(keys), [None] * len(keys), meta)
+
+    assert result == values
+    # Small values span multiple pooled rounds; only the oversized value registers its own buffer.
+    assert len(pool.acquired) >= 2
+    assert all(nbytes <= client._pool_share_bytes for nbytes in pool.acquired)
+    assert len(store.registered) == 1 and len(store.unregistered) == 1
+    assert pool.active == {} and pool.returned == len(pool.acquired)
+
+    # When the pool is exhausted, the whole non-tensor batch falls back in one merged registration.
+    store.registered.clear()
+    store.unregistered.clear()
+    held = pool.acquire(pool.capacity)
+    try:
+        fallback_result = client.get(keys[1:], [None] * 4, [None] * 4, meta[1:])
+        assert fallback_result == values[1:]
+        assert len(store.registered) == 1 and len(store.unregistered) == 1
+    finally:
+        held.release()
+
+
+@pytest.mark.parametrize("mode", ["tcp", "missing_pool"])
+def test_non_tensor_reads_fall_back_without_pool(store, monkeypatch, mode):
+    if mode == "missing_pool":
+        monkeypatch.setattr(mcc, "MOONCAKE_BUFFER_POOL_IMPORTED", False)
+        client = make_client(protocol="rdma")
+    else:
+        install_pool(monkeypatch)
+        client = make_client(protocol="tcp")
+    keys = ["k0", "k1"]
+    values = [{"msg": "hello"}, b"world"]
+    meta = client.put(keys, values)
+    store.registered.clear()
+    store.unregistered.clear()
+
+    assert client._buffer_pool is None
+    result = client.get(keys, [None, None], [None, None], meta)
+
+    assert result == values
+    assert len(store.registered) == 1 and len(store.unregistered) == 1
+
+
+def test_non_tensor_failed_read_returns_buffer(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch)
+    keys = ["k0", "k1"]
+    meta = client.put(keys, ["hello", {"v": 1}])
+    store.transfer_error = RuntimeError("transport is down")
+
+    with pytest.raises(RuntimeError, match="transport is down") as exc:
+        client.get(keys, [None, None], [None, None], meta)
+
+    assert exc.value is store.transfer_error
+    assert pool.active == {} and pool.returned == len(pool.acquired) == 1
 
 
 @pytest.mark.parametrize("fallback", ["missing_pool", "tcp", "exhausted"])
@@ -685,7 +796,7 @@ class TestPutBufferPoolGuards:
         got_tensor, got_payload = client.get(["tensor", "object"], [tensor.shape, None], [tensor.dtype, None], meta)
         assert torch.equal(got_tensor, tensor)
         assert got_payload == payload
-        assert len(pool.acquired) == pool.returned == 1
+        assert len(pool.acquired) == pool.returned == 2
 
     def test_non_cpu_tensor_registers_the_whole_batch(self, store, monkeypatch):
         class NonCPUTensor(torch.Tensor):

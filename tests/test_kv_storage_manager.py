@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import asyncio
+import threading
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -252,6 +253,13 @@ def test_merge_tensors_to_tensordict(mock_create, test_data):
                 assert torch.equal(t1, t2)
         else:
             assert complex_tensordict[key] == complex_data[key]
+
+    worker = manager._get_executor().submit(threading.current_thread).result()
+    io_worker = asyncio.run(manager._run_storage_operation(threading.current_thread))
+    assert io_worker is not threading.current_thread()
+    manager.close()
+    assert not worker.is_alive()
+    assert not io_worker.is_alive()
 
 
 def test_get_shape_type_custom_backend_meta_list_without_custom_backend_meta(test_data):
@@ -496,6 +504,9 @@ def test_clear_data_with_fields_deletes_only_those_keys(test_data_for_put_data):
     mock_storage_client.clear.reset_mock()
     asyncio.run(manager.clear_data(metadata, fields=["missing"]))
     mock_storage_client.clear.assert_not_called()
+
+    with pytest.raises(RuntimeError, match="field_names"):
+        asyncio.run(manager.clear_data(metadata.select_fields(["missing"])))
 
 
 @patch.object(KVStorageManager, "_connect_to_controller", lambda self: None)

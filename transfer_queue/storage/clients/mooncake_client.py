@@ -15,7 +15,7 @@
 
 import contextlib
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any
 
@@ -232,7 +232,7 @@ class MooncakeStoreClient(StorageKVClient):
         # When offload is enabled, hard_pin must be disabled so that objects can be evicted
         # and offloaded to SSD. Hard-pinned objects are never evicted by Mooncake.
         offload_conf = config.get("offload", {})
-        offload_enabled = offload_conf.get("enabled", False) if isinstance(offload_conf, dict) else False
+        offload_enabled = bool(offload_conf.get("enabled", False)) if isinstance(offload_conf, Mapping) else False
         hard_pin = config.get("hard_pin", None)
         if hard_pin is None:
             # Auto-manage: disable hard_pin when offload is enabled
@@ -267,8 +267,8 @@ class MooncakeStoreClient(StorageKVClient):
         self._pool_fallback_warned = False
         if not MOONCAKE_BUFFER_POOL_IMPORTED and self.protocol == "rdma" and self._gdr_staging is None:
             logger.warning(
-                "mooncake.store.BufferPool is unavailable, so tensor reads and CPU/non-tensor puts register "
-                "and unregister their own buffers. Upgrade to mooncake-transfer-engine >= 0.3.13 "
+                "mooncake.store.BufferPool is unavailable, so every CPU read and put registers and "
+                "unregisters its own buffer. Upgrade to mooncake-transfer-engine >= 0.3.13 "
                 "to lease pre-registered buffers instead."
             )
         # Claim at most half the registered buffer: mooncake stages its own reads from the
@@ -635,6 +635,11 @@ class MooncakeStoreClient(StorageKVClient):
     def _get_tensors_thread_worker(
         self, batch_keys: list[str], batch_shapes: list[tuple], batch_dtypes: list[torch.dtype], indexes: list[int]
     ) -> tuple[list[Tensor], list[int]]:
+        """Read a batch into caller-owned CPU tensors, leasing from BufferPool when available.
+
+        Also reused by ``_get_bytes_thread_worker`` over 1-D ``uint8`` buffers before decoding,
+        so returned tensors must stay CPU-resident and independent of pooled memory.
+        """
         batch_nbytes = get_nbytes(batch_dtypes, batch_shapes)
         batch_buffer_tensors, batch_buffer_ptrs, _, _ = allocate_empty_tensors(batch_dtypes, batch_shapes)
 
@@ -781,24 +786,12 @@ class MooncakeStoreClient(StorageKVClient):
     def _get_bytes_thread_worker(
         self, batch_keys: list[str], batch_packed_sizes: list[int], indexes: list[int]
     ) -> tuple[list[Any], list[int]]:
-        # `batch_packed_sizes` are byte counts. With torch.uint8 (1 byte/element),
-        # a 1-D shape of (N,) corresponds to exactly N bytes. We use
-        # `allocate_empty_tensors` to get N uint8 views over a single contiguous,
-        # register-able region. These are plain byte buffers, not real tensors;
-        # consumers apply the actual dtype/shape interpretation when unpacking.
+        # Reuse the tensor read path over 1-D uint8 buffers so RDMA reads lease from
+        # BufferPool and copy into caller-owned storage before batch_decode_from creates
+        # zero-copy views (tensors/ndarrays inside decoded values outlive the lease).
         batch_shapes = [(sz,) for sz in batch_packed_sizes]
         batch_dtypes = [torch.uint8] * len(batch_keys)
-        batch_nbytes = get_nbytes(batch_dtypes, batch_shapes)
-        batch_buffer_tensors, batch_buffer_ptrs, region_ptrs, region_sizes = allocate_empty_tensors(
-            batch_dtypes, batch_shapes
-        )
-
-        self._register_all_buffers(region_ptrs, region_sizes)
-        try:
-            self._batch_get_into_with_retry(batch_keys, batch_buffer_ptrs, batch_nbytes)
-        finally:
-            self._unregister_all_buffers(region_ptrs)
-
+        batch_buffer_tensors, _ = self._get_tensors_thread_worker(batch_keys, batch_shapes, batch_dtypes, indexes)
         return serial_utils.batch_decode_from(batch_buffer_tensors), indexes
 
     def clear(self, keys: list[str], custom_backend_meta: list[Any] | None = None) -> None:
@@ -827,11 +820,12 @@ class MooncakeStoreClient(StorageKVClient):
             if not (ret == 0 or ret == -704):
                 logger.error(f"remove failed for key `{actual_keys[i]}` with error code: {ret}")
 
-    def close(self):
-        """Closes MooncakeStore.
+    def close(self, *, unmount: bool = True) -> None:
+        """Release transfer buffers and optionally unmount the store.
 
         Callers must have finished their reads and puts first: the pool refuses to close while a
         buffer is still leased, and the store owns the memory those buffers point into.
+        Managers keep the segment mounted because it may hold other clients' data.
         """
         if self._buffer_pool is not None:
             self._buffer_pool.close()
@@ -839,7 +833,7 @@ class MooncakeStoreClient(StorageKVClient):
         if self._gdr_staging is not None:
             self._gdr_staging.close(self._store)
             self._gdr_staging = None
-        if self._store:
+        if unmount and self._store:
             self._store.close()
             self._store = None
 

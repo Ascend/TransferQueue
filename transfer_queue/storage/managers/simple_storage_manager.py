@@ -123,24 +123,27 @@ def _build_update_field_schema(
     global_indexes: list[int],
     per_unit: list[tuple[list[int], dict[str, dict[str, Any]]]],
 ) -> dict[str, dict[str, Any]]:
-    """Assemble one batch-level field_schema from each unit's per-sample description.
-
-    A unit only describes its own rows, so shapes are collected per global index and
-    then ordered to match ``global_indexes``: the controller reads per_sample_shapes
-    positionally against the indexes it is notified about.
-    """
+    """Assemble field schemas in batch order from per-unit shapes and batch positions."""
+    repeated_positions = None
+    if len(set(global_indexes)) < len(global_indexes):
+        # Metadata-based updates can repeat a row. All occurrences must describe the
+        # last stored value, even when earlier occurrences had different shapes.
+        last_positions = {idx: pos for pos, idx in enumerate(global_indexes)}
+        repeated_positions = [last_positions[idx] for idx in global_indexes]
     dtypes: dict[str, Any] = {}
-    shapes: dict[str, dict[int, tuple]] = defaultdict(dict)
+    shapes: dict[str, list[tuple | None]] = defaultdict(lambda: [None] * len(global_indexes))
     non_tensor: set[str] = set()
-    for unit_indexes, described in per_unit:
+    for batch_positions, described in per_unit:
         for field_name, description in described.items():
             unit_shapes = description["shapes"]
             if unit_shapes is None:
                 non_tensor.add(field_name)
                 continue
             dtypes[field_name] = description["dtype"]
+            ordered = shapes[field_name]
             # Serialization turns the unit's tuples into lists; shapes are compared and hashed here.
-            shapes[field_name].update(zip(unit_indexes, (tuple(s) for s in unit_shapes), strict=True))
+            for pos, shape in zip(batch_positions, unit_shapes, strict=True):
+                ordered[pos] = tuple(shape)
 
     field_schema: dict[str, dict[str, Any]] = {}
     for field_name in non_tensor | set(shapes):
@@ -148,7 +151,11 @@ def _build_update_field_schema(
         if field_name in non_tensor:
             field_schema[field_name] = {"dtype": None, "shape": None, "is_nested": False, "is_non_tensor": True}
             continue
-        ordered = [shapes[field_name][gi] for gi in global_indexes]
+        ordered = shapes[field_name]
+        if None in ordered:
+            raise ValueError(f"Missing stored shape for field {field_name!r}")
+        if repeated_positions is not None:
+            ordered = [ordered[pos] for pos in repeated_positions]
         is_nested = len(set(ordered)) > 1
         field_schema[field_name] = {
             "dtype": dtypes[field_name],
@@ -170,6 +177,14 @@ class RoutingGroup(NamedTuple):
 
     global_indexes: list[int]  # global indexes routed to this SU
     batch_positions: list[int]  # corresponding positions in the original batch
+
+
+class _ReadMapping(NamedTuple):
+    """Map a source row and parser argument to output positions."""
+
+    global_index: int
+    parser_arg: Any
+    output_positions: list[int]
 
 
 @StorageManagerFactory.register("SimpleStorage")
@@ -565,7 +580,8 @@ class AsyncSimpleStorageManager(StorageManager):
             raise
 
         field_schema = _build_update_field_schema(
-            metadata.global_indexes, list(zip([g.global_indexes for g in routing.values()], described, strict=True))
+            metadata.global_indexes,
+            [(group.batch_positions, fields) for group, fields in zip(routing.values(), described, strict=True)],
         )
 
         try:
@@ -749,22 +765,15 @@ class AsyncSimpleStorageManager(StorageManager):
         if metadata.size == 0:
             return TensorDict({}, batch_size=0)
 
-        # A unit request reads the same fields for every row in it, so rows are grouped by the
-        # fields read from them: a sample's own fields once per occurrence, so repeated keys
-        # keep their parser_args, and the fields it links to one source row together, once per
-        # source, field set and parser_arg however many link to it. The source's unit then
-        # parses those fields in one call and replies with the parsed part only.
-        rows_by_fields: dict[tuple[str, ...], list[int]] = defaultdict(list)
-        args_by_fields: dict[tuple[str, ...], list[Any]] = defaultdict(list)
-        destinations: dict[tuple[str, ...], list[list[int]]] = defaultdict(list)
-        linked_rows: dict[tuple, int] = {}  # (source, fields, arg) -> row within its field group
+        # Parsers see each row's fields together. Own rows keep each occurrence's argument;
+        # links share a read only when the source, field set and parser argument match.
+        rows_by_fields: dict[tuple[str, ...], list[_ReadMapping]] = defaultdict(list)
+        linked_rows: dict[tuple, _ReadMapping] = {}
         for pos, (global_index, links) in enumerate(zip(metadata.global_indexes, metadata._links, strict=True)):
             parser_arg = None if parser_args is None else parser_args[pos]
             own = tuple(f for f in metadata.field_names if f not in links)
             if own:
-                destinations[own].append([pos])
-                rows_by_fields[own].append(global_index)
-                args_by_fields[own].append(parser_arg)
+                rows_by_fields[own].append(_ReadMapping(global_index, parser_arg, [pos]))
             fields_by_source: dict[int, list[str]] = defaultdict(list)
             for field in metadata.field_names:
                 if field in links:
@@ -773,27 +782,26 @@ class AsyncSimpleStorageManager(StorageManager):
                 fields = tuple(source_fields)
                 linked = (source, fields, _parser_arg_identity(parser_arg, pos))
                 if linked not in linked_rows:
-                    linked_rows[linked] = len(rows_by_fields[fields])
-                    rows_by_fields[fields].append(source)
-                    args_by_fields[fields].append(parser_arg)
-                    destinations[fields].append([])
-                destinations[fields][linked_rows[linked]].append(pos)
-        requests = [
-            (su_id, fields, group)
-            for fields, rows in rows_by_fields.items()
-            for su_id, group in self._group_by_hash(rows).items()
-        ]
+                    linked_rows[linked] = _ReadMapping(source, parser_arg, [])
+                    rows_by_fields[fields].append(linked_rows[linked])
+                linked_rows[linked].output_positions.append(pos)
 
-        tasks = [
-            self._get_from_single_storage_unit(
-                group.global_indexes,
-                list(fields),
-                target_storage_unit=su_id,
-                data_parser=data_parser,
-                parser_args=None if parser_args is None else [args_by_fields[fields][p] for p in group.batch_positions],
-            )
-            for su_id, fields, group in requests
-        ]
+        requests = []
+        tasks = []
+        for fields, rows in rows_by_fields.items():
+            routing = self._group_by_hash([row.global_index for row in rows])
+            for su_id, group in routing.items():
+                unit_rows = [rows[p] for p in group.batch_positions]
+                requests.append((fields, unit_rows))
+                tasks.append(
+                    self._get_from_single_storage_unit(
+                        group.global_indexes,
+                        list(fields),
+                        target_storage_unit=su_id,
+                        data_parser=data_parser,
+                        parser_args=None if parser_args is None else [row.parser_arg for row in unit_rows],
+                    )
+                )
         try:
             results = await asyncio.gather(*tasks)
         except Exception as e:
@@ -810,11 +818,10 @@ class AsyncSimpleStorageManager(StorageManager):
             raise
 
         ordered_data: dict[str, list[Any]] = {field: [None] * metadata.size for field in metadata.field_names}
-        for (_, fields, group), (_, su_data) in zip(requests, results, strict=True):
+        for (fields, rows), (_, su_data) in zip(requests, results, strict=True):
             for field in fields:
-                for i, row in enumerate(group.batch_positions):
-                    value = su_data[field][i]
-                    for pos in destinations[fields][row]:
+                for row, value in zip(rows, su_data[field], strict=True):
+                    for pos in row.output_positions:
                         ordered_data[field][pos] = value
 
         tensor_data = {field: self._pack_field_values(v) for field, v in ordered_data.items()}

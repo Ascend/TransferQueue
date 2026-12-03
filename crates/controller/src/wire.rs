@@ -261,6 +261,15 @@ fn write_shape(buf: &mut Vec<u8>, shape: Option<&[u64]>) -> Result<()> {
 pub(crate) enum Body {
     Fields(Map),
     Metadata(BatchMeta, Map),
+    MetadataList(Vec<BatchMeta>),
+}
+
+pub(crate) fn encode_metadata_list(frame: &mut Vec<u8>, batches: &[BatchMeta]) -> Result<()> {
+    msgpack::write_array_len(frame, u32::try_from(batches.len())?)?;
+    for batch in batches {
+        batch.encode_into(frame)?;
+    }
+    Ok(())
 }
 
 pub(crate) struct Reply {
@@ -323,6 +332,11 @@ impl Reply {
                     rmpv::encode::write_value(&mut frame, &key)?;
                     rmpv::encode::write_value(&mut frame, &value)?;
                 }
+            }
+            Body::MetadataList(batches) => {
+                msgpack::write_map_len(&mut frame, 1)?;
+                msgpack::write_str(&mut frame, "metadata")?;
+                encode_metadata_list(&mut frame, &batches)?;
             }
         }
         Ok(frame)

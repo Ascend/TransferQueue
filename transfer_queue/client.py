@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 import weakref
+from functools import wraps
 from typing import Any, Callable
 
 import torch
@@ -27,6 +28,7 @@ from tensordict import TensorDict
 from transfer_queue.controller import PUBLIC_PARTITION
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import StorageManagerFactory
+from transfer_queue.storage.managers.base import KVStorageManager
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import limit_pytorch_auto_parallel_threads
@@ -61,6 +63,28 @@ def _status_tensor(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.int8).reshape(shape)
 
 
+def _finish_before_cancelling(operation):
+    """Finish a clear operation before propagating the caller's cancellation."""
+
+    @wraps(operation)
+    async def run(*args, **kwargs):
+        # Controller mutations and payload deletion must finish together, even when
+        # a timeout or repeated cancellation arrives while the SDK is still running.
+        task = asyncio.create_task(operation(*args, **kwargs))
+        cancellation = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as exc:
+                cancellation = exc
+        result = task.result()
+        if cancellation is not None:
+            raise cancellation
+        return result
+
+    return run
+
+
 class AsyncTransferQueueClient:
     """Async access to controller metadata and storage payloads.
 
@@ -69,7 +93,9 @@ class AsyncTransferQueueClient:
     when the caller has no event loop.
 
     The optional ``socket`` arguments remain for call compatibility. Controller
-    RPCs always lease a socket from this client's pool.
+    RPCs always lease a socket from this client's pool. Clear operations finish
+    payload deletion and controller cleanup before propagating cancellation,
+    so a timeout may take longer than its requested duration.
     """
 
     def __init__(
@@ -518,6 +544,7 @@ class AsyncTransferQueueClient:
 
         return results
 
+    @_finish_before_cancelling
     async def async_clear_partition(self, partition_id: str):
         """Remove a partition's payloads and controller metadata.
 
@@ -530,20 +557,16 @@ class AsyncTransferQueueClient:
             if not self._controller:
                 raise RuntimeError("No controller registered")
 
-            metadata = await self._get_partition_meta(partition_id)
+            batches = await self._mark_clearing_in_controller(partition_id=partition_id)
 
-            if not metadata:
+            if not batches:
                 logger.warning(
                     f"[{self.client_id}]: Trying to clear a non-existent partition {partition_id}. "
                     f"No action will be taken."
                 )
                 return
 
-            # Mark as pending deletion so consumers cannot read stale data
-            await self._mark_clearing_in_controller(metadata)
-
-            # Clear storage unit data
-            await self.storage_manager.clear_data(metadata)
+            await self._clear_marked_data(batches)
 
             # Release controller metadata and indexes
             await self._clear_partition_in_controller(partition_id)
@@ -552,6 +575,7 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"Error in clear operation: {str(e)}") from e
 
+    @_finish_before_cancelling
     async def async_clear_samples(self, metadata: BatchMeta):
         """Remove the samples described by metadata from storage and the controller.
 
@@ -569,10 +593,10 @@ class AsyncTransferQueueClient:
                 raise RuntimeError("No controller registered")
 
             # Mark as pending deletion so consumers cannot read stale data
-            await self._mark_clearing_in_controller(metadata)
+            batches = await self._mark_clearing_in_controller(metadata)
 
             # Clear storage unit data
-            await self.storage_manager.clear_data(metadata)
+            await self._clear_marked_data(batches)
 
             # Release controller metadata and indexes
             await self._clear_meta_in_controller(metadata)
@@ -581,13 +605,30 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"Error in clear_samples operation: {str(e)}") from e
 
-    async def _mark_clearing_in_controller(self, metadata: BatchMeta, socket=None):
-        """Clear sample readiness before deletion; raise RuntimeError on an invalid reply."""
-        await self._request_controller(
+    async def _mark_clearing_in_controller(
+        self, metadata: BatchMeta | None = None, socket=None, *, partition_id: str | None = None
+    ) -> list[BatchMeta]:
+        """Mark rows unready and return their stored fields, grouped by partition."""
+        body = (
+            {"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids}
+            if metadata is not None
+            else {"partition_id": partition_id}
+        )
+        response = await self._request_controller(
             request_type=ZMQRequestType.MARK_CLEARING,
             response_type=ZMQRequestType.MARK_CLEARING_RESPONSE,
-            body={"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids},
+            body=body,
         )
+        return response.body["metadata"]
+
+    async def _clear_marked_data(self, batches: list[BatchMeta]) -> None:
+        """Delete payloads using the controller's complete deletion metadata."""
+        for metadata in batches:
+            # Only the controller can confirm that a row has no stored fields.
+            # SimpleStorage must still remove its rows, even when they have no fields.
+            if not metadata.field_names and isinstance(self.storage_manager, KVStorageManager):
+                continue
+            await self.storage_manager.clear_data(metadata)
 
     async def _clear_meta_in_controller(self, metadata: BatchMeta, socket=None):
         """Remove sample metadata from the controller; raise RuntimeError on failure."""
@@ -597,15 +638,6 @@ class AsyncTransferQueueClient:
             response_type=ZMQRequestType.CLEAR_META_RESPONSE,
             body={"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids},
         )
-
-    async def _get_partition_meta(self, partition_id: str, socket=None) -> BatchMeta:
-        """Return a partition's BatchMeta; raise RuntimeError on an invalid controller reply."""
-        response_msg = await self._request_controller(
-            request_type=ZMQRequestType.GET_PARTITION_META,
-            response_type=ZMQRequestType.GET_PARTITION_META_RESPONSE,
-            body={"partition_id": partition_id},
-        )
-        return response_msg.body["metadata"]
 
     async def _clear_partition_in_controller(self, partition_id, socket=None):
         """Remove a partition's controller metadata; raise RuntimeError on failure."""
@@ -843,6 +875,7 @@ class AsyncTransferQueueClient:
         merge_plan = serial_utils.decode_field_schema(response_msg.body["merge_plan"])
         return response_msg.body["metadata"], merge_plan
 
+    @_finish_before_cancelling
     async def async_kv_clear_fields(self, keys: list[str], partition_id: str, fields: list[str]) -> None:
         """Clear fields of existing keys while keeping the keys, tags and consumption status.
 
@@ -1047,11 +1080,12 @@ class AsyncTransferQueueClient:
             body={"global_indexes": global_indexes},
         )
 
+    @_finish_before_cancelling
     async def async_clear_unlinked_public(self, stale_keys: list[str] | None = None) -> list[str]:
         """Delete unlinked public keys and return their names; see ``kv_clear_unlinked_public``."""
         metadata, keys = await self._mark_unlinked_public_clearing(stale_keys)
         if metadata.size > 0:
-            await self.storage_manager.clear_data(metadata)
+            await self._clear_marked_data([metadata])
             await self._clear_meta_in_controller(metadata)
         return keys
 

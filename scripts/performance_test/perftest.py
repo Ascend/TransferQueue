@@ -20,6 +20,7 @@ import logging
 import os
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 import ray
 import torch
@@ -277,6 +278,20 @@ class TQClientActor:
         tq.close()
 
 
+def _resolve_loopback_host(address: str, head_node_ip: str) -> str:
+    """Replace a loopback host in host:port or URL with head_node_ip for inter-node runs."""
+    raw = str(address).strip()
+    if not raw or raw.upper() == "P2PHANDSHAKE":
+        return raw
+    has_scheme = "://" in raw
+    parsed = urlparse(raw if has_scheme else f"//{raw}")
+    if parsed.hostname not in {"localhost", "127.0.0.1", "::1"} or parsed.port is None:
+        return raw
+    host = f"[{head_node_ip}]" if ":" in head_node_ip and not head_node_ip.startswith("[") else head_node_ip
+    netloc = f"{host}:{parsed.port}"
+    return parsed._replace(netloc=netloc).geturl() if has_scheme else netloc
+
+
 class TQThroughputTester:
     """Main throughput tester for TransferQueue backends."""
 
@@ -307,7 +322,7 @@ class TQThroughputTester:
             seq_len: Sequence length
             num_test_iterations: Number of test iterations
             head_node_ip: Head node IP address
-            worker_node_ip: Worker node IP address (required for Yuanrong)
+            worker_node_ip: Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore)
             output_csv: Path to output CSV file (optional)
             use_complex_case: Whether to use complex test case (nested + nontensor fields)
         """
@@ -333,8 +348,10 @@ class TQThroughputTester:
         # GDR is configured via backend.MooncakeStore.use_gdr (no separate CLI flag).
         self.use_gdr = bool(self.full_config["backend"].get("MooncakeStore", {}).get("use_gdr", False))
 
-        # For Yuanrong, always use inter_node
-        self.use_inter_node = self.backend == "Yuanrong"
+        # Yuanrong always runs inter-node; MooncakeStore runs inter-node when worker_node_ip is provided.
+        self.use_inter_node = self.backend == "Yuanrong" or (
+            self.backend == "MooncakeStore" and self.worker_node_ip is not None
+        )
 
         # Validate arguments
         self._validate_args()
@@ -382,6 +399,21 @@ class TQThroughputTester:
         total_storage_size = self.global_batch_size * self.num_test_iterations
         if config.backend.storage_backend == "SimpleStorage":
             config.backend.SimpleStorage.total_storage_size = total_storage_size
+
+        # Inter-node MooncakeStore clients on the worker cannot reach a loopback address bound on head.
+        if (
+            config.backend.storage_backend == "MooncakeStore"
+            and self.worker_node_ip is not None
+            and self.worker_node_ip != self.head_node_ip
+        ):
+            mooncake_cfg = config.backend.get("MooncakeStore")
+            if mooncake_cfg:
+                for key in ("master_server_address", "metadata_server"):
+                    if key in mooncake_cfg and mooncake_cfg[key] is not None:
+                        resolved = _resolve_loopback_host(mooncake_cfg[key], self.head_node_ip)
+                        if resolved != mooncake_cfg[key]:
+                            logger.info(f"Rewriting MooncakeStore.{key} from {mooncake_cfg[key]} to {resolved}")
+                            mooncake_cfg[key] = resolved
 
         return OmegaConf.to_container(config, resolve=True)
 
@@ -607,7 +639,7 @@ def main() -> None:
         "--worker_node_ip",
         type=str,
         default=None,
-        help="Worker node IP address (required for Yuanrong)",
+        help="Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore)",
     )
     parser.add_argument(
         "--output_csv",

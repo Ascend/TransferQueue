@@ -695,6 +695,30 @@ class TestTransferQueueController:
         ray.get(tq_controller.clear_partition.remote(partition_id))
         print("✓ mark_clearing three-step clear protocol correct")
 
+    def test_mark_clearing_includes_unfinalized_fields(self, ray_setup):
+        controller = TransferQueueController.remote()
+        metadata = ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train", create=True))
+        index = metadata.global_indexes[0]
+        assert ray.get(
+            controller.update_production_status.remote(
+                partition_id="train",
+                global_indexes=[index],
+                field_schema={"tokens": {"dtype": "torch.int64", "shape": (2,)}},
+                custom_backend_meta={index: {"tokens": "stored_value"}},
+                ready=False,
+            )
+        )
+        assert ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train")).field_names == []
+
+        [clearing] = ray.get(controller.mark_clearing.remote(metadata.global_indexes, metadata.partition_ids))
+
+        assert clearing.global_indexes == metadata.global_indexes
+        assert clearing.field_names == ["tokens"]
+        assert clearing._custom_backend_meta == [{"tokens": "stored_value"}, {}]
+        assert not clearing.production_status.any()
+        ray.get(controller.clear_meta.remote(clearing.global_indexes, clearing.partition_ids))
+        assert ray.get(controller.kv_retrieve_meta.remote(["tokens", "tag_only"], "train")).size == 0
+
     def test_controller_mark_clearing_idempotent(self, ray_setup):
         """Test mark_clearing is idempotent and handles edge cases gracefully."""
         gbs = 4
@@ -962,7 +986,6 @@ class TestTransferQueueControllerCustomMeta:
         # Build custom_backend_meta (per-sample per-field metadata)
         custom_backend_meta = {
             0: {"prompt_ids": {"token_count": 100}, "attention_mask": {"mask_ratio": 0.1}},
-            1: {"prompt_ids": {"token_count": 120}, "attention_mask": {"mask_ratio": 0.15}},
             2: {"prompt_ids": {"token_count": 90}, "attention_mask": {"mask_ratio": 0.12}},
         }
 
@@ -987,7 +1010,7 @@ class TestTransferQueueControllerCustomMeta:
 
         # Verify custom_backend_meta via get_field_custom_backend_meta
         result = partition.get_field_custom_backend_meta(list(range(batch_size)), ["prompt_ids", "attention_mask"])
-        assert len(result) == batch_size
+        assert len(result) == 2
         assert result[0]["prompt_ids"]["token_count"] == 100
         assert result[2]["attention_mask"]["mask_ratio"] == 0.12
 
@@ -1015,6 +1038,21 @@ class TestTransferQueueControllerCustomMeta:
         assert 1 in result
         assert result[1]["sample_score"] == 0.8
         assert 2 not in result
+
+        requested_indexes = [2, 0, 2, 1]
+        batch = ray.get(
+            tq_controller.generate_batch_meta.remote(
+                partition_id, requested_indexes, ["attention_mask"], mode="force_fetch"
+            )
+        )
+        assert batch.global_indexes == requested_indexes
+        assert batch.custom_meta == [{}, custom_meta[partition_id][0], {}, custom_meta[partition_id][1]]
+        assert batch._custom_backend_meta == [
+            {"attention_mask": {"mask_ratio": 0.12}},
+            {"attention_mask": {"mask_ratio": 0.1}},
+            {"attention_mask": {"mask_ratio": 0.12}},
+            {},
+        ]
 
         # Init another partition
         new_partition_id = "custom_meta_test2"
