@@ -30,7 +30,7 @@ TransferQueue offers **fine-grained, sub-sample-level** data management and **lo
 </p>
 
 <h2 id="updates">🔄 Updates</h2>
-
+ - **December 3, 2026**: 🔥 **TransferQueue v0.2.0 is released!** This release introduces an optional **Rust Controller** backend (`controller.backend="rust"`, bundled in prebuilt Linux wheels) with native MessagePack metadata to eliminate control-plane GIL contention ([RFC#220](https://github.com/Ascend/TransferQueue/issues/220), [PR#221](https://github.com/Ascend/TransferQueue/pull/221), [PR#223](https://github.com/Ascend/TransferQueue/pull/223)), and a pluggable **`PayloadTransfer`** transport abstraction for `SimpleStorage` to decouple storage from wire transport for future high-performance backends such as RDMA/UCX ([RFC#208](https://github.com/Ascend/TransferQueue/issues/208), [PR#214](https://github.com/Ascend/TransferQueue/pull/214)).
  - **September 8, 2026**: 🔥 TransferQueue has been adopted in [Meshy](https://github.com/OpenBMB/Meshy). Meshy models each role as a dedicated service, and TransferQueue serves as the data flow manager that connects each role.
  - **August 14, 2026**: 🔥 TransferQueue has been adopted in [Dressage](https://github.com/Accio-Lab/Dressage). By integrating TQ, peak memory usage of the data plane on the master node is reduced by 91% in a 32-node GLM-5.2 setup. Refer to the [report](https://github.com/Accio-Lab/Dressage/blob/main/docs/trajectory-storage-refactor-en.md) for details.
  - **June 18, 2026**: 🔥 TransferQueue has been adopted in [ROLL](https://github.com/alibaba/ROLL/pull/463). This integration introduces a [`RemoteBatch`](https://github.com/alibaba/ROLL/blob/main/docs_roll/docs/User%20Guides/Advanced%20Features/remote_batch_transfer.md) abstraction, enabling seamless compatibility with existing `DataProto` design.
@@ -64,6 +64,8 @@ We also track the consumption history for each computational task (e.g., `genera
 
 To make the data retrieval process more customizable, we provide a `Sampler` class that allows users to define their own data retrieval and consumption logic. Refer to the [Customize](#customize) section for details.
 
+For high-throughput workloads, TransferQueue also provides an optional **Rust Controller** backend (`controller.backend="rust"` or `TQ_CONTROLLER_BACKEND=rust`) powered by native MessagePack metadata and compact bitmaps to eliminate GIL contention on the control-plane hot path (uses built-in FIFO sampling; see [Quick Start](#quick-start)). Full system [checkpointing](docs/checkpoint.md) and [Prometheus/Grafana metrics](docs/metrics.md) are also supported for fault tolerance and observability.
+
 > **load-balancing** capabilities are experimentally supported in the control plane. This design enables us to offload some data management capabilities from single controller. Refer to [#PR70](https://github.com/Ascend/TransferQueue/pull/70) for details.
 
 ### Data Plane: Distributed Data Storage
@@ -80,9 +82,9 @@ This class encapsulates the core interaction logic within the TransferQueue syst
 
 Currently, we support the following storage backends:
 
-- SimpleStorage: Distributed CPU storage with optional [local SSD offload](docs/ssd_offload.md), storage-side parsing and updates, and shared fields. It is the default backend and needs no external storage service.
+- SimpleStorage: Distributed CPU storage built on a pluggable `PayloadTransfer` transport layer (defaulting to ZMQ), with optional [local SSD offload](docs/ssd_offload.md), storage-side parsing and updates, and shared fields. It is the default backend and needs no external storage service.
 - [Yuanrong](https://gitee.com/openeuler/yuanrong-datasystem) ([usage guide](docs/storage_backends/openyuanrong_datasystem.md), beta, [#PR107](https://github.com/TransferQueue/TransferQueue/pull/107), [#PR96](https://github.com/TransferQueue/TransferQueue/pull/96)): An Ascend native data system that provides hierarchical storage interfaces including HBM/DRAM/SSD.
-- [MooncakeStore](https://github.com/kvcache-ai/Mooncake) (beta, [#PR162](https://github.com/TransferQueue/TransferQueue/pull/162)): A high-performance, KV-based hierarchical storage that supports RDMA transport between GPU and DRAM.
+- [MooncakeStore](https://github.com/kvcache-ai/Mooncake) ([GDR guide](docs/storage_backends/mooncake_gdr.md), beta, [#PR162](https://github.com/TransferQueue/TransferQueue/pull/162)): A high-performance, KV-based hierarchical storage supporting host RDMA, GPUDirect RDMA (GDR), and SSD offload.
 
 Among them, `SimpleStorageUnit` serves as our default storage backend, coordinated by the `AsyncSimpleStorageManager` class. Storage units are distributed across eligible Ray nodes. Within SimpleStorage, each partition's rows are balanced across units by row count; this does not account for differences in payload size.
 
@@ -139,7 +141,7 @@ sample dispatch. Each key identifies a sample within a partition. Start with
 - **Incremental Updates**: Build responses in chunks and publish complete fields to consumers. See [Tutorial 02](tutorial/02_kv_interface.py).
 - **Shared Fields**: Store a field once for reuse across samples. See [Tutorial 07](tutorial/07_shared_fields.py).
 - **Storage-side Parsing**: Decode references on put or return selected tokens and frames on get. See [Tutorial 08](tutorial/08_data_parser.py) and [the notebook](tutorial/basic.ipynb).
-- **Selective Recovery**: Save unfinished rollout samples and restore them into a running TQ. See [Tutorial 09](tutorial/09_data_dump.py).
+- **Selective Recovery**: Save unfinished rollout samples and restore them into a running TQ. See [Tutorial 09](tutorial/09_data_dump.py) and [the selective dump guide](docs/data_dump.md).
 
 #### StreamingDataLoader API
 
@@ -176,6 +178,7 @@ The scripts below run from the repository root with CPU tensors and SimpleStorag
 | [07: Shared fields](tutorial/07_shared_fields.py) | Share fields across samples, read shared and private fields, and reclaim shared data |
 | [08: Data parsers](tutorial/08_data_parser.py) | Load files on put and select tensor rows on get using storage-side parsers |
 | [09: Selective recovery](tutorial/09_data_dump.py) | Save and resume unfinished samples with shared fields |
+| [10: KV locks](tutorial/10_kv_locks.py) | Coordinate concurrent reads and writes with local and global key locks |
 
 <h2 id="show-cases">🔥 Showcases</h2>
 
@@ -268,17 +271,17 @@ Prebuilt Linux (`x86_64` and `aarch64`) wheels bundle the compiled Rust Controll
 
 ### Simple Case: Regular Tensor
 <p align="center">
-  <img src="https://github.com/TransferQueue/community_doc/blob/main/docs/performance_simple_0.1.8.png?raw=true" width="100%">
+  <img src="https://github.com/TransferQueue/community_doc/blob/main/docs/performance_simple_0.2.0.png?raw=true" width="100%">
 </p>
 
 ### Complex Case: Regular Tensor + NestedTensor + NonTensor
 <p align="center">
-  <img src="https://github.com/TransferQueue/community_doc/blob/main/docs/performance_complex_0.1.8.png?raw=true" width="100%">
+  <img src="https://github.com/TransferQueue/community_doc/blob/main/docs/performance_complex_0.2.0.png?raw=true" width="100%">
 </p>
 
 > Note: The openYuanrong benchmark uses only a single NPU, so it doesn't reflect multi-NPU scalability. Additionally, openYuanrong was tested on a different hardware setup than the other backends.
 
-For detailed performance benchmarks, please refer to [the full benchmark report](https://www.yuque.com/haomingzi-lfse7/lhp4el/mywsxovevynra42u?singleDoc#).
+For detailed performance benchmarks, please refer to [the full benchmark report](https://www.yuque.com/haomingzi-lfse7/lhp4el/gg98e39q8n10830e?singleDoc#).
 
 ### Stress Test
 Beyond throughput, we also validated stability under high concurrency. We provide a [stress test report](https://www.yuque.com/haomingzi-lfse7/lhp4el/mt0vedqy7c337pgg?singleDoc#) that demonstrates more than **8192 concurrent clients writing 2 TB of data** into TransferQueue across 4 nodes. The system remains stable without any crashes or data loss.
@@ -318,21 +321,26 @@ def sample(
     raise NotImplementedError("Subclasses must implement sample")
 ```
 
-In this design, we separate data retrieval and data consumption through the two return values, which enables us to easily control sample replacement. We have implemented two reference designs: `SequentialSampler` and `GRPOGroupNSampler`.
+In this design, we separate data retrieval and data consumption through the two return values, which enables us to easily control sample replacement. We have implemented built-in samplers including `SequentialSampler`, `GRPOGroupNSampler`, `SeqlenBalancedSampler`, and `RankAwareSampler`.
 
-The `Sampler` class or instance should be passed to the `TransferQueueController` during initialization. During each `get_meta` call, you can provide dynamic sampling parameters to the `Sampler`.
+Configure a sampler via `tq.init()` (requires the default Python controller; `controller.backend="rust"` currently uses built-in FIFO sampling). During each `get_meta` call, you can also pass dynamic sampling parameters via `sampling_config`.
 
 ```python3
-from transfer_queue import TransferQueueController, TransferQueueClient, GRPOGroupNSampler, process_zmq_server_info
+import transfer_queue as tq
+from omegaconf import OmegaConf
 
-# Option 1: Pass the sampler class to the TransferQueueController
-controller = TransferQueueController.remote(GRPOGroupNSampler)
+# Option 1: Select a built-in sampler by name
+tq.init({"controller": {"sampler": "GRPOGroupNSampler"}})
 
-# Option 2: Pass the sampler instance to the TransferQueueController (if you need custom configuration)
-your_own_sampler = YourOwnSampler(config)
-controller = TransferQueueController.remote(your_own_sampler)
+# Option 2: Pass a custom sampler class or instance
+conf = OmegaConf.create(
+    {"controller": {"sampler": YourOwnSampler(config)}},
+    flags={"allow_objects": True},
+)
+tq.init(conf)
 
 # Use the sampler
+client = tq.get_client()
 batch_meta = client.get_meta(
     data_fields=["input_ids", "attention_mask"],
     batch_size=8,
@@ -348,24 +356,38 @@ batch_meta = client.get_meta(
 
 The data plane is organized as follows:
 ```text
-  transfer_queue/
-  ├── storage/
-  │   ├── __init__.py
-  │   │── simple_backend.py             # Default distributed storage backend (SimpleStorageUnit) by TQ 
-  │   ├── managers/                     # Managers are upper level interfaces that encapsulate the interaction logic with TQ system.
-  │   │   ├── __init__.py
-  │   │   ├──base.py                    # StorageManager, KVStorageManager, StorageManagerFactory
-  │   │   ├──simple_storage_manager.py  # AsyncSimpleStorageManager
-  │   │   ├──yuanrong_manager.py        # YuanrongStorageManager
-  │   │   └──mooncake_manager.py        # MooncakeStorageManager
-  │   └── clients/                      # Clients are lower level interfaces that directly manipulate the target storage backend.
-  │   │   ├── __init__.py
-  │   │   ├── base.py                   # StorageKVClient, StorageClientFactory
-  │   │   ├── yuanrong_client.py        # YuanrongStorageClient
-  │   │   └── mooncake_client.py        # MooncakeStoreClient
+transfer_queue/
+└── storage/
+    ├── __init__.py
+    ├── simple_storage.py                 # Default distributed storage backend (SimpleStorageUnit)
+    ├── exceptions.py                     # Shared storage-layer exceptions
+    ├── bootstrap/                        # Backend lifecycle bootstrap providers
+    │   ├── __init__.py
+    │   ├── provider.py                   # StorageBootstrapProvider interface
+    │   ├── simple_storage_bootstrap.py
+    │   ├── yuanrong_bootstrap.py
+    │   └── mooncake_bootstrap.py
+    ├── payload_transfer/                 # Pluggable data-plane transport abstraction for SimpleStorage
+    │   ├── __init__.py
+    │   ├── base.py                       # PayloadTransfer, PayloadPeerInfo, RequestHeader, PayloadReply
+    │   ├── errors.py                     # TransferError, TransferTimeout, StorageRejected
+    │   └── zmq.py                        # ZmqPayloadTransfer (default ZMQ transport)
+    ├── managers/                         # Upper-level adapters coordinating storage with TQ controller
+    │   ├── __init__.py
+    │   ├── base.py                       # StorageManager, KVStorageManager, StorageManagerFactory
+    │   ├── simple_storage_manager.py     # AsyncSimpleStorageManager
+    │   ├── yuanrong_manager.py           # YuanrongStorageManager
+    │   └── mooncake_manager.py           # MooncakeStorageManager
+    └── clients/                          # Low-level clients wrapping external KV storage backends
+        ├── __init__.py
+        ├── base.py                       # StorageKVClient, StorageClientFactory
+        ├── yuanrong_client.py            # YuanrongStorageClient
+        └── mooncake_client.py            # MooncakeStoreClient
 ```
 
 To integrate TransferQueue with a custom storage backend, start by implementing a subclass that inherits from `StorageManager`. This subclass acts as an adapter between the TransferQueue system and the target storage backend. For KV-based storage backends, you can simply inherit from `KVStorageManager`, which can serve as the general manager for all KV-based backends.
+
+To plug a custom data-plane transport (such as RDMA/UCX) into `SimpleStorage` without replacing the storage unit itself, implement the `PayloadTransfer` interface in `storage/payload_transfer/base.py`.
 
 Distributed storage backends often come with their own native clients serving as the interface of the storage system. In such cases, a low-level adapter for this client can be written, following the examples provided in the `storage/clients` directory.
 
