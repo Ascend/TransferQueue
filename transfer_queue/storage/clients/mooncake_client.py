@@ -517,11 +517,7 @@ class MooncakeStoreClient(StorageKVClient):
                 batch_items.append(serial_utils.encode(value))
             batch_sizes = [serial_utils.calc_packed_size(items) for items in batch_items]
 
-            if (
-                self.use_put_buffer_pool
-                and self._buffer_pool is not None
-                and len(set(batch_keys)) == len(batch_keys)
-            ):
+            if self.use_put_buffer_pool and self._buffer_pool is not None and len(set(batch_keys)) == len(batch_keys):
                 fallback: list[int] = []
                 for group in split_by_bytes(batch_sizes, self._pool_share_bytes):
                     fallback += self._write_bytes_via_buffer_pool(group, batch_keys, batch_sizes, batch_items)
