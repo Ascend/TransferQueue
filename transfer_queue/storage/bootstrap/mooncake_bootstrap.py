@@ -148,15 +148,15 @@ def initialize_mooncake_storage(conf: DictConfig) -> subprocess.Popen | dict | N
     master_server_port = str(master_server_parsed.port)
 
     # Read offload configuration from config
-    offload_conf = conf.backend.MooncakeStore.get("offload", {})
-    enable_offload = offload_conf.get("enabled", False)
+    offload_conf = conf.backend.MooncakeStore.get("offload") or {}
+    enable_offload = bool(offload_conf.get("enabled", False))
 
+    # Leave default_kv_lease_ttl at Mooncake's default: non-offload eviction is already
+    # prevented by with_hard_pin and eviction_ratio=0.0, whereas a long lease TTL blocks
+    # DRAM reclamation after objects are offloaded to SSD.
     cmd = [
         "mooncake_master",
         "-client_ttl=30",
-        "-default_kv_lease_ttl=999999",
-        "-default_kv_soft_pin_ttl=999999",
-        "--allow_evict_soft_pinned_objects=false",
         f"--rpc_address={master_server_host}",
         f"--rpc_port={master_server_port}",
     ]

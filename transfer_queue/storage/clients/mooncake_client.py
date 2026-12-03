@@ -14,6 +14,7 @@
 # limitations under the License.
 
 import time
+from collections.abc import Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from typing import Any, cast
 
@@ -207,7 +208,7 @@ class MooncakeStoreClient(StorageKVClient):
         # When offload is enabled, hard_pin must be disabled so that objects can be evicted
         # and offloaded to SSD. Hard-pinned objects are never evicted by Mooncake.
         offload_conf = config.get("offload", {})
-        offload_enabled = offload_conf.get("enabled", False) if isinstance(offload_conf, dict) else False
+        offload_enabled = bool(offload_conf.get("enabled", False)) if isinstance(offload_conf, Mapping) else False
         hard_pin = config.get("hard_pin", None)
         if hard_pin is None:
             # Auto-manage: disable hard_pin when offload is enabled
