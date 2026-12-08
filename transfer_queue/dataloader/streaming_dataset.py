@@ -224,7 +224,7 @@ class StreamingDataset(IterableDataset):
                     if batch_data is not None:
                         self.buffer.append((batch_data, batch_meta))
                     else:
-                        time.sleep(1)
+                        time.sleep(TQ_STREAMING_DATASET_EMPTY_BATCH_SLEEP_INTERVAL)
 
             except Exception as e:
                 logger.error(f"[StreamingDataset]: Error in data iteration: {e}")
