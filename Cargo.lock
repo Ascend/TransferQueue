@@ -499,7 +499,7 @@ dependencies = [
 
 [[package]]
 name = "tq-controller"
-version = "0.2.0"
+version = "0.2.1-dev.0"
 dependencies = [
  "indexmap",
  "rmp",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "tq-controller-py"
-version = "0.2.0"
+version = "0.2.1-dev.0"
 dependencies = [
  "pyo3",
  "tq-controller",

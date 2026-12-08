@@ -3,6 +3,6 @@ members = ["crates/controller", "crates/controller-py"]
 resolver = "3"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1-dev.0"
 edition = "2024"
 publish = false
