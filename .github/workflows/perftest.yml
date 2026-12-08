@@ -15,6 +15,10 @@ jobs:
   perftest:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      # Ray 2.61+ enables token auth by default and requires a pre-generated token for
+      # `ray start --head`; disable auth at job scope so all Ray CLI/client steps match.
+      RAY_AUTH_MODE: disabled
     strategy:
       fail-fast: false
       matrix:
