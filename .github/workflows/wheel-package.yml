@@ -65,3 +65,72 @@ jobs:
           name: wheel-${{ matrix.arch }}
           path: wheelhouse/*.whl
           if-no-files-found: error
+
+  sdist:
+    name: Source distribution
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Build and verify the sdist
+        run: |
+          python -m pip install --upgrade pip build twine
+          python -m build --sdist --outdir dist
+          sdists=(dist/*.tar.gz)
+          if [[ ${#sdists[@]} != 1 || ! -f "${sdists[0]}" || "${sdists[0]}" != dist/transferqueue-*.tar.gz ]]; then
+            echo 'Expected one transferqueue sdist tarball.' >&2
+            exit 1
+          fi
+          twine check "${sdists[0]}"
+          python - "${sdists[0]}" <<'PY'
+          import sys, tarfile
+
+          required = {
+              "Cargo.toml",
+              "Cargo.lock",
+              "rust-toolchain.toml",
+              "requirements.txt",
+              "crates/controller/Cargo.toml",
+              "crates/controller-py/Cargo.toml",
+              "transfer_queue/config.yaml",
+              "transfer_queue/version/version",
+          }
+          with tarfile.open(sys.argv[1], "r:gz") as tf:
+              members = {m.split("/", 1)[1] for m in tf.getnames() if "/" in m}
+          missing = sorted(required - members)
+          if missing:
+              raise SystemExit(f"sdist is missing required files: {missing}")
+          PY
+      - name: Test installing the sdist without Rust
+        env:
+          OMP_NUM_THREADS: '1'
+          RAY_USAGE_STATS_ENABLED: '0'
+        run: |
+          sdists=(dist/transferqueue-*.tar.gz)
+          clean_path=$(python -c 'import os; print(os.pathsep.join(d for d in os.environ["PATH"].split(os.pathsep) if d in {"/usr/bin", "/bin"} or not os.path.exists(os.path.join(d, "rustc"))))')
+          if PATH="$clean_path" command -v rustc >/dev/null 2>&1; then
+            echo 'Expected rustc to be hidden from PATH during no-Rust sdist test.' >&2
+            exit 1
+          fi
+          python -m pip install torch --index-url https://download.pytorch.org/whl/cpu
+          PATH="$clean_path" python -m pip install "${sdists[0]}"
+          cd "$RUNNER_TEMP"
+          python -c 'import transfer_queue as tq; print(tq.__version__)'
+          python -c '
+          try:
+              import transfer_queue._controller_engine
+          except ImportError:
+              pass
+          else:
+              raise SystemExit("Expected _controller_engine to be omitted without Rust.")
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist/*.tar.gz
+          if-no-files-found: error
