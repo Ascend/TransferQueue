@@ -46,7 +46,6 @@ def test_data_partition_status():
     # Test dynamic expansion through update_production_status
     success = partition.update_production_status(
         global_indices=[0, 1, 2],
-        field_names=["input_ids", "attention_mask"],
         field_schema={
             "input_ids": {"dtype": "torch.int32", "shape": (512,), "is_nested": False, "is_non_tensor": False},
             "attention_mask": {"dtype": "torch.bool", "shape": (512,), "is_nested": False, "is_non_tensor": False},
@@ -133,11 +132,11 @@ def test_cleared_partition_does_not_observe_reused_index_from_other_partition():
     partition = DataPartitionStatus(partition_id="partition_a")
     other_partition = DataPartitionStatus(partition_id="partition_b")
 
-    assert partition.update_production_status([0], ["x"], field_schema=field_schema)
+    assert partition.update_production_status([0], field_schema=field_schema)
     partition.clear_data([0], clear_consumption=True)
     assert partition.scan_data_status(["x"], task_name="consumer_before_reuse") == []
 
-    assert other_partition.update_production_status([0], ["x"], field_schema=field_schema)
+    assert other_partition.update_production_status([0], field_schema=field_schema)
 
     assert partition.scan_data_status(["x"], task_name="consumer_after_reuse") == []
 
@@ -148,16 +147,16 @@ def test_sample_capacity_grows_geometrically(monkeypatch):
     monkeypatch.setattr(DataPartitionStatus, "TQ_PRE_ALLOC_SAMPLE_NUM", 2)
     partition = DataPartitionStatus(partition_id="growth")
     schema = {"x": {"dtype": "torch.int64", "shape": (1,)}}
-    partition.update_production_status([0, 1], ["x"], schema)
+    partition.update_production_status([0, 1], schema)
     partition.mark_consumed("reader", [1])
 
-    partition.update_production_status([2], ["x"], schema)
+    partition.update_production_status([2], schema)
     assert partition.allocated_samples_num == 4
     assert partition.scan_data_status(["x"], "reader") == [0, 2]
     assert partition.scan_data_status([], "reader") == [0, 2]
 
     storage = partition.production_status
-    partition.update_production_status([3], ["x"], schema)
+    partition.update_production_status([3], schema)
     assert partition.production_status is storage
     assert partition.scan_data_status(["x"], "reader") == [0, 2, 3]
 
@@ -205,7 +204,6 @@ def test_dynamic_expansion_scenarios():
     # Scenario 1: Adding samples with large gaps
     partition.update_production_status(
         global_indices=[0, 5, 10],
-        field_names=["field_1"],
         field_schema={
             "field_1": {"dtype": "torch.bool", "shape": (32,)},
         },
@@ -219,7 +217,6 @@ def test_dynamic_expansion_scenarios():
     for i in range(15):
         partition.update_production_status(
             [0],
-            [f"field_{i}"],
             field_schema={f"field_{i}": {"dtype": "torch.bool", "shape": (32,)}},
         )
 
@@ -263,7 +260,6 @@ def test_data_partition_status_advanced():
     field_schema = {f"dynamic_field_{s}": {"dtype": "torch.bool", "shape": (32,)} for s in ["a", "b", "c"]}
     partition.update_production_status(
         [0, 1, 2, 3, 4],
-        ["dynamic_field_a", "dynamic_field_b", "dynamic_field_c"],
         field_schema=field_schema,
     )
 
@@ -286,7 +282,6 @@ def test_data_partition_status_advanced():
     # Expand samples and verify consumption data preserved
     partition.update_production_status(
         [10, 11, 12],
-        ["field_d"],
         field_schema={"field_d": {"dtype": "torch.bool", "shape": (32,)}},
     )
     global_index, expanded_consumption = partition.get_consumption_status(task_name)
@@ -300,14 +295,13 @@ def test_data_partition_status_advanced():
     # Start with some fields
     partition.update_production_status(
         [0],
-        ["initial_field"],
         field_schema={"initial_field": {"dtype": "torch.bool", "shape": (32,)}},
     )
 
     # Add many fields to trigger column expansion
     new_fields = [f"dynamic_field_{i}" for i in range(20)]
     field_schema = {f"dynamic_field_{i}": {"dtype": "torch.bool", "shape": (32,)} for i in range(20)}
-    partition.update_production_status([1], new_fields, field_schema=field_schema)
+    partition.update_production_status([1], field_schema=field_schema)
 
     # Verify all fields are registered and accessible
     assert "initial_field" in partition.field_name_mapping
@@ -393,12 +387,12 @@ def test_edge_cases_and_error_handling():
 
     # Test 4: Production status update error conditions
     # Test with empty lists
-    success = partition.update_production_status([], [], {}, {})
+    success = partition.update_production_status([], {}, {})
     assert success  # Should handle empty lists gracefully
 
     # Test with valid data but ensure no crashes
     field_schema = {"new_field": {"dtype": "torch.int64", "shape": (32,)}}
-    success = partition.update_production_status([0], ["new_field"], field_schema=field_schema)
+    success = partition.update_production_status([0], field_schema=field_schema)
     assert success
 
     print("✓ Production status update edge cases handled correctly")
@@ -417,9 +411,8 @@ def test_performance_characteristics():
     # Test 1: Large number of fields (use a smaller number to avoid expansion limits)
     start_time = time.time()
     field_count = 100  # Reduced from 1000 to avoid potential issues
-    many_fields = [f"perf_field_{i}" for i in range(field_count)]
     field_schema = {f"perf_field_{i}": {"dtype": "torch.bool", "shape": (32,)} for i in range(field_count)}
-    partition.update_production_status([0], many_fields, field_schema)
+    partition.update_production_status([0], field_schema)
     field_creation_time = time.time() - start_time
 
     assert partition.total_fields_num == field_count
@@ -430,7 +423,7 @@ def test_performance_characteristics():
     start_time = time.time()
     many_samples = list(range(5000))
     field_schema = {"test_field": {"dtype": "torch.int64", "shape": (32,)}}
-    partition.update_production_status(many_samples, ["test_field"], field_schema=field_schema)
+    partition.update_production_status(many_samples, field_schema=field_schema)
     sample_creation_time = time.time() - start_time
 
     assert partition.total_samples_num >= 5000
@@ -457,7 +450,7 @@ def test_performance_characteristics():
 
     # Add more data (should reuse existing space where possible)
     field_schema = {"new_field": {"dtype": "torch.int64", "shape": (32,)}}
-    partition.update_production_status([100], ["new_field"], field_schema=field_schema)
+    partition.update_production_status([100], field_schema=field_schema)
 
     # Memory growth should be reasonable
     final_allocated = partition.allocated_fields_num
@@ -483,7 +476,6 @@ def test_custom_meta_in_data_partition_status():
 
     # First, set up production status
     global_indices = [0, 1, 2]
-    field_names = ["input_ids", "attention_mask"]
     field_schema = {
         "input_ids": {"dtype": "torch.int32", "shape": (512,)},
         "attention_mask": {"dtype": "torch.bool", "shape": (512,)},
@@ -498,7 +490,6 @@ def test_custom_meta_in_data_partition_status():
 
     success = partition.update_production_status(
         global_indices=global_indices,
-        field_names=field_names,
         field_schema=field_schema,
         custom_backend_meta=custom_backend_meta,
     )
@@ -578,7 +569,6 @@ def test_get_production_status_for_fields():
     partition.register_pre_allocated_indexes([2, 7, 1000])
     assert partition.update_production_status(
         global_indices=[2, 7],
-        field_names=["field_b", "field_a"],
         field_schema={
             "field_b": {"dtype": "torch.bool", "shape": (32,)},
             "field_a": {"dtype": "torch.int64", "shape": (32,)},
@@ -619,13 +609,11 @@ def test_get_consumption_status_parameter():
     # Add some data
     partition.update_production_status(
         global_indices=[0, 1, 2, 3, 9],
-        field_names=["field_a"],
         field_schema={"field_a": {"dtype": "torch.int64", "shape": (32,)}},
     )
 
     partition_another.update_production_status(
         global_indices=[5, 6, 7],
-        field_names=["field_a"],
         field_schema={"field_a": {"dtype": "torch.int64", "shape": (32,)}},
     )
 
@@ -778,7 +766,6 @@ def test_pre_allocated_indexes_in_scan_data_status():
     # Now produce some samples (0, 2, 4)
     partition.update_production_status(
         global_indices=[0, 2, 4],
-        field_names=["input_ids"],
         field_schema={"input_ids": {"dtype": "torch.int32", "shape": (32,)}},
     )
 
@@ -815,7 +802,6 @@ def test_pre_allocated_indexes_mixed_with_dynamic():
     # This would happen when producer calls update_production_status
     partition.update_production_status(
         global_indices=[5, 6, 7],
-        field_names=["input_ids"],
         field_schema={"input_ids": {"dtype": "torch.int32", "shape": (32,)}},
     )
 
@@ -923,7 +909,6 @@ class TestDataPartitionStatusCustomMeta:
         # Set production status and custom_meta
         partition.update_production_status(
             global_indices=[0, 1],
-            field_names=["input_ids"],
             field_schema={"input_ids": {"dtype": "torch.int32", "shape": (512,)}},
         )
         partition.set_custom_meta({0: {"score": 0.9}, 1: {"score": 0.8}})
@@ -1202,7 +1187,6 @@ class TestFieldMetaIntegration:
         # Set up some data using update_production_status (which properly initializes global_indexes)
         partition.update_production_status(
             global_indices=[0, 1, 2, 3, 4],
-            field_names=["field_a", "field_b"],
             field_schema={
                 "field_a": {"dtype": "torch.int32", "shape": (16,)},
                 "field_b": {"dtype": "torch.float32", "shape": (32,)},
@@ -1227,7 +1211,6 @@ class TestFieldMetaIntegration:
 
         assert partition.update_production_status(
             global_indices=[0, 1, 2],
-            field_names=["field_a", "field_b"],
             field_schema={
                 "field_a": {"dtype": "torch.int32", "shape": (16,)},
                 "field_b": {
@@ -1261,12 +1244,10 @@ class TestFieldMetaIntegration:
         # Create nested field with different shapes using update_production_status
         partition.update_production_status(
             global_indices=[0, 1],
-            field_names=["nested_field"],
             field_schema={"nested_field": {"dtype": "torch.float32", "shape": (256,)}},
         )
         partition.update_production_status(
             global_indices=[2],
-            field_names=["nested_field"],
             field_schema={"nested_field": {"dtype": "torch.float32", "shape": (128,)}},
         )
 
@@ -1292,7 +1273,7 @@ class TestFieldMetaIntegration:
 
         partition = self._make_partition()
         t4 = {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}
-        partition.update_production_status([0, 1, 2], ["pv", "ids"], {"pv": t4, "ids": t4})
+        partition.update_production_status([0, 1, 2], {"pv": t4, "ids": t4})
         partition.keys_mapping = {"a": 0, "b": 1, "c": 2}
         partition.custom_meta = {0: {"tag": "a"}}
         partition.field_custom_backend_meta = {0: {"pv": "m0", "ids": "i0"}}
@@ -1313,7 +1294,7 @@ class TestFieldMetaIntegration:
         assert partition.consumption_status["task"].tolist() == [1, 1, 1]
 
         nested = {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {3: (3,), 4: (7,)}}
-        assert partition.update_production_status([3, 4], ["pv"], {"pv": nested})
+        assert partition.update_production_status([3, 4], {"pv": nested})
         assert partition.field_metadata["pv"].per_sample_shapes == {1: (4,), 2: (4,), 3: (3,), 4: (7,)}
 
     def test_clear_fields_drops_fieldmeta_when_no_sample_holds_it(self):
@@ -1326,7 +1307,7 @@ class TestFieldMetaIntegration:
             "ragged": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,), 1: (7,)}},
             "text": {"dtype": None, "is_non_tensor": True},
         }
-        assert partition.update_production_status([0, 1], list(schema), schema)
+        assert partition.update_production_status([0, 1], schema)
         removed_metadata = list(partition.field_metadata.values())
 
         partition.clear_fields([0, 1], [*schema, "missing"])
@@ -1336,19 +1317,19 @@ class TestFieldMetaIntegration:
         assert all(meta == FieldMeta() for meta in removed_metadata)
 
         new_schema = {**t4, "dtype": "torch.int64", "shape": (2,)}
-        assert partition.update_production_status([0, 1], ["pv"], {"pv": new_schema})
+        assert partition.update_production_status([0, 1], {"pv": new_schema})
         assert partition.field_metadata["pv"].to_batch_schema([0, 1]) == new_schema
 
     def test_unfinalized_write_records_metadata_but_stays_hidden(self):
         partition = self._make_partition()
         t4 = {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}
-        partition.update_production_status([0, 1], ["pv"], {"pv": t4})
+        partition.update_production_status([0, 1], {"pv": t4})
 
-        assert partition.update_production_status([1], ["pv"], {"pv": t4}, ready=False)
+        assert partition.update_production_status([1], {"pv": t4}, ready=False)
         assert partition.field_metadata["pv"].global_indexes == {0, 1}
         assert partition.scan_data_status(["pv"], task_name="trainer") == [0]
 
-        partition.update_production_status([1], ["pv"], {"pv": t4})
+        partition.update_production_status([1], {"pv": t4})
         assert partition.scan_data_status(["pv"], task_name="trainer") == [0, 1]
 
     def test_dtype_conflict_leaves_readiness_unchanged(self):
@@ -1357,10 +1338,10 @@ class TestFieldMetaIntegration:
         partition = self._make_partition()
         f32 = {"dtype": "torch.float32", "shape": (4,), "is_nested": False, "is_non_tensor": False}
         i64 = {**f32, "dtype": "torch.int64"}
-        partition.update_production_status([0, 1], ["pv"], {"pv": f32})
+        partition.update_production_status([0, 1], {"pv": f32})
 
         with pytest.raises(ValueError, match="dtype mismatch"):
-            partition.update_production_status([1], ["pv"], {"pv": i64}, ready=False)
+            partition.update_production_status([1], {"pv": i64}, ready=False)
         assert partition.scan_data_status(["pv"], task_name="trainer") == [0, 1]
         assert partition.field_metadata["pv"].dtype == "torch.float32"
 
@@ -1371,7 +1352,6 @@ class TestFieldMetaIntegration:
         # Use update_production_status (which internally calls _update_field_metadata)
         partition.update_production_status(
             global_indices=[0, 1, 2],
-            field_names=["input_ids", "attention_mask"],
             field_schema={
                 "input_ids": {"dtype": "torch.int32", "shape": (512,), "is_nested": False, "is_non_tensor": False},
                 "attention_mask": {"dtype": "torch.bool", "shape": (512,), "is_nested": False, "is_non_tensor": False},
@@ -1391,7 +1371,6 @@ class TestFieldMetaIntegration:
         # Add data
         partition.update_production_status(
             global_indices=[0, 1, 2, 3, 4],
-            field_names=["field_a"],
             field_schema={"field_a": {"dtype": "torch.int32", "shape": (16,)}},
         )
 
@@ -1406,7 +1385,6 @@ class TestFieldMetaIntegration:
         # Create a regular field
         partition.update_production_status(
             global_indices=[0, 1, 2],
-            field_names=["regular_field"],
             field_schema={"regular_field": {"dtype": "torch.float32", "shape": (512,), "is_nested": False}},
         )
 
@@ -1428,7 +1406,6 @@ class TestFieldMetaIntegration:
         # Create nested field
         partition.update_production_status(
             global_indices=[0, 1],
-            field_names=["nested_field"],
             field_schema={
                 "nested_field": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,), 1: (5,)}}
             },
@@ -1447,7 +1424,6 @@ class TestFieldMetaIntegration:
         # Create nested field
         partition.update_production_status(
             global_indices=[0, 1, 2],
-            field_names=["nested_field"],
             field_schema={
                 "nested_field": {
                     "dtype": "torch.float32",
@@ -1470,7 +1446,6 @@ class TestFieldMetaIntegration:
         # Create nested field with only one sample
         partition.update_production_status(
             global_indices=[0],
-            field_names=["nested_field"],
             field_schema={
                 "nested_field": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,)}}
             },
@@ -1525,7 +1500,7 @@ class TestFieldLinks:
         from transfer_queue.controller import PUBLIC_PARTITION, DataPartitionStatus
 
         public = DataPartitionStatus(partition_id=PUBLIC_PARTITION)
-        assert public.update_production_status([0], ["x"], field_schema=self.SCHEMA)
+        assert public.update_production_status([0], field_schema=self.SCHEMA)
         return public
 
     def test_source_index_follows_link_put_and_clear(self):
@@ -1538,7 +1513,7 @@ class TestFieldLinks:
         assert partition.field_metadata["x"].shape == (3,) and partition.production_status[[1, 2], 0].tolist() == [1, 1]
         assert partition.linked_sources([0], ["x"]) == {0} and partition.linked_sources([0], ["y"]) == set()
 
-        assert partition.update_production_status([1], ["x"], field_schema=self.SCHEMA)
+        assert partition.update_production_status([1], field_schema=self.SCHEMA)
         partition.clear_data([2])
 
         assert partition.links == {} and partition.linked_by == {}
@@ -1568,9 +1543,9 @@ class TestMetadataInvariants:
         t8 = {"dtype": "torch.float32", "shape": (8,), "is_nested": False, "is_non_tensor": False}
         non_tensor = {"dtype": None, "shape": None, "is_nested": False, "is_non_tensor": True}
 
-        assert partition.update_production_status([0], ["col"], {"col": t4})
-        assert partition.update_production_status([1], ["col"], {"col": t8})
-        assert partition.update_production_status([2], ["col"], {"col": non_tensor})
+        assert partition.update_production_status([0], {"col": t4})
+        assert partition.update_production_status([1], {"col": t8})
+        assert partition.update_production_status([2], {"col": non_tensor})
         assert partition.field_metadata["col"].is_nested is True
 
         partition.clear_data([1])
@@ -1581,7 +1556,6 @@ class TestMetadataInvariants:
         none_nested = DataPartitionStatus(partition_id="none_nested")
         assert none_nested.update_production_status(
             [0],
-            ["col"],
             {"col": {"dtype": None, "shape": None, "is_nested": True, "per_sample_shapes": {0: None}}},
         )
         none_nested.clear_data([99])

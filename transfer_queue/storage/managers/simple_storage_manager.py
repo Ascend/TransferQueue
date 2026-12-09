@@ -16,7 +16,6 @@
 import asyncio
 import os
 import time
-import warnings
 from collections import defaultdict
 from collections.abc import Mapping
 from operator import itemgetter
@@ -225,16 +224,6 @@ class AsyncSimpleStorageManager(StorageManager):
 
         self.config = config
         server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
-
-        if server_infos is None:
-            server_infos = config.get("storage_unit_infos", None)
-            if server_infos is not None:
-                warnings.warn(
-                    "The config entry `storage_unit_infos` will be deprecated in 0.1.7, please use `zmq_info` instead.",
-                    category=DeprecationWarning,
-                    stacklevel=2,
-                )
-
         if server_infos is None:
             raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
 

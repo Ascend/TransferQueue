@@ -18,7 +18,6 @@ import operator
 import os
 import pickle
 import time
-import warnings
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -509,7 +508,6 @@ class DataPartitionStatus:
     def update_production_status(
         self,
         global_indices: list[int],
-        field_names: list[str],
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         ready: bool = True,
@@ -518,13 +516,8 @@ class DataPartitionStatus:
         Update production status for specific samples and fields.
         Handles dynamic expansion of both samples and fields.
 
-        Note: field_names is derived from field_schema.keys() internally.
-        The parameter is kept for backward compatibility but ignored;
-        callers should ensure field_schema contains all intended fields.
-
         Args:
             global_indices: List of sample indices to update
-            field_names: List of field names (ignored; derived from field_schema.keys())
             field_schema: Columnar field schema {field_name: {dtype, shape, is_nested, ...}}
             custom_backend_meta: Optional per-sample per-field
                 custom metadata provided by storage backend
@@ -1015,7 +1008,7 @@ class DataPartitionStatus:
                 "is_non_tensor": meta.is_non_tensor,
             }
         # Before recording links: update_production_status drops links on the cells it marks.
-        if not self.update_production_status(global_indexes, field_names, schema, ready=ready):
+        if not self.update_production_status(global_indexes, schema, ready=ready):
             raise RuntimeError(f"failed to link fields {field_names} in partition {self.partition_id}")
         for idx in global_indexes:
             row_links = self.links.setdefault(idx, {})
@@ -1078,7 +1071,6 @@ class TransferQueueController:
     def __init__(
         self,
         sampler: BaseSampler | type[BaseSampler] = SequentialSampler,
-        polling_mode: bool | None = None,
     ) -> None:
         """Initialize the TransferQueue Controller.
 
@@ -1089,18 +1081,7 @@ class TransferQueueController:
                     - Defaults to SequentialSampler for simple sequential sampling
                     - Example: sampler=GRPOGroupNSampler() (instance)
                     - Example: sampler=SequentialSampler (class)
-            polling_mode: Deprecated (removed in 0.2.1). Metadata fetches return an empty batch when unavailable.
         """
-        # TODO(0.2.1): Remove deprecated `polling_mode` parameter.
-        if polling_mode is not None:
-            warnings.warn(
-                "The `polling_mode` argument is deprecated and ignored, and will be removed in 0.2.1. "
-                "Remove it when creating the controller. "
-                "A metadata fetch returns an empty BatchMeta when no batch is available.",
-                FutureWarning,
-                stacklevel=2,
-            )
-
         if isinstance(sampler, BaseSampler):
             self.sampler = sampler
         elif isinstance(sampler, type) and issubclass(sampler, BaseSampler):
@@ -1274,9 +1255,7 @@ class TransferQueueController:
 
         field_schema = serial_utils.decode_field_schema(field_schema)
         field_names = list(field_schema.keys())
-        success = partition.update_production_status(
-            global_indexes, field_names, field_schema, custom_backend_meta, ready=ready
-        )
+        success = partition.update_production_status(global_indexes, field_schema, custom_backend_meta, ready=ready)
         if success and partition_id == PUBLIC_PARTITION:
             # Linking rows read the rewritten payload, so they take on its readiness (an
             # unfinalized kv_update stays hidden behind links too) and its shape.
@@ -2592,9 +2571,6 @@ class TransferQueueController:
     def _handle_get_consumption_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body
         global_index, consumption_status = self.get_consumption_status(params["partition_id"], params["task_name"])
-        sample_filter = params.get("sample_filter")  # TODO: DEPRECATED in future
-        if sample_filter and consumption_status is not None:
-            consumption_status = consumption_status[sample_filter]  # TODO: DEPRECATED in future
 
         return self._make_response(
             request_msg,

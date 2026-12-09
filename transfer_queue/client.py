@@ -92,10 +92,9 @@ class AsyncTransferQueueClient:
     per call creates a new pool owner and connection. Use ``TransferQueueClient``
     when the caller has no event loop.
 
-    The optional ``socket`` arguments remain for call compatibility. Controller
-    RPCs always lease a socket from this client's pool. Clear operations finish
-    payload deletion and controller cleanup before propagating cancellation,
-    so a timeout may take longer than its requested duration.
+    Controller RPCs always lease a socket from this client's pool. Clear
+    operations finish payload deletion and controller cleanup before propagating
+    cancellation, so a timeout may take longer than its requested duration.
     """
 
     def __init__(
@@ -277,7 +276,6 @@ class AsyncTransferQueueClient:
         mode: str = "fetch",
         task_name: str | None = None,
         sampling_config: dict[str, Any] | None = None,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> BatchMeta:
         """Request sample metadata from the controller.
 
@@ -291,7 +289,6 @@ class AsyncTransferQueueClient:
             task_name: Consumer task name.
             sampling_config: Custom sampler options, such as
                 ``{"n_samples_per_prompt": 4}`` for ``GRPOGroupNSampler``.
-            socket: Compatibility argument; RPCs use the client's socket pool.
 
         Returns:
             BatchMeta containing sample identities, field metadata, and readiness.
@@ -319,7 +316,6 @@ class AsyncTransferQueueClient:
     async def async_set_custom_meta(
         self,
         metadata: BatchMeta,
-        socket: zmq.asyncio.Socket | None = None,
         *,
         _validate_tags: bool = True,
     ) -> None:
@@ -327,7 +323,6 @@ class AsyncTransferQueueClient:
 
         Args:
             metadata: Samples and tags set with ``BatchMeta.update_custom_meta``.
-            socket: Compatibility argument; RPCs use the client's socket pool.
 
         Raises:
             ValueError: If tags are not string-keyed dictionaries of native MessagePack values.
@@ -606,7 +601,7 @@ class AsyncTransferQueueClient:
             raise RuntimeError(f"Error in clear_samples operation: {str(e)}") from e
 
     async def _mark_clearing_in_controller(
-        self, metadata: BatchMeta | None = None, socket=None, *, partition_id: str | None = None
+        self, metadata: BatchMeta | None = None, *, partition_id: str | None = None
     ) -> list[BatchMeta]:
         """Mark rows unready and return their stored fields, grouped by partition."""
         body = (
@@ -630,7 +625,7 @@ class AsyncTransferQueueClient:
                 continue
             await self.storage_manager.clear_data(metadata)
 
-    async def _clear_meta_in_controller(self, metadata: BatchMeta, socket=None):
+    async def _clear_meta_in_controller(self, metadata: BatchMeta):
         """Remove sample metadata from the controller; raise RuntimeError on failure."""
 
         await self._request_controller(
@@ -639,7 +634,7 @@ class AsyncTransferQueueClient:
             body={"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids},
         )
 
-    async def _clear_partition_in_controller(self, partition_id, socket=None):
+    async def _clear_partition_in_controller(self, partition_id):
         """Remove a partition's controller metadata; raise RuntimeError on failure."""
 
         await self._request_controller(
@@ -653,13 +648,11 @@ class AsyncTransferQueueClient:
         self,
         task_name: str,
         partition_id: str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return sample indexes and consumption flags as tensors for a task in a partition.
 
         Flags are 1 for consumed and 0 otherwise. Return ``(None, None)`` when
         the controller supplies no status. Raise RuntimeError on controller errors.
-        ``socket`` is retained for compatibility; RPCs use the client's pool.
 
         Await this query; see ``TransferQueueClient.get_consumption_status`` for
         filtering sample indexes by their flags.
@@ -689,13 +682,11 @@ class AsyncTransferQueueClient:
         self,
         data_fields: list[str],
         partition_id: str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
         """Return sample indexes and readiness flags as tensors for fields in a partition.
 
         Flags are 1 for ready and 0 otherwise. Return ``(None, None)`` when
         the controller supplies no status. Raise RuntimeError on controller errors.
-        ``socket`` is retained for compatibility; RPCs use the client's pool.
 
         Await this query; see ``TransferQueueClient.get_production_status`` for
         finding rows with incomplete fields.
@@ -767,13 +758,12 @@ class AsyncTransferQueueClient:
         self,
         partition_id: str,
         task_name: str | None = None,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> bool:
         """Reset consumption so a partition's samples can be consumed again.
 
         ``task_name=None`` resets all tasks; otherwise only the named task is reset.
         Return the controller's success flag, or raise RuntimeError on communication
-        or response errors. ``socket`` is retained for compatibility.
+        or response errors.
 
         See ``TransferQueueClient.reset_consumption`` for consuming data again;
         await both the reset and the subsequent metadata fetch.
@@ -794,13 +784,8 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}]: Error in reset_consumption: {str(e)}") from e
 
-    async def async_get_partition_list(
-        self,
-        socket: zmq.asyncio.Socket | None = None,
-    ) -> list[str]:
+    async def async_get_partition_list(self) -> list[str]:
         """Return partition IDs managed by the controller.
-
-        ``socket`` is retained for compatibility; RPCs use the client's pool.
 
         See ``TransferQueueClient.get_partition_list`` for a partition scan;
         await both async calls when adapting that example.
@@ -821,7 +806,6 @@ class AsyncTransferQueueClient:
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -829,7 +813,6 @@ class AsyncTransferQueueClient:
             keys: One key or a nonempty list of string keys.
             partition_id: Partition containing the keys.
             create: Whether to register missing keys.
-            socket: Compatibility argument; RPCs use the client's socket pool.
 
         Raises:
             TypeError: If keys is neither a string nor a list of strings.
@@ -861,7 +844,7 @@ class AsyncTransferQueueClient:
             raise RuntimeError(f"[{self.client_id}] Failed in async_kv_retrieve_meta: {e}") from e
 
     async def async_kv_prepare_update(
-        self, keys: list[str], partition_id: str, fields: list[str], socket=None
+        self, keys: list[str], partition_id: str, fields: list[str]
     ) -> tuple[BatchMeta, dict[str, dict[str, Any]]]:
         """Register missing keys and describe each field's type and which rows hold it.
 
@@ -886,9 +869,7 @@ class AsyncTransferQueueClient:
         if metadata.size > 0:
             await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
 
-    async def _kv_clear_fields_in_controller(
-        self, keys: list[str], partition_id: str, fields: list[str], socket=None
-    ) -> BatchMeta:
+    async def _kv_clear_fields_in_controller(self, keys: list[str], partition_id: str, fields: list[str]) -> BatchMeta:
         """Clear fields in the controller and return the cleared cells' metadata."""
         response_msg = await self._request_controller(
             request_type=ZMQRequestType.KV_CLEAR_FIELDS,
@@ -901,14 +882,12 @@ class AsyncTransferQueueClient:
         self,
         global_indexes: list[int] | int,
         partition_id: str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> list[str]:
         """Return keys for global indexes in a partition.
 
         Args:
             global_indexes: One index or a nonempty list of integer indexes.
             partition_id: Partition to query.
-            socket: Compatibility argument; RPCs use the client's socket pool.
 
         Raises:
             TypeError: If indexes is neither an integer nor a list of integers.
@@ -943,12 +922,10 @@ class AsyncTransferQueueClient:
     async def async_kv_list(
         self,
         partition_id: str | None = None,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Return ``{partition_id: {key: tags}}`` for one or all partitions.
 
-        ``partition_id=None`` queries all partitions. ``socket`` is retained for
-        compatibility; RPCs use the client's pool.
+        ``partition_id=None`` queries all partitions.
         """
 
         try:
@@ -965,7 +942,6 @@ class AsyncTransferQueueClient:
         self,
         keys: list[str],
         partition_id: str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> dict[str, Any]:
         """Describe each key's row and declared field types without reading payloads.
 
@@ -987,7 +963,6 @@ class AsyncTransferQueueClient:
         self,
         keys: list[str],
         partition_id: str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> dict[str, list[str]]:
         """Map existing keys to their ready fields; see ``transfer_queue.kv_exists``."""
         response = await self._request_controller(
@@ -1003,7 +978,6 @@ class AsyncTransferQueueClient:
         partition_id: str,
         public_keys: list[str],
         fields: list[str],
-        socket: zmq.asyncio.Socket | None = None,
     ) -> None:
         """Link fields of each key to its public key's payload; see ``transfer_queue.kv_link``."""
         # Only SimpleStorage resolves links on read; other backends would read the linking key's own cells.
@@ -1020,7 +994,6 @@ class AsyncTransferQueueClient:
         metadata: BatchMeta,
         public_metadata: BatchMeta,
         fields: list[str] | str,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> BatchMeta:
         """Link sample fields to the corresponding public rows without requiring keys.
 
@@ -1073,7 +1046,7 @@ class AsyncTransferQueueClient:
         linked.custom_meta = [dict(meta) for meta in metadata.custom_meta]
         return linked
 
-    async def _check_public_write(self, global_indexes: list[int], socket=None) -> None:
+    async def _check_public_write(self, global_indexes: list[int]) -> None:
         await self._request_controller(
             request_type=ZMQRequestType.CHECK_PUBLIC_WRITE,
             response_type=ZMQRequestType.CHECK_PUBLIC_WRITE_RESPONSE,
@@ -1089,9 +1062,7 @@ class AsyncTransferQueueClient:
             await self._clear_meta_in_controller(metadata)
         return keys
 
-    async def _mark_unlinked_public_clearing(
-        self, stale_keys: list[str] | None, socket=None
-    ) -> tuple[BatchMeta, list[str]]:
+    async def _mark_unlinked_public_clearing(self, stale_keys: list[str] | None) -> tuple[BatchMeta, list[str]]:
         response = await self._request_controller(
             request_type=ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING,
             response_type=ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE,
@@ -1160,7 +1131,6 @@ class AsyncTransferQueueClient:
         self,
         partition_id: str,
         field_schema: dict,
-        socket: zmq.asyncio.Socket | None = None,
     ) -> None:
         """Reject incompatible destination fields before restoring payloads."""
         field_schema = serial_utils.encode_field_schema(field_schema)
@@ -1219,16 +1189,11 @@ class AsyncTransferQueueClient:
         return bytes_read
 
     # ==================== Checkpoint API ====================
-    async def async_save_controller_checkpoint(
-        self,
-        path: str,
-        socket: zmq.asyncio.Socket | None = None,
-    ) -> None:
+    async def async_save_controller_checkpoint(self, path: str) -> None:
         """Save controller state to a file on the controller node and wait for acknowledgement.
 
         ``path`` must be an absolute .pkl path writable from that node. The controller
-        serializes its own state. ``socket`` is retained for compatibility.
-        Communication or response errors raise RuntimeError.
+        serializes its own state. Communication or response errors raise RuntimeError.
         """
         try:
             await self._request_controller(
@@ -1239,17 +1204,12 @@ class AsyncTransferQueueClient:
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}]: Error in save_controller_checkpoint: {str(e)}") from e
 
-    async def async_load_controller_checkpoint(
-        self,
-        path: str,
-        socket: zmq.asyncio.Socket | None = None,
-    ) -> None:
+    async def async_load_controller_checkpoint(self, path: str) -> None:
         """Restore controller state from a file and wait for acknowledgement.
 
         ``path`` must be an absolute .pkl path saved by ``async_save_controller_checkpoint``
         and readable from the controller node. The controller replaces its in-memory
-        state. ``socket`` is retained for compatibility. Communication or response
-        errors raise RuntimeError.
+        state. Communication or response errors raise RuntimeError.
         """
         try:
             await self._request_controller(

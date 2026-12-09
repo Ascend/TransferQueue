@@ -33,7 +33,6 @@ import os
 import shutil
 import subprocess
 import time
-import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from importlib import resources
@@ -43,7 +42,7 @@ from uuid import uuid4
 
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
@@ -158,18 +157,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         >>> metadata = tq.get_meta(...)
         >>> data = tq.get_data(metadata)
     """
-    # TODO(0.2.1): Remove deprecated `controller.polling_mode` config handling.
-    controller_conf = conf.get("controller") if conf is not None else None
-    has_legacy_polling_mode = controller_conf is not None and "polling_mode" in controller_conf.keys()
-    if has_legacy_polling_mode:
-        warnings.warn(
-            "`controller.polling_mode` is deprecated and ignored, and will be removed in 0.2.1. "
-            "Remove this setting. "
-            "A metadata fetch returns an empty BatchMeta when no batch is available.",
-            FutureWarning,
-            stacklevel=2,
-        )
-
     if _init_from_existing():
         return conf
 
@@ -182,10 +169,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         final_conf = OmegaConf.merge(final_conf, conf)
     if env_controller_backend := os.environ.get("TQ_CONTROLLER_BACKEND"):
         final_conf.controller.backend = env_controller_backend
-    # TODO(0.2.1): Remove with `controller.polling_mode` deprecation above.
-    if has_legacy_polling_mode:
-        with open_dict(final_conf.controller):
-            del final_conf.controller["polling_mode"]
 
     controller_backend = final_conf.controller.backend
     controller_cls: Any

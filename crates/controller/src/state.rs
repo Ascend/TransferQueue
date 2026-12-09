@@ -1285,26 +1285,6 @@ impl ControllerState {
             .iter()
             .map(|&row| u8::from(consumed.get(row)))
             .collect();
-        let status = match field(body, "sample_filter").and_then(Value::as_array) {
-            Some(filter) if !filter.is_empty() => filter
-                .iter()
-                .map(|index| {
-                    let index = index
-                        .as_i64()
-                        .ok_or("sample_filter must contain integers")?;
-                    let index = if index < 0 {
-                        index + status.len() as i64
-                    } else {
-                        index
-                    };
-                    usize::try_from(index)
-                        .ok()
-                        .and_then(|pos| status.get(pos).copied())
-                        .ok_or("sample_filter index out of range")
-                })
-                .collect::<Result<_, _>>()?,
-            _ => status,
-        };
         Ok(vec![
             ("partition_id".into(), name.into()),
             (
