@@ -9,16 +9,44 @@ use std::sync::Mutex;
 
 use rmpv::Value;
 
-use super::{Bitmap, ControllerState, PUBLIC_PARTITION, StateResult, UNASSIGNED_SEQ, parse_dtype};
+use super::{
+    Bitmap, ControllerState, IndexAllocator, PUBLIC_PARTITION, PartitionState, StateResult,
+    UNASSIGNED_SEQ, parse_dtype,
+};
 use crate::engine::lock_state;
+use crate::sampler::SamplerBackend;
+use indexmap::IndexMap;
+use serde::Serialize;
 
 const HEADER: &[u8] = b"TQ-RUST\x01";
 
+#[derive(Serialize)]
+struct CheckpointView<'a> {
+    partitions: &'a IndexMap<String, PartitionState>,
+    allocator: &'a IndexAllocator,
+    preallocate: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sampler_state: Option<&'a serde_bytes::Bytes>,
+}
+
 impl ControllerState {
     pub(crate) fn encode_checkpoint(&self) -> StateResult<Vec<u8>> {
+        self.encode_checkpoint_with_sampler(None)
+    }
+
+    pub(crate) fn encode_checkpoint_with_sampler(
+        &self,
+        sampler_state: Option<&[u8]>,
+    ) -> StateResult<Vec<u8>> {
         let mut bytes = Vec::with_capacity(256);
         bytes.extend_from_slice(HEADER);
-        rmp_serde::encode::write_named(&mut bytes, self).map_err(|error| error.to_string())?;
+        let view = CheckpointView {
+            partitions: &self.partitions,
+            allocator: &self.allocator,
+            preallocate: self.preallocate,
+            sampler_state: sampler_state.map(serde_bytes::Bytes::new),
+        };
+        rmp_serde::encode::write_named(&mut bytes, &view).map_err(|error| error.to_string())?;
         Ok(bytes)
     }
 
@@ -33,14 +61,27 @@ impl ControllerState {
         Self::write_checkpoint_file(path, &bytes)
     }
 
-    pub(crate) fn save_checkpoint_unlocked(state: &Mutex<Self>, path: &str) -> StateResult<()> {
-        let bytes = lock_state(state)?.encode_checkpoint()?;
+    pub(crate) fn save_checkpoint_unlocked(
+        state: &Mutex<Self>,
+        sampler: Option<&dyn SamplerBackend>,
+        path: &str,
+    ) -> StateResult<()> {
+        let sampler_bytes = sampler.map(SamplerBackend::save_checkpoint).transpose()?;
+        let bytes = lock_state(state)?.encode_checkpoint_with_sampler(sampler_bytes.as_deref())?;
         Self::write_checkpoint_file(path, &bytes)
     }
 
-    pub(crate) fn load_checkpoint_unlocked(state: &Mutex<Self>, path: &str) -> StateResult<()> {
+    pub(crate) fn load_checkpoint_unlocked(
+        state: &Mutex<Self>,
+        sampler: Option<&dyn SamplerBackend>,
+        path: &str,
+    ) -> StateResult<()> {
         let units = lock_state(state)?.num_storage_units();
-        let restored = Self::read_checkpoint(path, Some(units))?;
+        let mut restored = Self::read_checkpoint(path, Some(units))?;
+        let sampler_bytes = restored.sampler_state.take();
+        if let Some(sampler) = sampler {
+            sampler.load_checkpoint(sampler_bytes.as_deref().map(|buf| buf.as_slice()))?;
+        }
         let mut guard = lock_state(state)?;
         if guard.num_storage_units() != units {
             return Err(
@@ -326,6 +367,7 @@ impl ControllerState {
             partition.consumed_cursor.clear();
         }
         restored.preallocate = self.preallocate;
+        restored.sampler_state = None;
         restored.metrics = self.metrics.take();
         *self = restored;
     }

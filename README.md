@@ -65,7 +65,7 @@ We also track the consumption history for each computational task (e.g., `genera
 
 To make the data retrieval process more customizable, we provide a `Sampler` class that allows users to define their own data retrieval and consumption logic. Refer to the [Customize](#customize) section for details.
 
-For high-throughput workloads, TransferQueue also provides an optional **Rust Controller** backend (`controller.backend="rust"` or `TQ_CONTROLLER_BACKEND=rust`) powered by native MessagePack metadata and compact bitmaps to eliminate GIL contention on the control-plane hot path (uses built-in FIFO sampling; see [Quick Start](#quick-start)). Full system [checkpointing](docs/checkpoint.md) and [Prometheus/Grafana metrics](docs/metrics.md) are also supported for fault tolerance and observability.
+For high-throughput workloads, TransferQueue also provides an optional **Rust Controller** backend (`controller.backend="rust"` or `TQ_CONTROLLER_BACKEND=rust`) powered by native MessagePack metadata and compact bitmaps to eliminate GIL contention on the control-plane hot path (uses built-in FIFO sampling by default and invokes custom Python `BaseSampler` configurations on demand; see [Quick Start](#quick-start)). Full system [checkpointing](docs/checkpoint.md) and [Prometheus/Grafana metrics](docs/metrics.md) are also supported for fault tolerance and observability.
 
 > **load-balancing** capabilities are experimentally supported in the control plane. This design enables us to offload some data management capabilities from single controller. Refer to [#PR70](https://github.com/Ascend/TransferQueue/pull/70) for details.
 
@@ -242,7 +242,7 @@ Prebuilt Linux (`x86_64` and `aarch64`) wheels bundle the compiled Rust Controll
    pip install .
    ```
 
-3. Enable the Rust Controller (uses built-in FIFO sampling; custom `controller.sampler` is not yet supported):
+3. Enable the Rust Controller (uses built-in FIFO sampling by default, or delegates to any configured `controller.sampler`):
    ```python
    import transfer_queue as tq
 
@@ -324,7 +324,7 @@ def sample(
 
 In this design, we separate data retrieval and data consumption through the two return values, which enables us to easily control sample replacement. We have implemented built-in samplers including `SequentialSampler`, `GRPOGroupNSampler`, `SeqlenBalancedSampler`, and `RankAwareSampler`.
 
-Configure a sampler via `tq.init()` (requires the default Python controller; `controller.backend="rust"` currently uses built-in FIFO sampling). During each `get_meta` call, you can also pass dynamic sampling parameters via `sampling_config`.
+Configure a sampler via `tq.init()` (works with both `python` and `rust` controller backends; `controller.backend="rust"` uses built-in native FIFO sampling for `SequentialSampler` and invokes custom `BaseSampler` implementations on demand). During each `get_meta` call, you can also pass dynamic sampling parameters via `sampling_config`.
 
 ```python3
 import transfer_queue as tq

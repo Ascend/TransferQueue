@@ -5,12 +5,13 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rmpv::Value;
 
 use crate::Result;
+use crate::sampler::{SamplerBackend, SamplerSlot, StateReader, active_sampler};
 use crate::state::ControllerState;
 use crate::transport::Sockets;
 use crate::wire::encode_metadata_list;
@@ -26,6 +27,7 @@ pub(crate) fn lock_state(
 pub struct ControllerEngine {
     ports: (u16, u16),
     state: Arc<Mutex<ControllerState>>,
+    sampler: Arc<SamplerSlot>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<()>>>,
 }
@@ -42,6 +44,8 @@ impl ControllerEngine {
         }
         let state = Arc::new(Mutex::new(ControllerState::new(units, preallocate)));
         let worker_state = Arc::clone(&state);
+        let sampler: Arc<SamplerSlot> = Arc::new(RwLock::new(None));
+        let worker_sampler = Arc::clone(&sampler);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
         let (ready, started) = mpsc::sync_channel(1);
@@ -50,7 +54,12 @@ impl ControllerEngine {
             .spawn(move || {
                 let sockets = Sockets::bind(ip)?;
                 ready.send(sockets.ports())?;
-                sockets.run(&worker_stopping, &controller_id, &worker_state)
+                sockets.run(
+                    &worker_stopping,
+                    &controller_id,
+                    &worker_state,
+                    &worker_sampler,
+                )
             })?;
         let Ok(ports) = started.recv() else {
             join(worker)?;
@@ -59,9 +68,23 @@ impl ControllerEngine {
         Ok(Self {
             ports,
             state,
+            sampler,
             stopping,
             worker: Some(worker),
         })
+    }
+
+    pub fn state_reader(&self) -> StateReader {
+        StateReader::new(&self.state)
+    }
+
+    pub fn set_sampler(&self, sampler: Option<Arc<dyn SamplerBackend>>) -> Result<()> {
+        let mut guard = self
+            .sampler
+            .write()
+            .map_err(|_| io::Error::other("Controller sampler slot poisoned"))?;
+        *guard = sampler;
+        Ok(())
     }
 
     /// Handshake port followed by the request port.
@@ -109,7 +132,10 @@ impl ControllerEngine {
     }
 
     pub fn clear_partition(&self, name: &str) -> Result<()> {
-        self.state_guard()?.clear_partition(name);
+        let removed = self.state_guard()?.clear_partition(name);
+        if removed && let Some(sampler) = active_sampler(&self.sampler) {
+            sampler.clear_cache(name).map_err(io::Error::other)?;
+        }
         Ok(())
     }
 
@@ -126,7 +152,8 @@ impl ControllerEngine {
     }
 
     pub fn save_checkpoint(&self, path: &str) -> Result<()> {
-        ControllerState::save_checkpoint_unlocked(&self.state, path)
+        let sampler = active_sampler(&self.sampler);
+        ControllerState::save_checkpoint_unlocked(&self.state, sampler.as_deref(), path)
             .map_err(io::Error::other)
             .map_err(Into::into)
     }
@@ -139,7 +166,8 @@ impl ControllerEngine {
     }
 
     pub fn load_checkpoint(&self, path: &str) -> Result<()> {
-        ControllerState::load_checkpoint_unlocked(&self.state, path)
+        let sampler = active_sampler(&self.sampler);
+        ControllerState::load_checkpoint_unlocked(&self.state, sampler.as_deref(), path)
             .map_err(io::Error::other)
             .map_err(Into::into)
     }

@@ -13,14 +13,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import logging
 from concurrent.futures import ThreadPoolExecutor
 from shutil import copytree
 from threading import Barrier
 from time import monotonic, sleep
+from typing import Any
 from urllib.request import ProxyHandler, build_opener
 from uuid import uuid4
 
+import numpy as np
 import pytest
 import ray
 import torch
@@ -44,27 +45,25 @@ def ray_cluster(monkeypatch):
         ray.shutdown()
 
 
-def test_rust_controller_init_bridge_fifo_and_metrics(monkeypatch, ray_cluster, caplog):
+def test_rust_controller_init_bridge_fifo_and_metrics(monkeypatch, ray_cluster):
     namespace = f"tq-rust-controller-{uuid4().hex}"
     monkeypatch.setenv("TQ_RAY_NAMESPACE", namespace)
     monkeypatch.delenv("TQ_ENABLE_KV_GLOBAL_LOCK", raising=False)
     try:
         # TQ_CONTROLLER_BACKEND takes precedence over an explicit `controller.backend` in `conf`,
-        # and custom sampler configuration logs a warning and falls back to built-in FIFO sampling.
+        # and default `SequentialSampler` runs on the built-in Rust insertion-order FIFO fast path.
         monkeypatch.setenv("TQ_CONTROLLER_BACKEND", "rust")
-        with caplog.at_level(logging.WARNING, logger="transfer_queue.interface"):
-            final_conf = tq.init(
-                OmegaConf.create(
-                    {
-                        "controller": {"backend": "python", "sampler": tq.GRPOGroupNSampler},
-                        "metrics": {"enabled": True},
-                        "backend": {"SimpleStorage": {"num_data_storage_units": 1, "total_storage_size": 128}},
-                    },
-                    flags={"allow_objects": True},
-                )
+        final_conf = tq.init(
+            OmegaConf.create(
+                {
+                    "controller": {"backend": "python", "sampler": "SequentialSampler"},
+                    "metrics": {"enabled": True},
+                    "backend": {"SimpleStorage": {"num_data_storage_units": 1, "total_storage_size": 128}},
+                },
+                flags={"allow_objects": True},
             )
+        )
         assert final_conf.controller.backend == "rust"
-        assert any("does not support custom sampler" in record.message for record in caplog.records)
 
         actor = ray.get_actor("TransferQueueController", namespace=namespace)
         assert ray.get(actor.get_config.remote()).controller.backend == "rust"
@@ -182,6 +181,182 @@ def test_rust_checkpoint_validation_and_cross_backend_rejection(monkeypatch, ray
             assert marked_keys == ["shared"] and marked_meta.size == 1
         finally:
             tq.close()
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_cluster, tmp_path, backend):
+    class _InspectAndWeightedSampler(tq.BaseSampler):
+        """Custom sampler exercising PartitionMetaView, ndarray sampling_config, and replacement."""
+
+        def __init__(self) -> None:
+            super().__init__()
+            self._states["calls"] = 0
+
+        def sample(
+            self,
+            ready_indexes: list[int],
+            batch_size: int,
+            weights: np.ndarray | None = None,
+            with_replacement: bool = False,
+            bad_index: bool = False,
+            **kwargs: Any,
+        ) -> tuple[list[int], list[int]]:
+            self._states["calls"] += 1
+            if bad_index:
+                return [999999], [999999]
+            partition = kwargs["partition"]
+            assert partition.partition_id == kwargs["partition_id"]
+            assert "tokens" in partition.get_field_names()
+            schema = partition.get_field_schema(["tokens"], ready_indexes)
+            assert schema["tokens"]["is_nested"] is True
+            assert len(schema["tokens"]["per_sample_shapes"]) == len(ready_indexes)
+            keys = partition.get_keys(ready_indexes)
+            tags = partition.get_custom_meta(ready_indexes)
+            assert partition.get_keys() == keys
+            assert partition.get_custom_meta() == tags
+            assert not hasattr(partition, "production_status")
+
+            if len(ready_indexes) < batch_size:
+                return [], []
+
+            if weights is not None:
+                assert isinstance(weights, np.ndarray)
+                order = np.argsort(-weights[: len(ready_indexes)]).tolist()
+                selected = [ready_indexes[i] for i in order[:batch_size]]
+            else:
+                selected = sorted(
+                    ready_indexes,
+                    key=lambda idx: (tags.get(idx, {}).get("score", 0), keys.get(idx, "")),
+                    reverse=True,
+                )[:batch_size]
+            consumed = [] if with_replacement else selected.copy()
+            return selected, consumed
+
+    monkeypatch.delenv("TQ_CONTROLLER_BACKEND", raising=False)
+    namespace = f"tq-{backend}-sampler-{uuid4().hex}"
+    monkeypatch.setenv("TQ_RAY_NAMESPACE", namespace)
+    ckpt_dir = tmp_path / f"sampler_ckpt_{backend}"
+
+    tq.init(
+        OmegaConf.create(
+            {
+                "controller": {
+                    "backend": backend,
+                    "sampler": tq.SeqlenBalancedSampler(n_samples_per_prompt=2, dp_size=2),
+                },
+                "backend": {"SimpleStorage": {"num_data_storage_units": 1, "total_storage_size": 64}},
+            },
+            flags={"allow_objects": True},
+        )
+    )
+    try:
+        actor = ray.get_actor("TransferQueueController", namespace=namespace)
+        client = tq.get_client()
+
+        # 1. SeqlenBalancedSampler: reads `total_lengths` via PartitionMetaView.get_custom_meta,
+        # balances two prompt groups across 2 DP ranks, and serves dp_rank=1 from cache after
+        # checkpoint save/restore even when unconsumed ready samples < global batch requirement.
+        meta = client.get_meta(["x"], 4, "grpo", mode="insert")
+        lengths = [10, 10, 100, 100]
+        meta.update_custom_meta([{"total_lengths": length} for length in lengths])
+        client.put(TensorDict({"x": torch.arange(4).unsqueeze(1)}, batch_size=[4]), meta)
+
+        rank0 = client.get_meta(
+            ["x"],
+            2,
+            "grpo",
+            task_name="train",
+            sampling_config={"dp_rank": 0, "batch_index": 0},
+        )
+        assert rank0.size == 2
+
+        tq.save_checkpoint(ckpt_dir)
+        assert validate_checkpoint(ckpt_dir, backend, storage_units=1) is True
+
+        # Clear partition (wipes sampler cache), verify dp_rank=1 misses, then restore checkpoint
+        # and verify dp_rank=1 recovers its exact cached balanced assignment!
+        client.clear_partition("grpo")
+        assert (
+            client.get_meta(
+                ["x"],
+                2,
+                "grpo",
+                task_name="train",
+                sampling_config={"dp_rank": 1, "batch_index": 0},
+            ).size
+            == 0
+        )
+
+        tq.load_checkpoint(ckpt_dir)
+        rank0_replay = client.get_meta(
+            ["x"],
+            2,
+            "grpo",
+            task_name="train",
+            sampling_config={"dp_rank": 0, "batch_index": 0},
+        )
+        rank1_restored = client.get_meta(
+            ["x"],
+            2,
+            "grpo",
+            task_name="train",
+            sampling_config={"dp_rank": 1, "batch_index": 0},
+        )
+        assert rank0_replay.global_indexes == rank0.global_indexes
+        assert rank1_restored.size == 2
+        assert sorted(rank0.global_indexes + rank1_restored.global_indexes) == meta.global_indexes
+
+        # 2. Hot-swap to custom BaseSampler subclass via `register_sampler`: test PartitionMetaView
+        # (custom_meta, keys, nested field schema), ndarray in multi-frame sampling_config,
+        # with-replacement sampling, error fast-fail, and reset back to SequentialSampler.
+        ray.get(actor.register_sampler.remote(_InspectAndWeightedSampler()))
+        tq.kv_batch_put(
+            keys=["k0", "k1", "k2"],
+            partition_id="custom",
+            fields=TensorDict(
+                {
+                    "tokens": torch.nested.as_nested_tensor(
+                        [torch.arange(2), torch.arange(3), torch.arange(4)],
+                        layout=torch.jagged,
+                    )
+                },
+                batch_size=[3],
+            ),
+            tags=[{"score": 10}, {"score": 50}, {"score": 30}],
+        )
+
+        # With-replacement + multi-frame NumPy array inside sampling_config.
+        weights = np.array([0.1, 0.2, 0.9], dtype=np.float64)
+        w_batch = client.get_meta(
+            ["tokens"],
+            2,
+            "custom",
+            task_name="weighted",
+            sampling_config={"weights": weights, "with_replacement": True},
+        )
+        assert w_batch.size == 2
+
+        # Because `with_replacement=True` returned `consumed=[]`, all 3 rows remain unconsumed.
+        tag_batch = client.get_meta(["tokens"], 2, "custom", task_name="weighted")
+        assert tag_batch.size == 2
+        assert [m["score"] for m in tag_batch.custom_meta] == [50, 30]
+
+        # Out-of-range index returned by custom sampler fails fast with RuntimeError.
+        with pytest.raises(RuntimeError, match="unknown or inactive global_index"):
+            client.get_meta(
+                ["tokens"],
+                1,
+                "custom",
+                task_name="weighted",
+                sampling_config={"bad_index": True},
+            )
+
+        # Switching back to SequentialSampler restores built-in Rust FIFO fast path.
+        ray.get(actor.register_sampler.remote(tq.SequentialSampler))
+        rem = client.get_meta(["tokens"], 1, "custom", task_name="weighted")
+        assert rem.size == 1 and rem.custom_meta[0]["score"] == 10
+    finally:
+        tq.close()
 
 
 def _assert_controller_metrics(

@@ -1051,6 +1051,95 @@ class DataPartitionStatus:
         return keys
 
 
+class PartitionMetaView:
+    """Read-only view of partition metadata passed as ``partition=`` to ``BaseSampler.sample``."""
+
+    def __init__(self, partition_id: str, partition: DataPartitionStatus | None) -> None:
+        """Initialize a read-only metadata view over ``partition``.
+
+        Args:
+            partition_id: Identifier of the queried partition.
+            partition: Backing ``DataPartitionStatus`` instance, or ``None`` if absent.
+        """
+        self._partition_id = partition_id
+        self._partition = partition
+
+    @property
+    def partition_id(self) -> str:
+        """Return the partition identifier."""
+        return self._partition_id
+
+    def get_custom_meta(self, global_indexes: list[int] | None = None) -> dict[int, dict[str, Any]]:
+        """Return per-sample custom metadata tags for ``global_indexes`` (or all active rows if ``None``).
+
+        Args:
+            global_indexes: Optional sample indices to query; defaults to all active rows.
+
+        Returns:
+            Mapping from ``global_index`` to its custom metadata dictionary.
+        """
+        if self._partition is None or not self._partition.custom_meta:
+            return {}
+        active = self._partition.global_indexes
+        targets = sorted(active) if global_indexes is None else global_indexes
+        return {
+            idx: copy.deepcopy(self._partition.custom_meta[idx])
+            for idx in targets
+            if idx in active and idx in self._partition.custom_meta
+        }
+
+    def get_keys(self, global_indexes: list[int] | None = None) -> dict[int, str]:
+        """Return KV key names for ``global_indexes`` (or all active keyed rows if ``None``).
+
+        Args:
+            global_indexes: Optional sample indices to query; defaults to all active rows.
+
+        Returns:
+            Mapping from ``global_index`` to its registered KV key string.
+        """
+        if self._partition is None or not self._partition.revert_keys_mapping:
+            return {}
+        active = self._partition.global_indexes
+        targets = sorted(active) if global_indexes is None else global_indexes
+        return {
+            idx: self._partition.revert_keys_mapping[idx]
+            for idx in targets
+            if idx in active and idx in self._partition.revert_keys_mapping
+        }
+
+    def get_field_names(self) -> list[str]:
+        """Return registered field names in the partition.
+
+        Returns:
+            List of registered field names in registration order.
+        """
+        if self._partition is None:
+            return []
+        return list(self._partition.field_name_mapping.keys())
+
+    def get_field_schema(
+        self,
+        field_names: list[str],
+        batch_global_indexes: list[int] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return field schema summaries for ``field_names``.
+
+        Args:
+            field_names: Field names to query.
+            batch_global_indexes: Optional sample indices used to project nested ``per_sample_shapes``.
+
+        Returns:
+            Mapping from field name to its schema dictionary.
+        """
+        if self._partition is None:
+            return {}
+        return self._partition.get_field_schema(field_names, batch_global_indexes)
+
+    def __repr__(self) -> str:
+        """Return debug representation matching the Rust ``PartitionMetaView``."""
+        return f"PartitionMetaView(partition_id={self._partition_id!r})"
+
+
 @ray.remote(num_cpus=1)
 class TransferQueueController:
     """
@@ -1426,13 +1515,21 @@ class TransferQueueController:
                     )
                     return BatchMeta.empty()
 
+            sampler_kwargs: dict[str, Any] = dict(kwargs)
+            if sampling_config:
+                sampler_kwargs.update(sampling_config)
+            sampler_kwargs.setdefault("partition_id", partition_id)
+            sampler_kwargs.setdefault("task_name", task_name)
+            partition = self._get_partition(partition_id)
+            sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
+
             batch_global_indexes, consumed_indexes = self.sampler(
                 ready_for_consume_indexes,
                 batch_size,
-                partition=self._get_partition(partition_id),
-                **(sampling_config or {}),
-                **kwargs,
+                **sampler_kwargs,
             )
+            batch_global_indexes = [int(idx) for idx in batch_global_indexes]
+            consumed_indexes = [int(idx) for idx in consumed_indexes]
 
             # Check if we got valid results from the sampler.
             # Some samplers (e.g. SeqlenBalancedSampler) may return variable-size
@@ -1446,9 +1543,17 @@ class TransferQueueController:
 
                 return BatchMeta.empty()
 
+            if partition is None:
+                raise ValueError(f"Partition {partition_id} not found")
+            active_indexes = partition.global_indexes
+            for idx in (*batch_global_indexes, *consumed_indexes):
+                if idx < 0 or idx not in active_indexes:
+                    raise ValueError(
+                        f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
+                    )
+
             # Mark samples as consumed if in fetch mode
             if consumed_indexes:
-                partition = self.partitions[partition_id]
                 partition.mark_consumed(task_name, consumed_indexes)
 
         elif mode == "force_fetch":
