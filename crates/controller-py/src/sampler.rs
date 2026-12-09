@@ -6,7 +6,9 @@ use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyFloat, PyList, PyString};
 use tq_controller::rmpv::{self, Value};
-use tq_controller::{FieldSchemaView, MapEntries, SampleOutcome, SamplerBackend, StateReader};
+use tq_controller::{
+    FieldSchemaView, MapEntries, SampleOutcome, SamplerBackend, StateReader, contains_ext,
+};
 
 /// Lightweight read-only view of a partition passed as `partition=` to Python `BaseSampler.sample`.
 ///
@@ -128,23 +130,6 @@ impl PySamplerBackend {
 }
 
 impl SamplerBackend for PySamplerBackend {
-    fn has_cached_result(
-        &self,
-        partition_id: &str,
-        task_name: &str,
-        sampling_config: Option<&MapEntries>,
-        raw_frames: &[Vec<u8>],
-    ) -> Result<bool, String> {
-        Python::attach(|py| -> PyResult<bool> {
-            let cfg = decode_sampling_config(py, sampling_config, raw_frames)?;
-            self.sampler
-                .bind(py)
-                .call_method1("has_cached_result", (partition_id, task_name, cfg))?
-                .extract::<bool>()
-        })
-        .map_err(format_py_err)
-    }
-
     fn sample(
         &self,
         partition_id: &str,
@@ -155,17 +140,24 @@ impl SamplerBackend for PySamplerBackend {
         raw_frames: &[Vec<u8>],
     ) -> Result<SampleOutcome, String> {
         Python::attach(|py| -> PyResult<SampleOutcome> {
+            let sampler = self.sampler.bind(py);
+            let cfg = decode_sampling_config(py, sampling_config, raw_frames)?;
+            if ready_indexes.len() < batch_size {
+                let cached = sampler
+                    .call_method1("has_cached_result", (partition_id, task_name, cfg.as_ref()))?
+                    .extract::<bool>()?;
+                if !cached {
+                    return Ok(SampleOutcome::default());
+                }
+            }
+
             let ready_list = PyList::new(py, ready_indexes)?;
-            let kwargs = match decode_sampling_config(py, sampling_config, raw_frames)? {
+            let kwargs = match cfg {
                 Some(dict) => dict,
                 None => PyDict::new(py),
             };
-            if !kwargs.contains("partition_id")? {
-                kwargs.set_item("partition_id", partition_id)?;
-            }
-            if !kwargs.contains("task_name")? {
-                kwargs.set_item("task_name", task_name)?;
-            }
+            kwargs.set_item("partition_id", partition_id)?;
+            kwargs.set_item("task_name", task_name)?;
             let view = Py::new(
                 py,
                 PartitionMetaView {
@@ -175,12 +167,8 @@ impl SamplerBackend for PySamplerBackend {
             )?;
             kwargs.set_item("partition", view)?;
 
-            let result = self
-                .sampler
-                .bind(py)
-                .call((ready_list, batch_size), Some(&kwargs))?;
-            let (sampled, consumed): (Vec<u64>, Vec<u64>) = result.extract()?;
-            Ok(SampleOutcome { sampled, consumed })
+            let result = sampler.call((ready_list, batch_size), Some(&kwargs))?;
+            extract_sample_outcome(&result)
         })
         .map_err(format_py_err)
     }
@@ -213,37 +201,53 @@ impl SamplerBackend for PySamplerBackend {
     }
 
     fn load_checkpoint(&self, state: Option<&[u8]>) -> Result<(), String> {
+        let Some(bytes) = state else {
+            return Ok(());
+        };
         Python::attach(|py| -> PyResult<()> {
-            let sampler = self.sampler.bind(py);
-            if let Some(bytes) = state {
-                let pickle = py.import("pickle")?;
-                let loaded = pickle.call_method1("loads", (PyBytes::new(py, bytes),))?;
-                if !loaded.is_instance_of::<PyDict>() {
-                    return Err(PyValueError::new_err(
-                        "controller checkpoint has an invalid sampler state",
-                    ));
-                }
-                sampler.call_method1("load_checkpoint", (loaded,))?;
-            } else if let Ok(states) = sampler.getattr("_states")
-                && let Ok(dict) = states.extract::<Bound<'_, PyDict>>()
-            {
-                dict.clear();
-            }
+            let loaded = decode_sampler_state(py, bytes)?;
+            self.sampler
+                .bind(py)
+                .call_method1("load_checkpoint", (loaded,))?;
             Ok(())
         })
         .map_err(format_py_err)
     }
 }
 
-fn contains_ext(value: &Value) -> bool {
-    match value {
-        Value::Ext(_, _) => true,
-        Value::Array(items) => items.iter().any(contains_ext),
-        Value::Map(entries) => entries
-            .iter()
-            .any(|(key, val)| contains_ext(key) || contains_ext(val)),
-        _ => false,
+pub(crate) fn decode_sampler_state<'py>(
+    py: Python<'py>,
+    bytes: &[u8],
+) -> PyResult<Bound<'py, PyAny>> {
+    let loaded = py
+        .import("pickle")?
+        .call_method1("loads", (PyBytes::new(py, bytes),))?;
+    if !loaded.is_instance_of::<PyDict>() {
+        return Err(PyValueError::new_err(
+            "controller checkpoint has an invalid sampler state",
+        ));
     }
+    Ok(loaded)
+}
+
+fn extract_index_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
+    let mut out = Vec::new();
+    for item in obj.try_iter()? {
+        let raw = item?.extract::<i64>()?;
+        let idx = u64::try_from(raw).map_err(|_| {
+            PyValueError::new_err(format!("sampler returned negative global_index {raw}"))
+        })?;
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn extract_sample_outcome(result: &Bound<'_, PyAny>) -> PyResult<SampleOutcome> {
+    let (sampled_obj, consumed_obj): (Bound<'_, PyAny>, Bound<'_, PyAny>) = result.extract()?;
+    Ok(SampleOutcome {
+        sampled: extract_index_vec(&sampled_obj)?,
+        consumed: extract_index_vec(&consumed_obj)?,
+    })
 }
 
 fn decode_sampling_config<'py>(

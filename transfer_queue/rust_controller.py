@@ -22,11 +22,10 @@ import zmq
 from msgspec import msgpack
 from omegaconf import DictConfig
 
-import transfer_queue.sampler as tq_sampler
 from transfer_queue.controller import DataPartitionStatus, FieldMeta
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.metrics import REQUEST_LATENCY_BUCKETS, RustControllerMetrics
-from transfer_queue.sampler import BaseSampler, SequentialSampler
+from transfer_queue.sampler import BaseSampler, SequentialSampler, resolve_sampler
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode, parse_torch_dtype
@@ -90,25 +89,8 @@ def _resolve_custom_sampler(
     sampler: BaseSampler | type[BaseSampler] | str | None,
 ) -> BaseSampler | None:
     """Resolve a sampler spec into a custom ``BaseSampler`` instance, or ``None`` for built-in FIFO."""
-    if (
-        sampler is None
-        or sampler is SequentialSampler
-        or type(sampler) is SequentialSampler
-        or sampler == "SequentialSampler"
-    ):
-        return None
-    if isinstance(sampler, str):
-        resolved = getattr(tq_sampler, sampler, None)
-        if not (isinstance(resolved, type) and issubclass(resolved, BaseSampler)):
-            raise ValueError(f"Could not find sampler {sampler}")
-        return None if resolved is SequentialSampler else resolved()
-    if isinstance(sampler, BaseSampler):
-        return sampler
-    if isinstance(sampler, type) and issubclass(sampler, BaseSampler):
-        return sampler()
-    raise TypeError(
-        f"sampler {getattr(sampler, '__name__', repr(sampler))} must be an instance or subclass of BaseSampler"
-    )
+    resolved = resolve_sampler(sampler)
+    return None if type(resolved) is SequentialSampler else resolved
 
 
 @ray.remote(num_cpus=1)
@@ -244,7 +226,7 @@ class RustControllerActor:
 
     def register_sampler(
         self,
-        sampler: BaseSampler | type[BaseSampler] = SequentialSampler,
+        sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler,
     ) -> None:
         """Register a sampler instance or subclass after the controller is initialized.
 

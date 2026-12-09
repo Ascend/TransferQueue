@@ -24,16 +24,10 @@ pub struct SampleOutcome {
 /// Implementations are invoked **outside** the `ControllerState` mutex so acquiring external
 /// runtime locks (such as the Python GIL) can never invert lock ordering or block metrics scrapes.
 pub trait SamplerBackend: Send + Sync {
-    /// Return whether a cached batch exists when `ready_indexes.len() < batch_size`.
-    fn has_cached_result(
-        &self,
-        partition_id: &str,
-        task_name: &str,
-        sampling_config: Option<&MapEntries>,
-        raw_frames: &[Vec<u8>],
-    ) -> std::result::Result<bool, String>;
-
     /// Select `(sampled_indexes, consumed_indexes)` for a `GET_META(mode="fetch")` request.
+    ///
+    /// When `ready_indexes.len() < batch_size`, implementations should check any internal cache
+    /// (e.g. `BaseSampler.has_cached_result`) and return `SampleOutcome::default()` on a miss.
     fn sample(
         &self,
         partition_id: &str,
@@ -122,7 +116,8 @@ impl StateReader {
         self.with_state(|state| Ok(state.partition_field_names(partition_id)))
     }
 
-    /// Fetch field schemas for `field_names` scoped to `indexes` (or active rows if `None`).
+    /// Fetch field schemas for `field_names`, projecting nested `per_sample_shapes` over `indexes`
+    /// (or an empty sample list when `indexes` is `None`).
     pub fn partition_field_schema(
         &self,
         partition_id: &str,

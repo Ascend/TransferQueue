@@ -88,7 +88,8 @@ pub(crate) fn list<'a>(fields: &'a Map, key: &str) -> std::result::Result<&'a [V
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
-pub(crate) fn contains_ext(value: &Value) -> bool {
+/// Return whether `value` contains any MessagePack `Ext` node (e.g. auxiliary buffer descriptors).
+pub fn contains_ext(value: &Value) -> bool {
     match value {
         Value::Ext(_, _) => true,
         Value::Array(items) => items.iter().any(contains_ext),
@@ -128,8 +129,10 @@ pub(crate) fn decode(frames: &[Vec<u8>]) -> std::result::Result<Request, String>
         })
         .ok_or("missing or invalid body")?;
     if frames.len() > 1 {
-        let has_sampling_ext =
-            request_type == "GET_META" && field(&body, "sampling_config").is_some_and(contains_ext);
+        let is_fetch = field(&body, "mode").is_none_or(|value| value.as_str() == Some("fetch"));
+        let has_sampling_ext = request_type == "GET_META"
+            && is_fetch
+            && field(&body, "sampling_config").is_some_and(contains_ext);
         if !has_sampling_ext {
             return Err(format!(
                 "expected a single MessagePack frame, received {} frames",
@@ -449,6 +452,24 @@ mod tests {
             ]),
         );
         assert!(decode(&[with_sampling_ext, vec![0, 0, 0, 0]]).is_ok());
+        let insert_with_ext = request_frame(
+            "GET_META",
+            "client-1",
+            Value::Map(vec![
+                ("partition_id".into(), "p0".into()),
+                ("mode".into(), "insert".into()),
+                (
+                    "sampling_config".into(),
+                    Value::Map(vec![("scores".into(), Value::Ext(5, vec![1, 2, 3]))]),
+                ),
+            ]),
+        );
+        assert!(
+            decode(&[insert_with_ext, vec![0, 0, 0, 0]])
+                .err()
+                .unwrap()
+                .contains("single MessagePack frame")
+        );
 
         let mut trailing = valid.clone();
         trailing.push(0xc0);

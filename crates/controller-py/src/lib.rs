@@ -165,8 +165,13 @@ impl ControllerEngine {
 #[pyfunction]
 #[pyo3(signature = (path, storage_units=None))]
 fn validate_checkpoint(py: Python<'_>, path: &str, storage_units: Option<usize>) -> PyResult<()> {
-    py.detach(|| Engine::validate_checkpoint(path, storage_units))
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+    let sampler_state = py
+        .detach(|| Engine::validate_checkpoint(path, storage_units))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if let Some(bytes) = sampler_state {
+        sampler::decode_sampler_state(py, &bytes)?;
+    }
+    Ok(())
 }
 
 fn runtime_err(error: impl Display) -> PyErr {

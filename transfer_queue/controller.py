@@ -37,7 +37,7 @@ from torch import Tensor
 from transfer_queue.metadata import (
     BatchMeta,
 )
-from transfer_queue.sampler import BaseSampler, SequentialSampler
+from transfer_queue.sampler import BaseSampler, SequentialSampler, resolve_sampler
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
@@ -1083,7 +1083,7 @@ class PartitionMetaView:
         active = self._partition.global_indexes
         targets = sorted(active) if global_indexes is None else global_indexes
         return {
-            idx: copy.deepcopy(self._partition.custom_meta[idx])
+            idx: self._partition.custom_meta[idx].copy()
             for idx in targets
             if idx in active and idx in self._partition.custom_meta
         }
@@ -1159,26 +1159,14 @@ class TransferQueueController:
 
     def __init__(
         self,
-        sampler: BaseSampler | type[BaseSampler] = SequentialSampler,
+        sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler,
     ) -> None:
         """Initialize the TransferQueue Controller.
 
         Args:
-            sampler: Sampler instance or sampler class to use for data sampling.
-                    - If a BaseSampler instance is provided, it will be used directly
-                    - If a BaseSampler subclass is provided, it will be instantiated
-                    - Defaults to SequentialSampler for simple sequential sampling
-                    - Example: sampler=GRPOGroupNSampler() (instance)
-                    - Example: sampler=SequentialSampler (class)
+            sampler: Sampler instance, subclass, built-in name, or ``None`` (defaults to ``SequentialSampler``).
         """
-        if isinstance(sampler, BaseSampler):
-            self.sampler = sampler
-        elif isinstance(sampler, type) and issubclass(sampler, BaseSampler):
-            self.sampler = sampler()
-        else:
-            raise TypeError(
-                f"sampler {getattr(sampler, '__name__', repr(sampler))} must be an instance or subclass of BaseSampler"
-            )
+        self.sampler = resolve_sampler(sampler)
 
         self.controller_id = f"TQ_CONTROLLER_{uuid4().hex[:8]}"
         self.tq_config = None  # global config for TransferQueue system
@@ -1518,8 +1506,8 @@ class TransferQueueController:
             sampler_kwargs: dict[str, Any] = dict(kwargs)
             if sampling_config:
                 sampler_kwargs.update(sampling_config)
-            sampler_kwargs.setdefault("partition_id", partition_id)
-            sampler_kwargs.setdefault("task_name", task_name)
+            sampler_kwargs["partition_id"] = partition_id
+            sampler_kwargs["task_name"] = task_name
             partition = self._get_partition(partition_id)
             sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
 
@@ -1551,6 +1539,18 @@ class TransferQueueController:
                     raise ValueError(
                         f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
                     )
+            for field_name in data_fields:
+                col = partition.field_name_mapping.get(field_name)
+                if col is None:
+                    raise ValueError(
+                        f"sampler returned samples for unproduced field {field_name!r} in partition {partition_id}"
+                    )
+                for idx in batch_global_indexes:
+                    if partition.production_status is None or int(partition.production_status[idx, col]) != 1:
+                        raise ValueError(
+                            f"sampler returned unready global_index {idx} "
+                            f"(missing field {field_name!r}) in partition {partition_id}"
+                        )
 
             # Mark samples as consumed if in fetch mode
             if consumed_indexes:
@@ -2914,27 +2914,14 @@ class TransferQueueController:
 
     def register_sampler(
         self,
-        sampler: BaseSampler | type[BaseSampler] = SequentialSampler,
+        sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler,
     ) -> None:
-        """
-        Register a sampler instance or subclass after the controller is initialized.
+        """Register a sampler instance, subclass, built-in name, or ``None`` after initialization.
 
         Args:
-            sampler: Sampler instance or sampler class to use for data sampling.
-                    - If a BaseSampler instance is provided, it will be used directly
-                    - If a BaseSampler subclass is provided, it will be instantiated
-                    - Defaults to SequentialSampler for simple sequential sampling
-                    - Example: sampler=GRPOGroupNSampler() (instance)
-                    - Example: sampler=SequentialSampler (class)
+            sampler: Sampler instance, subclass, built-in name, or ``None`` (defaults to ``SequentialSampler``).
         """
-        if isinstance(sampler, BaseSampler):
-            self.sampler = sampler
-        elif isinstance(sampler, type) and issubclass(sampler, BaseSampler):
-            self.sampler = sampler()
-        else:
-            raise TypeError(
-                f"sampler {getattr(sampler, '__name__', repr(sampler))} must be an instance or subclass of BaseSampler"
-            )
+        self.sampler = resolve_sampler(sampler)
 
     # ==================== Metrics API ====================
 

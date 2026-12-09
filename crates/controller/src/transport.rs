@@ -258,114 +258,97 @@ fn execute_request(
                 Body::Fields(vec![("success".into(), true.into())]),
             ))
         }
-        "GET_META" => {
-            if let Some(fetch_args) = parse_fetch_request(&request.body, raw_frames.len())?
-                && let Some(sampler) = custom_sampler.as_deref()
-            {
-                return execute_custom_fetch(state, sampler, request, &fetch_args, raw_frames);
-            }
-            lock_state(state)?.execute(request)
-        }
-        "CLEAR_PARTITION" if custom_sampler.is_some() => {
-            let partition_id = wire::text(&request.body, "partition_id")?;
-            let (removed, reply) = {
-                let mut guard = lock_state(state)?;
-                let existed = guard.list_partitions().iter().any(|p| p == partition_id);
-                let reply = guard.execute(request)?;
-                (existed, reply)
-            };
-            if removed && let Some(sampler) = custom_sampler {
-                sampler.clear_cache(partition_id)?;
-            }
-            Ok(reply)
+        "GET_META" | "CLEAR_PARTITION" if custom_sampler.is_some() => {
+            let sampler = custom_sampler.as_deref().expect("checked is_some");
+            execute_with_custom_sampler(state, sampler, request, raw_frames)
         }
         _ => lock_state(state)?.execute(request),
     }
 }
 
-fn execute_custom_fetch(
+fn execute_with_custom_sampler(
     state: &Mutex<ControllerState>,
     sampler: &dyn SamplerBackend,
     request: &Request,
+    raw_frames: &[Vec<u8>],
+) -> std::result::Result<(&'static str, Body), String> {
+    let started = Instant::now();
+    let result = match request.request_type.as_str() {
+        "GET_META" => match parse_fetch_request(&request.body) {
+            Ok(Some(args)) => execute_custom_fetch(state, sampler, &args, raw_frames),
+            Ok(None) => lock_state(state)?.apply(request),
+            Err(err) => Err(err),
+        },
+        "CLEAR_PARTITION" => execute_custom_clear_partition(state, sampler, &request.body),
+        _ => unreachable!(),
+    };
+    if let Ok(mut guard) = lock_state(state) {
+        guard.record_metric(
+            request,
+            result.as_ref().ok().map(|(_, body)| body),
+            started.elapsed(),
+        );
+    }
+    result
+}
+
+fn execute_custom_clear_partition(
+    state: &Mutex<ControllerState>,
+    sampler: &dyn SamplerBackend,
+    body: &wire::Map,
+) -> std::result::Result<(&'static str, Body), String> {
+    let partition_id = wire::text(body, "partition_id")?;
+    let removed = lock_state(state)?.clear_partition(partition_id);
+    if removed {
+        sampler.clear_cache(partition_id)?;
+    }
+    Ok((
+        "CLEAR_PARTITION_RESPONSE",
+        Body::Fields(vec![(
+            "message".into(),
+            "Clear partition operation completed".into(),
+        )]),
+    ))
+}
+
+fn execute_custom_fetch(
+    state: &Mutex<ControllerState>,
+    sampler: &dyn SamplerBackend,
     args: &crate::state::FetchRequestArgs<'_>,
     raw_frames: &[Vec<u8>],
 ) -> std::result::Result<(&'static str, Body), String> {
-    let (started, ready_indexes) = {
-        let mut guard = lock_state(state)?;
-        let started = guard.metrics_enabled().then(Instant::now);
-        let ready = guard.prepare_custom_fetch(args.partition_id, &args.fields, args.task_name);
-        (started, ready)
-    };
+    let ready_indexes =
+        lock_state(state)?.prepare_custom_fetch(args.partition_id, &args.fields, args.task_name);
     let Some(ready_indexes) = ready_indexes else {
-        let body = Body::Metadata(BatchMeta::default(), Vec::new());
-        if let Some(started) = started {
-            lock_state(state)?.record_metric(request, Some(&body), started.elapsed());
-        }
-        return Ok(("GET_META_RESPONSE", body));
+        return Ok((
+            "GET_META_RESPONSE",
+            Body::Metadata(BatchMeta::default(), Vec::new()),
+        ));
     };
 
-    if ready_indexes.len() < args.batch_size
-        && !sampler.has_cached_result(
-            args.partition_id,
-            args.task_name,
-            args.sampling_config,
-            raw_frames,
-        )?
-    {
-        let body = Body::Metadata(BatchMeta::default(), Vec::new());
-        if let Some(started) = started {
-            lock_state(state)?.record_metric(request, Some(&body), started.elapsed());
-        }
-        return Ok(("GET_META_RESPONSE", body));
-    }
-
-    let outcome = match sampler.sample(
+    let outcome = sampler.sample(
         args.partition_id,
         args.task_name,
         &ready_indexes,
         args.batch_size,
         args.sampling_config,
         raw_frames,
-    ) {
-        Ok(outcome) => outcome,
-        Err(error) => {
-            if let Some(started) = started {
-                lock_state(state)?.record_metric(request, None, started.elapsed());
-            }
-            return Err(error);
-        }
-    };
-
+    )?;
     if outcome.sampled.is_empty() {
-        let body = Body::Metadata(BatchMeta::default(), Vec::new());
-        if let Some(started) = started {
-            lock_state(state)?.record_metric(request, Some(&body), started.elapsed());
-        }
-        return Ok(("GET_META_RESPONSE", body));
+        return Ok((
+            "GET_META_RESPONSE",
+            Body::Metadata(BatchMeta::default(), Vec::new()),
+        ));
     }
 
-    let mut guard = lock_state(state)?;
-    match guard.finish_custom_fetch(
+    let metadata = lock_state(state)?.finish_custom_fetch(
         args.partition_id,
         &args.fields,
         args.task_name,
         &outcome.sampled,
         &outcome.consumed,
-    ) {
-        Ok(metadata) => {
-            let body = Body::Metadata(metadata, Vec::new());
-            if let Some(started) = started {
-                guard.record_metric(request, Some(&body), started.elapsed());
-            }
-            Ok(("GET_META_RESPONSE", body))
-        }
-        Err(error) => {
-            if let Some(started) = started {
-                guard.record_metric(request, None, started.elapsed());
-            }
-            Err(error)
-        }
-    }
+    )?;
+    Ok(("GET_META_RESPONSE", Body::Metadata(metadata, Vec::new())))
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {
@@ -514,16 +497,6 @@ mod tests {
         }
 
         impl SamplerBackend for MockSampler {
-            fn has_cached_result(
-                &self,
-                _partition_id: &str,
-                task_name: &str,
-                _sampling_config: Option<&MapEntries>,
-                _raw_frames: &[Vec<u8>],
-            ) -> std::result::Result<bool, String> {
-                Ok(task_name == "cached_task")
-            }
-
             fn sample(
                 &self,
                 _partition_id: &str,
@@ -539,11 +512,20 @@ mod tests {
                         consumed: vec![999],
                     });
                 }
+                if task_name == "unready_index" {
+                    return Ok(SampleOutcome {
+                        sampled: vec![3],
+                        consumed: vec![3],
+                    });
+                }
                 if task_name == "cached_task" {
                     return Ok(SampleOutcome {
                         sampled: vec![0, 1],
                         consumed: Vec::new(),
                     });
+                }
+                if ready_indexes.len() < batch_size {
+                    return Ok(SampleOutcome::default());
                 }
                 // Reverse selection with replacement (`consumed = []`).
                 let sampled: Vec<u64> = ready_indexes
@@ -559,6 +541,9 @@ mod tests {
             }
 
             fn clear_cache(&self, partition_id: &str) -> std::result::Result<(), String> {
+                if partition_id == "fail_clear" {
+                    return Err("clear_cache boom".into());
+                }
                 self.cleared.lock().unwrap().push(partition_id.to_owned());
                 Ok(())
             }
@@ -574,6 +559,7 @@ mod tests {
         }
 
         let state = Mutex::new(ControllerState::new(1, 1));
+        state.lock().unwrap().enable_metrics(vec![1.0]);
         let mock = Arc::new(MockSampler::default());
         let sampler: SamplerSlot = std::sync::RwLock::new(Some(mock.clone()));
 
@@ -583,7 +569,7 @@ mod tests {
             Value::Map(vec![
                 ("partition_id".into(), "p0".into()),
                 ("data_fields".into(), Value::Array(vec!["x".into()])),
-                ("batch_size".into(), 3.into()),
+                ("batch_size".into(), 4.into()),
                 ("mode".into(), "insert".into()),
             ]),
         );
@@ -676,6 +662,28 @@ mod tests {
             dispatch("ctrl", &state, &sampler, &[bad_fetch]).kind,
             "REQUEST_ERROR"
         );
+
+        // Active but unready row (`global_index = 3`) from buggy sampler fails with REQUEST_ERROR.
+        let unready_fetch = request_frame(
+            "GET_META",
+            "c1",
+            Value::Map(vec![
+                ("partition_id".into(), "p0".into()),
+                ("data_fields".into(), Value::Array(vec!["x".into()])),
+                ("batch_size".into(), 1.into()),
+                ("mode".into(), "fetch".into()),
+                ("task_name".into(), "unready_index".into()),
+            ]),
+        );
+        assert_eq!(
+            dispatch("ctrl", &state, &sampler, &[unready_fetch]).kind,
+            "REQUEST_ERROR"
+        );
+
+        let snap = state.lock().unwrap().metrics_snapshot();
+        let reqs = wire::field(&snap, "requests").unwrap().as_map().unwrap();
+        let gm = wire::field(reqs, "GET_META").unwrap().as_map().unwrap();
+        assert_eq!(wire::field(gm, "errors").unwrap().as_u64(), Some(2));
 
         // Save & load checkpoint roundtrips sampler state bytes.
         let ckpt_path =

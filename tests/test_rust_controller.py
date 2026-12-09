@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import pickle
 from concurrent.futures import ThreadPoolExecutor
 from shutil import copytree
 from threading import Barrier
@@ -125,6 +126,9 @@ def test_rust_checkpoint_validation_and_cross_backend_rejection(monkeypatch, ray
     rust_checkpoint = tmp_path / "rust"
     missing_field_checkpoint = tmp_path / "missing_field"
 
+    with pytest.raises(ValueError, match="Could not find sampler torch"):
+        tq.init(OmegaConf.create({"controller": {"backend": "rust", "sampler": "torch"}}))
+
     for backend in ("python", "rust"):
         namespace = f"tq-checkpoint-{uuid4().hex}"
         monkeypatch.setenv("TQ_RAY_NAMESPACE", namespace)
@@ -154,11 +158,19 @@ def test_rust_checkpoint_validation_and_cross_backend_rejection(monkeypatch, ray
             assert validate_checkpoint(rust_checkpoint, "python") is False
             assert validate_checkpoint(python_checkpoint, "rust") is False
 
-            # Strip a nested PartitionState field (`active`) to verify preflight uses Rust's typed decoder.
+            # Strip a nested PartitionState field (`active`) to verify preflight uses Rust's typed decoder,
+            # and verify corrupt/non-dict `sampler_state` bytes are rejected before touching storage.
             copytree(rust_checkpoint, missing_field_checkpoint)
             ctrl_path = missing_field_checkpoint / "controller_state.msgpack"
             raw = ctrl_path.read_bytes()
             decoded = msgpack.decode(raw[8:], strict=False)
+            bad_sampler_checkpoint = tmp_path / "bad_sampler_state"
+            copytree(rust_checkpoint, bad_sampler_checkpoint)
+            (bad_sampler_checkpoint / "controller_state.msgpack").write_bytes(
+                raw[:8] + msgpack.encode({**decoded, "sampler_state": pickle.dumps(["not", "a", "dict"])})
+            )
+            assert validate_checkpoint(bad_sampler_checkpoint, "rust") is False
+
             del decoded["partitions"][partition]["active"]
             ctrl_path.write_bytes(raw[:8] + msgpack.encode(decoded))
             assert validate_checkpoint(missing_field_checkpoint, "rust") is False
@@ -190,7 +202,7 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
 
         def __init__(self) -> None:
             super().__init__()
-            self._states["calls"] = 0
+            self._states["rng"] = 42
 
         def sample(
             self,
@@ -199,12 +211,17 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
             weights: np.ndarray | None = None,
             with_replacement: bool = False,
             bad_index: bool = False,
+            forced_index: int | None = None,
             **kwargs: Any,
-        ) -> tuple[list[int], list[int]]:
-            self._states["calls"] += 1
+        ) -> tuple[list[int], list[int] | set[int]]:
+            assert self._states["rng"] == 42
             if bad_index:
                 return [999999], [999999]
+            if forced_index is not None:
+                return [forced_index], [forced_index]
             partition = kwargs["partition"]
+            assert kwargs["partition_id"] == "custom"
+            assert kwargs["task_name"] == "weighted"
             assert partition.partition_id == kwargs["partition_id"]
             assert "tokens" in partition.get_field_names()
             schema = partition.get_field_schema(["tokens"], ready_indexes)
@@ -212,8 +229,8 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
             assert len(schema["tokens"]["per_sample_shapes"]) == len(ready_indexes)
             keys = partition.get_keys(ready_indexes)
             tags = partition.get_custom_meta(ready_indexes)
-            assert partition.get_keys() == keys
-            assert partition.get_custom_meta() == tags
+            assert keys.items() <= partition.get_keys().items()
+            assert tags.items() <= partition.get_custom_meta().items()
             assert not hasattr(partition, "production_status")
 
             if len(ready_indexes) < batch_size:
@@ -229,7 +246,7 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
                     key=lambda idx: (tags.get(idx, {}).get("score", 0), keys.get(idx, "")),
                     reverse=True,
                 )[:batch_size]
-            consumed = [] if with_replacement else selected.copy()
+            consumed: list[int] | set[int] = [] if with_replacement else set(selected)
             return selected, consumed
 
     monkeypatch.delenv("TQ_CONTROLLER_BACKEND", raising=False)
@@ -325,23 +342,29 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
             tags=[{"score": 10}, {"score": 50}, {"score": 30}],
         )
 
-        # With-replacement + multi-frame NumPy array inside sampling_config.
+        # With-replacement + multi-frame NumPy array + stale partition_id/task_name override check.
         weights = np.array([0.1, 0.2, 0.9], dtype=np.float64)
         w_batch = client.get_meta(
             ["tokens"],
             2,
             "custom",
             task_name="weighted",
-            sampling_config={"weights": weights, "with_replacement": True},
+            sampling_config={
+                "weights": weights,
+                "with_replacement": True,
+                "partition_id": "stale_partition",
+                "task_name": "stale_task",
+            },
         )
         assert w_batch.size == 2
 
         # Because `with_replacement=True` returned `consumed=[]`, all 3 rows remain unconsumed.
+        # Non-replacement returns `set(selected)` to verify iterable extraction parity.
         tag_batch = client.get_meta(["tokens"], 2, "custom", task_name="weighted")
         assert tag_batch.size == 2
         assert [m["score"] for m in tag_batch.custom_meta] == [50, 30]
 
-        # Out-of-range index returned by custom sampler fails fast with RuntimeError.
+        # Out-of-range or active-but-unready index returned by custom sampler fails fast.
         with pytest.raises(RuntimeError, match="unknown or inactive global_index"):
             client.get_meta(
                 ["tokens"],
@@ -350,8 +373,35 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
                 task_name="weighted",
                 sampling_config={"bad_index": True},
             )
+        unready_meta = client.get_meta(["tokens"], 1, "custom", mode="insert")
+        unready_idx = unready_meta.global_indexes[0]
+        with pytest.raises(RuntimeError, match="unready global_index"):
+            client.get_meta(
+                ["tokens"],
+                1,
+                "custom",
+                task_name="weighted",
+                sampling_config={"forced_index": unready_idx},
+            )
 
-        # Switching back to SequentialSampler restores built-in Rust FIFO fast path.
+        # Loading a default SequentialSampler checkpoint (`sampler_state=None` on Rust) while a
+        # custom sampler is registered must preserve its initialized `_states["rng"]`.
+        if backend == "rust":
+            seq_ckpt = tmp_path / "seq_ckpt_rust"
+            ray.get(actor.register_sampler.remote(tq.SequentialSampler))
+            tq.save_checkpoint(seq_ckpt)
+            ray.get(actor.register_sampler.remote(_InspectAndWeightedSampler()))
+            tq.load_checkpoint(seq_ckpt)
+            rem_custom = client.get_meta(
+                ["tokens"],
+                1,
+                "custom",
+                task_name="weighted",
+                sampling_config={"with_replacement": True},
+            )
+            assert rem_custom.size == 1 and rem_custom.custom_meta[0]["score"] == 10
+
+        # Switching back to SequentialSampler restores default/built-in FIFO sampling.
         ray.get(actor.register_sampler.remote(tq.SequentialSampler))
         rem = client.get_meta(["tokens"], 1, "custom", task_name="weighted")
         assert rem.size == 1 and rem.custom_meta[0]["score"] == 10

@@ -516,6 +516,20 @@ impl PartitionState {
             .copied()
             .map(resolve_active_row)
             .collect::<StateResult<Vec<_>>>()?;
+        for &field_name in fields {
+            let Some(field) = self.fields.get(field_name) else {
+                return Err(format!(
+                    "sampler returned samples for unproduced field {field_name:?} in partition {partition_id}"
+                ));
+            };
+            for (&idx, &row) in sampled.iter().zip(&sampled_rows) {
+                if !field.ready.get(row) {
+                    return Err(format!(
+                        "sampler returned unready global_index {idx} (missing field {field_name:?}) in partition {partition_id}"
+                    ));
+                }
+            }
+        }
         let consumed_rows = consumed_indexes
             .iter()
             .copied()
@@ -974,10 +988,6 @@ impl ControllerState {
             .get_or_insert_with(|| metrics::Metrics::new(buckets));
     }
 
-    pub(crate) fn metrics_enabled(&self) -> bool {
-        self.metrics.is_some()
-    }
-
     pub(crate) fn record_metric(
         &mut self,
         request: &Request,
@@ -989,7 +999,7 @@ impl ControllerState {
         }
     }
 
-    fn apply(&mut self, request: &Request) -> StateResult<(&'static str, Body)> {
+    pub(crate) fn apply(&mut self, request: &Request) -> StateResult<(&'static str, Body)> {
         let body = &request.body;
         match request.request_type.as_str() {
             "GET_META" => Ok((
@@ -1615,18 +1625,10 @@ pub(crate) struct FetchRequestArgs<'a> {
     pub(crate) sampling_config: Option<&'a [(Value, Value)]>,
 }
 
-pub(crate) fn parse_fetch_request<'a>(
-    body: &'a Map,
-    frame_count: usize,
-) -> StateResult<Option<FetchRequestArgs<'a>>> {
+pub(crate) fn parse_fetch_request(body: &Map) -> StateResult<Option<FetchRequestArgs<'_>>> {
     let mode =
         field(body, "mode").map_or(Ok("fetch"), |value| value.as_str().ok_or("invalid mode"))?;
     if mode != "fetch" {
-        if frame_count > 1 {
-            return Err(format!(
-                "expected a single MessagePack frame, received {frame_count} frames"
-            ));
-        }
         return Ok(None);
     }
     let partition_id = text(body, "partition_id")?;

@@ -158,9 +158,9 @@ impl ControllerEngine {
             .map_err(Into::into)
     }
 
-    pub fn validate_checkpoint(path: &str, units: Option<usize>) -> Result<()> {
+    pub fn validate_checkpoint(path: &str, units: Option<usize>) -> Result<Option<Vec<u8>>> {
         ControllerState::read_checkpoint(path, units)
-            .map(|_| ())
+            .map(|state| state.sampler_state.map(serde_bytes::ByteBuf::into_vec))
             .map_err(io::Error::other)
             .map_err(Into::into)
     }
