@@ -1,4 +1,4 @@
-name: Release Linux wheels
+name: Release packages
 
 on:
   workflow_dispatch:
@@ -23,30 +23,40 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: wheel-*
-          path: wheelhouse
+          path: dist
           merge-multiple: true
-      - name: Publish both wheels on GitHub Releases
+      - uses: actions/download-artifact@v4
+        with:
+          name: sdist
+          path: dist
+      - name: Publish wheels and sdist on GitHub Releases
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           shopt -s nullglob
           version=${GITHUB_REF_NAME#v}
-          wheels=()
+          assets=()
           for arch in x86_64 aarch64; do
-            candidates=(wheelhouse/transferqueue-"$version"-cp310-abi3-*manylinux_2_28_"$arch"*.whl)
+            candidates=(dist/transferqueue-"$version"-cp310-abi3-*manylinux_2_28_"$arch"*.whl)
             if (( ${#candidates[@]} != 1 )); then
               echo "Expected one $arch wheel for $GITHUB_REF_NAME. Check transfer_queue/version/version." >&2
               exit 1
             fi
-            wheels+=("${candidates[0]}")
+            assets+=("${candidates[0]}")
           done
+          sdist_candidates=(dist/transferqueue-"$version".tar.gz)
+          if (( ${#sdist_candidates[@]} != 1 )); then
+            echo "Expected one sdist tarball for $GITHUB_REF_NAME. Check transfer_queue/version/version." >&2
+            exit 1
+          fi
+          assets+=("${sdist_candidates[0]}")
           if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${wheels[@]}"
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
           else
             options=()
             if [[ $version =~ (a|b|rc|\.dev)[0-9]+$ ]]; then
               options+=(--prerelease)
             fi
             gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
-              "${options[@]}" "${wheels[@]}"
+              "${options[@]}" "${assets[@]}"
           fi
