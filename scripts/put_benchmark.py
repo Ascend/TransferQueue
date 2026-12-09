@@ -301,7 +301,7 @@ class TQBandwidthTester:
         # Config Merge
         tq_internal_conf = OmegaConf.create({}, flags={"allow_objects": True})
         tq_internal_conf.controller_info = self.data_system_controller_info
-        tq_internal_conf.storage_unit_infos = self.data_system_storage_unit_infos
+        tq_internal_conf.zmq_info = self.data_system_storage_unit_infos
         self.tq_config = OmegaConf.merge(tq_internal_conf, self.tq_config)
 
         # Client Init
