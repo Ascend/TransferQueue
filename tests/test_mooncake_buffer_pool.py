@@ -747,6 +747,32 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
     assert pool.active == {} and pool.returned == len(pool.acquired)
 
 
+def test_put_merges_adjacent_rows_into_one_copy(store, monkeypatch):
+    # Each key is a row view of its field's batch tensor, so a group spanning two fields has
+    # to cost one copy per field; copying per key is what makes cross-field batches slow.
+    client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
+    fields = [torch.arange(12, dtype=torch.float32).reshape(3, 4), torch.arange(6, dtype=torch.int16).reshape(3, 2)]
+    keys = [f"{i}@f{f}" for f in range(len(fields)) for i in range(3)]
+    values = [row for field in fields for row in field]
+    copies = 0
+    uncounted = torch.Tensor.copy_
+
+    def counting_copy(self, source, *args, **kwargs):
+        nonlocal copies
+        copies += 1
+        return uncounted(self, source, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "copy_", counting_copy)
+
+    assert client.put(keys, values) == [None] * len(keys)
+
+    assert copies == len(fields)
+    assert len(pool.acquired) == 1 and pool.returned == 1
+    assert not store.registered
+    for key, value in zip(keys, values, strict=True):
+        assert store.objects[key] == value.numpy().tobytes()
+
+
 def test_put_repeated_key_preserves_input_order(store, monkeypatch):
     client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, use_put_buffer_pool=True)
     values = [torch.arange(256, dtype=torch.float32), torch.arange(4, dtype=torch.float32)]
