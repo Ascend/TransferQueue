@@ -279,83 +279,142 @@ fn execute_with_custom_sampler(
     request: &Request,
     raw_frames: &[Vec<u8>],
 ) -> std::result::Result<(&'static str, Body), String> {
-    let started = Instant::now();
-    let result = match request.request_type.as_str() {
+    match request.request_type.as_str() {
         "GET_META" => match parse_fetch_request(&request.body) {
-            Ok(Some(args)) => execute_custom_fetch(state, sampler, &args, raw_frames),
-            Ok(None) => lock_state(state)?.apply(request),
-            Err(err) => Err(err),
+            Ok(Some(args)) => execute_custom_fetch(state, sampler, request, &args, raw_frames),
+            Ok(None) => lock_state(state)?.execute(request),
+            Err(err) => {
+                if let Ok(mut guard) = lock_state(state)
+                    && guard.metrics_enabled()
+                {
+                    guard.record_metric(request, None, Duration::ZERO);
+                }
+                Err(err)
+            }
         },
-        "CLEAR_PARTITION" => execute_custom_clear_partition(state, sampler, &request.body),
+        "CLEAR_PARTITION" => execute_custom_clear_partition(state, sampler, request),
         _ => unreachable!(),
-    };
-    if let Ok(mut guard) = lock_state(state) {
-        guard.record_metric(
-            request,
-            result.as_ref().ok().map(|(_, body)| body),
-            started.elapsed(),
-        );
     }
-    result
 }
 
 fn execute_custom_clear_partition(
     state: &Mutex<ControllerState>,
     sampler: &dyn SamplerBackend,
-    body: &wire::Map,
+    request: &Request,
 ) -> std::result::Result<(&'static str, Body), String> {
-    let partition_id = wire::text(body, "partition_id")?;
-    let removed = lock_state(state)?.clear_partition(partition_id);
-    if removed {
-        sampler.clear_cache(partition_id)?;
+    let (started, removed) = {
+        let mut guard = lock_state(state)?;
+        let started = guard.metrics_enabled().then(Instant::now);
+        let partition_id = match wire::text(&request.body, "partition_id") {
+            Ok(id) => id,
+            Err(err) => {
+                if let Some(started) = started {
+                    guard.record_metric(request, None, started.elapsed());
+                }
+                return Err(err);
+            }
+        };
+        (started, (partition_id, guard.clear_partition(partition_id)))
+    };
+    let (partition_id, existed) = removed;
+    let cache_res = if existed {
+        sampler.clear_cache(partition_id)
+    } else {
+        Ok(())
+    };
+    let reply = cache_res.map(|()| {
+        (
+            "CLEAR_PARTITION_RESPONSE",
+            Body::Fields(vec![(
+                "message".into(),
+                "Clear partition operation completed".into(),
+            )]),
+        )
+    });
+    if let Some(started) = started
+        && let Ok(mut guard) = lock_state(state)
+    {
+        guard.record_metric(
+            request,
+            reply.as_ref().ok().map(|(_, body)| body),
+            started.elapsed(),
+        );
     }
-    Ok((
-        "CLEAR_PARTITION_RESPONSE",
-        Body::Fields(vec![(
-            "message".into(),
-            "Clear partition operation completed".into(),
-        )]),
-    ))
+    reply
 }
 
 fn execute_custom_fetch(
     state: &Mutex<ControllerState>,
     sampler: &dyn SamplerBackend,
+    request: &Request,
     args: &crate::state::FetchRequestArgs<'_>,
     raw_frames: &[Vec<u8>],
 ) -> std::result::Result<(&'static str, Body), String> {
-    let ready_indexes =
-        lock_state(state)?.prepare_custom_fetch(args.partition_id, &args.fields, args.task_name);
-    let Some(ready_indexes) = ready_indexes else {
-        return Ok((
-            "GET_META_RESPONSE",
-            Body::Metadata(BatchMeta::default(), Vec::new()),
-        ));
+    let (started, ready_indexes) = {
+        let mut guard = lock_state(state)?;
+        let started = guard.metrics_enabled().then(Instant::now);
+        let ready = guard.prepare_custom_fetch(args.partition_id, &args.fields, args.task_name);
+        if ready.is_none() {
+            let body = Body::Metadata(BatchMeta::default(), Vec::new());
+            if let Some(started) = started {
+                guard.record_metric(request, Some(&body), started.elapsed());
+            }
+            return Ok(("GET_META_RESPONSE", body));
+        }
+        (started, ready.expect("checked is_some"))
     };
 
-    let outcome = sampler.sample(
+    let outcome = match sampler.sample(
         args.partition_id,
         args.task_name,
         &ready_indexes,
         args.batch_size,
         args.sampling_config,
         raw_frames,
-    )?;
+    ) {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            if let Some(started) = started
+                && let Ok(mut guard) = lock_state(state)
+            {
+                guard.record_metric(request, None, started.elapsed());
+            }
+            return Err(err);
+        }
+    };
     if outcome.sampled.is_empty() {
-        return Ok((
-            "GET_META_RESPONSE",
-            Body::Metadata(BatchMeta::default(), Vec::new()),
-        ));
+        let body = Body::Metadata(BatchMeta::default(), Vec::new());
+        if let Some(started) = started
+            && let Ok(mut guard) = lock_state(state)
+        {
+            guard.record_metric(request, Some(&body), started.elapsed());
+        }
+        return Ok(("GET_META_RESPONSE", body));
     }
 
-    let metadata = lock_state(state)?.finish_custom_fetch(
+    let mut guard = lock_state(state)?;
+    let result = guard.finish_custom_fetch(
         args.partition_id,
         &args.fields,
         args.task_name,
         &outcome.sampled,
         &outcome.consumed,
-    )?;
-    Ok(("GET_META_RESPONSE", Body::Metadata(metadata, Vec::new())))
+    );
+    match result {
+        Ok(metadata) => {
+            let body = Body::Metadata(metadata, Vec::new());
+            if let Some(started) = started {
+                guard.record_metric(request, Some(&body), started.elapsed());
+            }
+            Ok(("GET_META_RESPONSE", body))
+        }
+        Err(err) => {
+            if let Some(started) = started {
+                guard.record_metric(request, None, started.elapsed());
+            }
+            Err(err)
+        }
+    }
 }
 
 fn panic_message(payload: &(dyn Any + Send)) -> &str {

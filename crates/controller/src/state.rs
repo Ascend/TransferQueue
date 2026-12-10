@@ -377,7 +377,16 @@ impl PartitionState {
             // Fast path: active rows are strictly ordered by insertion sequence, so scanning from
             // `cursor` can stop immediately once `count` ready samples are collected.
             let mut selected = Vec::with_capacity(count);
-            selected.extend(ready_rows(&self.active, consumed, &ready, cursor).take(count));
+            'words: for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    selected.push(word * 64 + mask.trailing_zeros() as usize);
+                    if selected.len() == count {
+                        break 'words;
+                    }
+                    mask &= mask - 1;
+                }
+            }
             if selected.len() < count {
                 self.consumed_cursor.insert(task.to_owned(), cursor);
                 return Vec::new();
@@ -388,16 +397,21 @@ impl PartitionState {
             // sequence numbers in a bounded max-heap instead of materializing all ready candidates.
             let mut total_candidates = 0usize;
             let mut smallest = BinaryHeap::with_capacity(count + 1);
-            for row in ready_rows(&self.active, consumed, &ready, cursor) {
-                total_candidates += 1;
-                let seq = self.seqs[row];
-                if smallest.len() < count {
-                    smallest.push((seq, row));
-                } else if let Some(&(max_seq, _)) = smallest.peek()
-                    && seq < max_seq
-                {
-                    smallest.pop();
-                    smallest.push((seq, row));
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    total_candidates += 1;
+                    let seq = self.seqs[row];
+                    if smallest.len() < count {
+                        smallest.push((seq, row));
+                    } else if let Some(&(max_seq, _)) = smallest.peek()
+                        && seq < max_seq
+                    {
+                        smallest.pop();
+                        smallest.push((seq, row));
+                    }
                 }
             }
             if total_candidates < count {
@@ -431,13 +445,30 @@ impl PartitionState {
         );
         self.consumed_cursor.insert(task.to_owned(), cursor);
 
-        let iter = ready_rows(&self.active, consumed, &ready, cursor);
+        let indexes = self.indexes.as_slice();
+        let cap_hint = indexes.len().saturating_sub(cursor * 64).min(16_384);
         if self.seq_sorted {
-            iter.map(|row| self.indexes[row]).collect()
+            let mut ready_indexes = Vec::with_capacity(cap_hint);
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    ready_indexes.push(indexes[row]);
+                }
+            }
+            ready_indexes
         } else {
-            let mut ordered: Vec<_> = iter
-                .map(|row| (self.seqs[row], self.indexes[row]))
-                .collect();
+            let seqs = self.seqs.as_slice();
+            let mut ordered = Vec::with_capacity(cap_hint.min(8_192));
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    ordered.push((seqs[row], indexes[row]));
+                }
+            }
             ordered.sort_unstable_by_key(|&(seq, _)| seq);
             ordered.into_iter().map(|(_, index)| index).collect()
         }
@@ -478,15 +509,26 @@ impl PartitionState {
                 }
             }
         }
-        let consumed_rows = consumed_indexes
-            .iter()
-            .copied()
-            .map(resolve_active_row)
-            .collect::<StateResult<Vec<_>>>()?;
+        let extra_consumed = if consumed_indexes.is_empty() || consumed_indexes == sampled {
+            None
+        } else {
+            Some(
+                consumed_indexes
+                    .iter()
+                    .copied()
+                    .map(resolve_active_row)
+                    .collect::<StateResult<Vec<_>>>()?,
+            )
+        };
+        let consumed_rows: &[LocalRow] = match &extra_consumed {
+            Some(rows) => rows.as_slice(),
+            None if consumed_indexes.is_empty() => &[],
+            None => sampled_rows.as_slice(),
+        };
 
         if !consumed_rows.is_empty() {
             let consumed = self.consumed.entry(task.to_owned()).or_default();
-            for row in consumed_rows {
+            for &row in consumed_rows {
                 consumed.set(row, true);
             }
             let next_cursor = advance_cursor(
@@ -771,26 +813,13 @@ fn advance_cursor(consumed: &Bitmap, mut cursor: usize, word_len: usize) -> usiz
     cursor
 }
 
-fn ready_rows<'a>(
-    active: &'a Bitmap,
-    consumed: &'a Bitmap,
-    ready: &'a [&'a Bitmap],
-    start_word: usize,
-) -> impl Iterator<Item = LocalRow> + 'a {
-    (start_word..active.0.len()).flat_map(move |word| {
-        let mut mask = active.word(word) & !consumed.word(word);
-        for field in ready {
-            mask &= field.word(word);
-        }
-        std::iter::from_fn(move || {
-            if mask == 0 {
-                return None;
-            }
-            let row = word * 64 + mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            Some(row)
-        })
-    })
+#[inline(always)]
+fn ready_word(active: &Bitmap, consumed: &Bitmap, ready: &[&Bitmap], word: usize) -> u64 {
+    let mut mask = active.word(word) & !consumed.word(word);
+    for field in ready {
+        mask &= field.word(word);
+    }
+    mask
 }
 
 pub(super) fn parse_dtype(value: &Value, field_name: &str) -> StateResult<&'static str> {
@@ -974,6 +1003,10 @@ impl ControllerState {
     pub(crate) fn enable_metrics(&mut self, buckets: Vec<f64>) {
         self.metrics
             .get_or_insert_with(|| metrics::Metrics::new(buckets));
+    }
+
+    pub(crate) fn metrics_enabled(&self) -> bool {
+        self.metrics.is_some()
     }
 
     pub(crate) fn record_metric(

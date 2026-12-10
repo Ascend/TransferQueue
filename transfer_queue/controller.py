@@ -18,6 +18,7 @@ import operator
 import os
 import pickle
 import time
+from bisect import bisect_left
 from collections import defaultdict, deque
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -1054,6 +1055,8 @@ class DataPartitionStatus:
 class PartitionMetaView:
     """Read-only view of partition metadata passed as ``partition=`` to ``BaseSampler.sample``."""
 
+    __slots__ = ("_partition_id", "_partition")
+
     def __init__(self, partition_id: str, partition: DataPartitionStatus | None) -> None:
         """Initialize a read-only metadata view over ``partition``.
 
@@ -1513,20 +1516,31 @@ class TransferQueueController:
                     raise ValueError(f"Partition {partition_id} not found")
                 partition.mark_consumed(task_name, batch_global_indexes)
             else:
-                sampler_kwargs: dict[str, Any] = dict(kwargs)
-                if sampling_config:
-                    sampler_kwargs.update(sampling_config)
-                sampler_kwargs["partition_id"] = partition_id
-                sampler_kwargs["task_name"] = task_name
-                sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
+                view = PartitionMetaView(partition_id, partition)
+                if not kwargs and not sampling_config:
+                    sampler_kwargs: dict[str, Any] = {
+                        "partition_id": partition_id,
+                        "task_name": task_name,
+                        "partition": view,
+                    }
+                else:
+                    sampler_kwargs = {
+                        **kwargs,
+                        **(sampling_config or {}),
+                        "partition_id": partition_id,
+                        "task_name": task_name,
+                        "partition": view,
+                    }
 
-                batch_global_indexes, consumed_indexes = self.sampler(
+                raw_sampled, raw_consumed = self.sampler(
                     ready_for_consume_indexes,
                     batch_size,
                     **sampler_kwargs,
                 )
-                batch_global_indexes = [int(idx) for idx in batch_global_indexes]
-                consumed_indexes = [int(idx) for idx in consumed_indexes]
+                same_consumed = raw_consumed is raw_sampled or (
+                    type(raw_sampled) is list and type(raw_consumed) is list and raw_sampled == raw_consumed
+                )
+                batch_global_indexes = [int(idx) for idx in raw_sampled]
 
                 # Check if we got valid results from the sampler.
                 # Some samplers (e.g. SeqlenBalancedSampler) may return variable-size
@@ -1542,13 +1556,36 @@ class TransferQueueController:
 
                 if partition is None:
                     raise ValueError(f"Partition {partition_id} not found")
-                active_indexes = partition.global_indexes
-                for idx in (*batch_global_indexes, *consumed_indexes):
-                    if idx < 0 or idx not in active_indexes:
-                        raise ValueError(
-                            f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
-                        )
-                if data_fields:
+                n_ready = len(ready_for_consume_indexes)
+                if batch_global_indexes == ready_for_consume_indexes[: len(batch_global_indexes)]:
+                    extra_sampled: list[int] = []
+                else:
+                    extra_sampled = [
+                        idx
+                        for idx in batch_global_indexes
+                        if (pos := bisect_left(ready_for_consume_indexes, idx)) >= n_ready
+                        or ready_for_consume_indexes[pos] != idx
+                    ]
+                if same_consumed:
+                    consumed_indexes = batch_global_indexes
+                    extra_consumed: list[int] = []
+                else:
+                    consumed_indexes = [int(idx) for idx in raw_consumed]
+                    extra_consumed = [
+                        idx
+                        for idx in consumed_indexes
+                        if (pos := bisect_left(ready_for_consume_indexes, idx)) >= n_ready
+                        or ready_for_consume_indexes[pos] != idx
+                    ]
+
+                if extra_sampled or extra_consumed:
+                    active_indexes = partition.global_indexes
+                    for idx in (*extra_sampled, *extra_consumed):
+                        if idx < 0 or idx not in active_indexes:
+                            raise ValueError(
+                                f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
+                            )
+                if extra_sampled and data_fields:
                     cols: list[int] = []
                     for field_name in data_fields:
                         col = partition.field_name_mapping.get(field_name)
@@ -1560,9 +1597,9 @@ class TransferQueueController:
                         cols.append(col)
                     if partition.production_status is None:
                         raise ValueError(f"Partition {partition_id} has no production status")
-                    ready_matrix = partition.production_status[batch_global_indexes][:, cols] == 1
+                    ready_matrix = partition.production_status.numpy()[extra_sampled][:, cols] == 1
                     if not bool(ready_matrix.all()):
-                        for row_pos, idx in enumerate(batch_global_indexes):
+                        for row_pos, idx in enumerate(extra_sampled):
                             for col_pos, field_name in enumerate(data_fields):
                                 if not bool(ready_matrix[row_pos, col_pos]):
                                     raise ValueError(

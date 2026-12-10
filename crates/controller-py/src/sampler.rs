@@ -231,7 +231,7 @@ pub(crate) fn decode_sampler_state<'py>(
 }
 
 fn extract_index_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(obj.len().unwrap_or(0));
     for item in obj.try_iter()? {
         let raw = item?.extract::<i64>()?;
         let idx = u64::try_from(raw).map_err(|_| {
@@ -243,6 +243,9 @@ fn extract_index_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 }
 
 fn extract_sample_outcome(result: &Bound<'_, PyAny>) -> PyResult<SampleOutcome> {
+    if let Ok((sampled, consumed)) = result.extract::<(Vec<u64>, Vec<u64>)>() {
+        return Ok(SampleOutcome { sampled, consumed });
+    }
     let mut iter = result.try_iter().map_err(|_| {
         PyValueError::new_err(
             "sampler.sample() must return a (sampled_indexes, consumed_indexes) pair",
