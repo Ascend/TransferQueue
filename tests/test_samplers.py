@@ -1041,6 +1041,52 @@ class TestSeqlenBalancedSampler:
 
         assert "must be a multiple of n_samples_per_prompt" in str(exc_info.value)
 
+    def test_fast_rank_prefetch_does_not_steal_slow_rank_samples(self):
+        """Fast DP rank advancing ahead must neither steal slow-rank samples nor mark them consumed early."""
+        sampler = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
+        unconsumed = [0, 1, 2, 3]
+        partition = self.MockPartition({i: {"total_lengths": 10} for i in range(4)})
+
+        def fetch(dp_rank: int, batch_index: int) -> list[int]:
+            sampled, consumed = sampler.sample(
+                list(unconsumed),
+                1,
+                task_name="train",
+                partition_id="p0",
+                dp_rank=dp_rank,
+                batch_index=batch_index,
+                partition=partition,
+            )
+            for idx in consumed:
+                unconsumed.remove(idx)
+            return sampled
+
+        r0_b0 = fetch(0, 0)
+        ckpt = sampler.save_checkpoint()
+        r0_b1 = fetch(0, 1)
+        assert len(unconsumed) == 2  # Slow rank's slices remain unconsumed until it fetches them.
+        r1_b0, r1_b1 = fetch(1, 0), fetch(1, 1)
+        assert unconsumed == []
+        assert set(r0_b0 + r1_b0).isdisjoint(r0_b1 + r1_b1)
+
+        # Once collected by all ranks, a recycled slot (`clear_samples`) can be sampled again.
+        unconsumed.extend([r0_b0[0], r1_b0[0]])
+        assert set(fetch(0, 2) + fetch(1, 2)) == {r0_b0[0], r1_b0[0]}
+
+        # Restoring `ckpt` keeps `r1_b0` reserved against `batch 1`; `clear_cache` releases `"p0"` only.
+        restored = SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
+        restored.load_checkpoint(ckpt)
+        rem_after_r0_b0 = [idx for idx in range(4) if idx != r0_b0[0]]
+        s0, _ = restored.sample(rem_after_r0_b0, 1, task_name="train", partition_id="p0", dp_rank=0, batch_index=1)
+        s1, _ = restored.sample(rem_after_r0_b0, 1, task_name="train", partition_id="p0", dp_rank=1, batch_index=1)
+        assert r1_b0[0] not in set(s0 + s1)
+        p1_r0, _ = restored.sample([10, 11], 1, task_name="train", partition_id="p1", dp_rank=0, batch_index=0)
+        restored.clear_cache("p0")
+        freed, _ = restored.sample(r1_b0 + [9], 1, task_name="train", partition_id="p0", dp_rank=0, batch_index=0)
+        p1_rem = [idx for idx in (10, 11, 12) if idx not in p1_r0]
+        p1_b1, _ = restored.sample(p1_rem, 1, task_name="train", partition_id="p1", dp_rank=0, batch_index=1)
+        assert freed != [] and p1_b1 == []
+
 
 class TestKarmarkarKarp:
     """Test cases for karmarkar_karp and get_seqlen_balanced_partitions utilities."""
