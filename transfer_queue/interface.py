@@ -174,7 +174,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     if controller_backend not in ("python", "rust"):
         raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
 
-    # TODO(hz): support load custom sampler class from external module.
     sampler = resolve_sampler(final_conf.controller.sampler)
 
     if controller_backend == "python":

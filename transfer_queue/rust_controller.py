@@ -85,20 +85,13 @@ def _partition_from_snapshot(name: str, snapshot: dict) -> DataPartitionStatus:
     return partition
 
 
-def _resolve_custom_sampler(
-    sampler: BaseSampler | type[BaseSampler] | str | None,
-) -> BaseSampler | None:
-    """Resolve a sampler spec into a custom ``BaseSampler`` instance, or ``None`` for built-in FIFO."""
-    resolved = resolve_sampler(sampler)
-    return None if type(resolved) is SequentialSampler else resolved
-
-
 @ray.remote(num_cpus=1)
 class RustControllerActor:
     """Expose discovery and management methods for the in-process Rust Controller."""
 
     def __init__(self, sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler) -> None:
-        custom_sampler = _resolve_custom_sampler(sampler)
+        resolved = resolve_sampler(sampler)
+        custom_sampler = None if type(resolved) is SequentialSampler else resolved
         try:
             from transfer_queue._controller_engine import ControllerEngine
         except ImportError as error:
@@ -234,8 +227,8 @@ class RustControllerActor:
                 requests. Passing ``SequentialSampler`` restores the built-in native
                 Rust FIFO fast path.
         """
-        custom_sampler = _resolve_custom_sampler(sampler)
-        self._engine.set_sampler(custom_sampler)
+        resolved = resolve_sampler(sampler)
+        self._engine.set_sampler(None if type(resolved) is SequentialSampler else resolved)
 
     def start_metrics(self, port: int = 0) -> str:
         """Initialize and start the Prometheus metrics exporter.
