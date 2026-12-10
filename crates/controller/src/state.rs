@@ -3,11 +3,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use indexmap::IndexMap;
 use rmpv::Value;
 use serde::{Deserialize, Serialize};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod checkpoint;
 mod kv;
@@ -16,6 +17,7 @@ mod metrics;
 
 use links::PUBLIC_PARTITION;
 
+use crate::sampler::FieldSchemaView;
 use crate::wire::{BatchMeta, Body, FieldSchemaWire, Map, RawMsgpack, Request, field, list, text};
 
 type GlobalIndex = u64;
@@ -358,41 +360,31 @@ impl PartitionState {
     }
 
     fn fetch(&mut self, fields: &[&str], task: &str, count: usize) -> Vec<LocalRow> {
-        let Some(ready) = fields
-            .iter()
-            .map(|name| self.fields.get(*name).map(|field| &field.ready))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(ready) = field_ready_bitmaps(&self.fields, fields) else {
             return Vec::new();
         };
         let consumed = self.consumed.entry(task.to_owned()).or_default();
         if count == 0 || count > self.indexes.len() {
             return Vec::new();
         }
-        let mut cursor = self.consumed_cursor.get(task).copied().unwrap_or(0);
-        while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-            cursor += 1;
-        }
-        let start_word = cursor;
+        let cursor = advance_cursor(
+            consumed,
+            self.consumed_cursor.get(task).copied().unwrap_or(0),
+            self.active.0.len(),
+        );
 
         let rows = if self.seq_sorted {
             // Fast path: active rows are strictly ordered by insertion sequence, so scanning from
-            // `start_word` can stop immediately once `count` ready samples are collected.
+            // `cursor` can stop immediately once `count` ready samples are collected.
             let mut selected = Vec::with_capacity(count);
-            for word in start_word..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    selected.push(word * 64 + candidates.trailing_zeros() as usize);
+            'words: for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    selected.push(word * 64 + mask.trailing_zeros() as usize);
                     if selected.len() == count {
-                        break;
+                        break 'words;
                     }
-                    candidates &= candidates - 1;
-                }
-                if selected.len() == count {
-                    break;
+                    mask &= mask - 1;
                 }
             }
             if selected.len() < count {
@@ -405,14 +397,11 @@ impl PartitionState {
             // sequence numbers in a bounded max-heap instead of materializing all ready candidates.
             let mut total_candidates = 0usize;
             let mut smallest = BinaryHeap::with_capacity(count + 1);
-            for word in start_word..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    let row = word * 64 + candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
                     total_candidates += 1;
                     let seq = self.seqs[row];
                     if smallest.len() < count {
@@ -439,11 +428,130 @@ impl PartitionState {
         for &row in &rows {
             consumed.set(row, true);
         }
-        while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-            cursor += 1;
-        }
-        self.consumed_cursor.insert(task.to_owned(), cursor);
+        let next_cursor = advance_cursor(consumed, cursor, self.active.0.len());
+        self.consumed_cursor.insert(task.to_owned(), next_cursor);
         rows
+    }
+
+    fn ready_global_indexes(&mut self, fields: &[&str], task: &str) -> Vec<GlobalIndex> {
+        let Some(ready) = field_ready_bitmaps(&self.fields, fields) else {
+            return Vec::new();
+        };
+        let consumed = self.consumed.entry(task.to_owned()).or_default();
+        let cursor = advance_cursor(
+            consumed,
+            self.consumed_cursor.get(task).copied().unwrap_or(0),
+            self.active.0.len(),
+        );
+        self.consumed_cursor.insert(task.to_owned(), cursor);
+
+        let indexes = self.indexes.as_slice();
+        let cap_hint = indexes.len().saturating_sub(cursor * 64).min(16_384);
+        if self.seq_sorted {
+            let mut ready_indexes = Vec::with_capacity(cap_hint);
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    ready_indexes.push(indexes[row]);
+                }
+            }
+            ready_indexes
+        } else {
+            let seqs = self.seqs.as_slice();
+            let mut ordered = Vec::with_capacity(cap_hint.min(8_192));
+            for word in cursor..self.active.0.len() {
+                let mut mask = ready_word(&self.active, consumed, &ready, word);
+                while mask != 0 {
+                    let row = word * 64 + mask.trailing_zeros() as usize;
+                    mask &= mask - 1;
+                    ordered.push((seqs[row], indexes[row]));
+                }
+            }
+            ordered.sort_unstable_by_key(|&(seq, _)| seq);
+            ordered.into_iter().map(|(_, index)| index).collect()
+        }
+    }
+
+    fn apply_custom_sample(
+        &mut self,
+        partition_id: &str,
+        fields: &[&str],
+        task: &str,
+        sampled: &[GlobalIndex],
+        consumed_indexes: &[GlobalIndex],
+    ) -> StateResult<BatchMeta> {
+        let resolve_active_row = |idx: GlobalIndex| -> StateResult<LocalRow> {
+            match self.rows.get(&idx) {
+                Some(&row) if self.active.get(row) => Ok(row),
+                _ => Err(format!(
+                    "sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
+                )),
+            }
+        };
+        let sampled_rows = sampled
+            .iter()
+            .copied()
+            .map(resolve_active_row)
+            .collect::<StateResult<Vec<_>>>()?;
+        for &field_name in fields {
+            let Some(field) = self.fields.get(field_name) else {
+                return Err(format!(
+                    "sampler returned samples for unproduced field {field_name:?} in partition {partition_id}"
+                ));
+            };
+            for (&idx, &row) in sampled.iter().zip(&sampled_rows) {
+                if !field.ready.get(row) {
+                    return Err(format!(
+                        "sampler returned unready global_index {idx} (missing field {field_name:?}) in partition {partition_id}"
+                    ));
+                }
+            }
+        }
+        let extra_consumed = if consumed_indexes.is_empty() || consumed_indexes == sampled {
+            None
+        } else {
+            Some(
+                consumed_indexes
+                    .iter()
+                    .copied()
+                    .map(resolve_active_row)
+                    .collect::<StateResult<Vec<_>>>()?,
+            )
+        };
+        let consumed_rows: &[LocalRow] = match &extra_consumed {
+            Some(rows) => rows.as_slice(),
+            None if consumed_indexes.is_empty() => &[],
+            None => sampled_rows.as_slice(),
+        };
+
+        if !consumed_rows.is_empty() {
+            let consumed = self.consumed.entry(task.to_owned()).or_default();
+            for &row in consumed_rows {
+                consumed.set(row, true);
+            }
+            let next_cursor = advance_cursor(
+                consumed,
+                self.consumed_cursor.get(task).copied().unwrap_or(0),
+                self.active.0.len(),
+            );
+            self.consumed_cursor.insert(task.to_owned(), next_cursor);
+        }
+        Ok(self.snapshot(partition_id, &sampled_rows, fields, "fetch"))
+    }
+
+    fn active_indexes(&self) -> Vec<GlobalIndex> {
+        let mut indexes = Vec::new();
+        for word in 0..self.active.0.len() {
+            let mut mask = self.active.word(word);
+            while mask != 0 {
+                let row = word * 64 + mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                indexes.push(self.indexes[row]);
+            }
+        }
+        indexes
     }
 
     fn snapshot(
@@ -688,6 +796,32 @@ impl PartitionState {
     }
 }
 
+fn field_ready_bitmaps<'a>(
+    fields: &'a IndexMap<String, FieldState>,
+    names: &[&str],
+) -> Option<Vec<&'a Bitmap>> {
+    names
+        .iter()
+        .map(|name| fields.get(*name).map(|field| &field.ready))
+        .collect()
+}
+
+fn advance_cursor(consumed: &Bitmap, mut cursor: usize, word_len: usize) -> usize {
+    while cursor < word_len && consumed.word(cursor) == u64::MAX {
+        cursor += 1;
+    }
+    cursor
+}
+
+#[inline(always)]
+fn ready_word(active: &Bitmap, consumed: &Bitmap, ready: &[&Bitmap], word: usize) -> u64 {
+    let mut mask = active.word(word) & !consumed.word(word);
+    for field in ready {
+        mask &= field.word(word);
+    }
+    mask
+}
+
 pub(super) fn parse_dtype(value: &Value, field_name: &str) -> StateResult<&'static str> {
     let raw = value.as_str().ok_or("dtype must be a string")?;
     let name = raw.strip_prefix("torch.").unwrap_or(raw);
@@ -794,6 +928,8 @@ pub(crate) struct ControllerState {
     partitions: IndexMap<String, PartitionState>,
     allocator: IndexAllocator,
     preallocate: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) sampler_state: Option<serde_bytes::ByteBuf>,
     #[serde(skip)]
     metrics: Option<metrics::Metrics>,
 }
@@ -807,6 +943,7 @@ impl ControllerState {
                 reusable: vec![VecDeque::new(); units],
             },
             preallocate,
+            sampler_state: None,
             metrics: None,
         }
     }
@@ -868,7 +1005,22 @@ impl ControllerState {
             .get_or_insert_with(|| metrics::Metrics::new(buckets));
     }
 
-    fn apply(&mut self, request: &Request) -> StateResult<(&'static str, Body)> {
+    pub(crate) fn has_partition(&self, name: &str) -> bool {
+        self.partitions.contains_key(name)
+    }
+
+    pub(crate) fn record_metric(
+        &mut self,
+        request: &Request,
+        body: Option<&Body>,
+        elapsed: Duration,
+    ) {
+        if let Some(metrics) = &mut self.metrics {
+            metrics.record(request, body, elapsed);
+        }
+    }
+
+    pub(crate) fn apply(&mut self, request: &Request) -> StateResult<(&'static str, Body)> {
         let body = &request.body;
         match request.request_type.as_str() {
             "GET_META" => Ok((
@@ -1203,9 +1355,9 @@ impl ControllerState {
         }
     }
 
-    pub(crate) fn clear_partition(&mut self, name: &str) {
+    pub(crate) fn clear_partition(&mut self, name: &str) -> bool {
         let Some(partition) = self.partitions.shift_remove(name) else {
-            return;
+            return false;
         };
         let mut indexes = partition.indexes;
         if name == PUBLIC_PARTITION {
@@ -1215,6 +1367,7 @@ impl ControllerState {
         for index in indexes {
             self.allocator.release(index);
         }
+        true
     }
 
     fn get_production_status(&self, body: &Map) -> StateResult<Map> {
@@ -1351,6 +1504,173 @@ impl ControllerState {
         }
         Ok(partition.snapshot(name, &rows, &fields, mode))
     }
+
+    pub(crate) fn prepare_custom_fetch(
+        &mut self,
+        name: &str,
+        fields: &[&str],
+        task: &str,
+    ) -> Option<Vec<GlobalIndex>> {
+        self.partitions
+            .get_mut(name)
+            .map(|partition| partition.ready_global_indexes(fields, task))
+    }
+
+    pub(crate) fn finish_custom_fetch(
+        &mut self,
+        name: &str,
+        fields: &[&str],
+        task: &str,
+        sampled: &[GlobalIndex],
+        consumed: &[GlobalIndex],
+    ) -> StateResult<BatchMeta> {
+        let Some(partition) = self.partitions.get_mut(name) else {
+            return Ok(BatchMeta::default());
+        };
+        partition.apply_custom_sample(name, fields, task, sampled, consumed)
+    }
+
+    pub(crate) fn partition_custom_meta(
+        &self,
+        name: &str,
+        indexes: Option<&[GlobalIndex]>,
+    ) -> Vec<(GlobalIndex, Arc<[u8]>)> {
+        let Some(partition) = self.partitions.get(name) else {
+            return Vec::new();
+        };
+        if partition.custom_meta.is_empty() {
+            return Vec::new();
+        }
+        match indexes {
+            Some(requested) => requested
+                .iter()
+                .filter_map(|&idx| {
+                    let &row = partition.rows.get(&idx)?;
+                    partition
+                        .active
+                        .get(row)
+                        .then(|| {
+                            partition
+                                .custom_meta
+                                .get(&idx)
+                                .map(|raw| (idx, raw.arc_bytes()))
+                        })
+                        .flatten()
+                })
+                .collect(),
+            None => partition
+                .active_indexes()
+                .into_iter()
+                .filter_map(|idx| {
+                    partition
+                        .custom_meta
+                        .get(&idx)
+                        .map(|raw| (idx, raw.arc_bytes()))
+                })
+                .collect(),
+        }
+    }
+
+    pub(crate) fn partition_keys(
+        &self,
+        name: &str,
+        indexes: Option<&[GlobalIndex]>,
+    ) -> Vec<(GlobalIndex, String)> {
+        let Some(partition) = self.partitions.get(name) else {
+            return Vec::new();
+        };
+        if partition.index_keys.is_empty() {
+            return Vec::new();
+        }
+        match indexes {
+            Some(requested) => requested
+                .iter()
+                .filter_map(|&idx| {
+                    let &row = partition.rows.get(&idx)?;
+                    partition
+                        .active
+                        .get(row)
+                        .then(|| partition.index_keys.get(&idx).map(|key| (idx, key.clone())))
+                        .flatten()
+                })
+                .collect(),
+            None => partition
+                .active_indexes()
+                .into_iter()
+                .filter_map(|idx| partition.index_keys.get(&idx).map(|key| (idx, key.clone())))
+                .collect(),
+        }
+    }
+
+    pub(crate) fn partition_field_names(&self, name: &str) -> Vec<String> {
+        self.partitions
+            .get(name)
+            .map_or_else(Vec::new, |partition| {
+                partition.fields.keys().cloned().collect()
+            })
+    }
+
+    pub(crate) fn partition_field_schema(
+        &self,
+        name: &str,
+        field_names: &[String],
+        indexes: Option<&[GlobalIndex]>,
+    ) -> Vec<FieldSchemaView> {
+        let Some(partition) = self.partitions.get(name) else {
+            return Vec::new();
+        };
+        let target_indexes = indexes.unwrap_or(&[]);
+        field_names
+            .iter()
+            .filter_map(|field_name| {
+                let schema = partition.fields.get(field_name)?.schema.as_ref()?;
+                let wire = schema.wire_snapshot(target_indexes);
+                Some(FieldSchemaView {
+                    name: field_name.clone(),
+                    dtype: wire.dtype,
+                    shape: wire.shape,
+                    is_nested: wire.nested,
+                    is_non_tensor: wire.non_tensor,
+                    per_sample_shapes: wire.sample_shapes,
+                })
+            })
+            .collect()
+    }
+}
+
+pub(crate) struct FetchRequestArgs<'a> {
+    pub(crate) partition_id: &'a str,
+    pub(crate) fields: Vec<&'a str>,
+    pub(crate) task_name: &'a str,
+    pub(crate) batch_size: usize,
+    pub(crate) sampling_config: Option<&'a [(Value, Value)]>,
+}
+
+pub(crate) fn parse_fetch_request(body: &Map) -> StateResult<Option<FetchRequestArgs<'_>>> {
+    let mode =
+        field(body, "mode").map_or(Ok("fetch"), |value| value.as_str().ok_or("invalid mode"))?;
+    if mode != "fetch" {
+        return Ok(None);
+    }
+    let partition_id = text(body, "partition_id")?;
+    let fields = strings(body, "data_fields")?;
+    let task_name = text(body, "task_name")?;
+    let batch_size = field(body, "batch_size")
+        .and_then(Value::as_u64)
+        .and_then(|count| usize::try_from(count).ok())
+        .ok_or_else(|| "batch_size must be a nonnegative integer".to_owned())?;
+    let sampling_config = match field(body, "sampling_config") {
+        None | Some(Value::Nil) => None,
+        Some(Value::Map(entries)) => Some(entries.as_slice()),
+        Some(_) => return Err("sampling_config must be a map".into()),
+    };
+    Ok(Some(FetchRequestArgs {
+        partition_id,
+        fields,
+        task_name,
+        batch_size,
+        sampling_config,
+    }))
 }
 
 fn group_partition_indexes<'a>(

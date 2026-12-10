@@ -49,7 +49,7 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
 
     Requires:
     - ``custom_meta`` for each sample must contain ``{"total_lengths": <int>}``.
-    - The controller must pass ``partition=<DataPartitionStatus>`` in kwargs
+    - The controller must pass ``partition=<PartitionMetaView>`` in kwargs
       when calling the sampler.
     - ``batch_size`` passed in is the **per-DP** batch size; the sampler
       internally multiplies by ``dp_size`` to get the global batch size for
@@ -81,7 +81,7 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
             task_name: Task identifier.
             partition_id: Partition identifier.
             **kwargs: Must include ``dp_rank``, ``batch_index``, and
-                ``partition`` (the ``DataPartitionStatus`` object from the
+                ``partition`` (a read-only ``PartitionMetaView`` from the
                 controller).
 
         Returns:

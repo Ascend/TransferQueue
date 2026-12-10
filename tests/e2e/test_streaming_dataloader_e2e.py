@@ -15,7 +15,6 @@
 
 """StreamingDataLoader integration with real metadata sampling and storage."""
 
-import os
 from itertools import islice
 
 import pytest
@@ -32,8 +31,6 @@ from transfer_queue.dataloader.streaming_dataset import StreamingDataset, defaul
 @pytest.fixture(scope="module")
 def tq_system():
     """Run the rank-aware loader against two SimpleStorage units."""
-    if os.environ.get("TQ_CONTROLLER_BACKEND") == "rust":
-        pytest.skip("RankAwareSampler requires the Python controller")
     owns_ray = not ray.is_initialized()
     if owns_ray:
         ray.init(num_cpus=4, include_dashboard=False, log_to_driver=False)

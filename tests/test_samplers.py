@@ -673,8 +673,8 @@ class TestSeqlenBalancedSampler:
         def __init__(self, custom_meta: dict[int, dict]):
             self._custom_meta = custom_meta
 
-        def get_custom_meta(self, global_indices: list[int]) -> dict[int, dict]:
-            return {idx: self._custom_meta.get(idx, {}) for idx in global_indices}
+        def get_custom_meta(self, global_indexes: list[int]) -> dict[int, dict]:
+            return {idx: self._custom_meta.get(idx, {}) for idx in global_indexes}
 
     # ---- Initialization tests ----
 

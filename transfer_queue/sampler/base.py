@@ -59,7 +59,14 @@ class BaseSampler(ABC):
             consumed in the corresponding task.
             batch_size: Number of samples to select
             *args: Additional positional arguments for specific sampler implementations
-            **kwargs: Additional keyword arguments for specific sampler implementations
+            **kwargs: Additional keyword arguments for specific sampler implementations.
+                When invoked by the controller, ``partition_id``, ``task_name``, and
+                ``partition`` (a read-only ``PartitionMetaView`` exposing ``partition_id``,
+                ``get_custom_meta``, ``get_keys``, ``get_field_names``, and
+                ``get_field_schema``) are provided automatically alongside any caller
+                ``sampling_config`` entries. Returned metadata (including nested containers
+                inside ``get_custom_meta``) must be treated as read-only and not mutated in
+                place.
 
         Returns:
             List of sampled global indices of length batch_size

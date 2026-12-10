@@ -45,7 +45,7 @@ def test_data_partition_status():
 
     # Test dynamic expansion through update_production_status
     success = partition.update_production_status(
-        global_indices=[0, 1, 2],
+        global_indexes=[0, 1, 2],
         field_schema={
             "input_ids": {"dtype": "torch.int32", "shape": (512,), "is_nested": False, "is_non_tensor": False},
             "attention_mask": {"dtype": "torch.bool", "shape": (512,), "is_nested": False, "is_non_tensor": False},
@@ -203,7 +203,7 @@ def test_dynamic_expansion_scenarios():
 
     # Scenario 1: Adding samples with large gaps
     partition.update_production_status(
-        global_indices=[0, 5, 10],
+        global_indexes=[0, 5, 10],
         field_schema={
             "field_1": {"dtype": "torch.bool", "shape": (32,)},
         },
@@ -475,7 +475,7 @@ def test_custom_meta_in_data_partition_status():
     partition = DataPartitionStatus(partition_id="custom_meta_test")
 
     # First, set up production status
-    global_indices = [0, 1, 2]
+    global_indexes = [0, 1, 2]
     field_schema = {
         "input_ids": {"dtype": "torch.int32", "shape": (512,)},
         "attention_mask": {"dtype": "torch.bool", "shape": (512,)},
@@ -489,7 +489,7 @@ def test_custom_meta_in_data_partition_status():
     }
 
     success = partition.update_production_status(
-        global_indices=global_indices,
+        global_indexes=global_indexes,
         field_schema=field_schema,
         custom_backend_meta=custom_backend_meta,
     )
@@ -568,7 +568,7 @@ def test_get_production_status_for_fields():
     partition = DataPartitionStatus(partition_id="production_status_test")
     partition.register_pre_allocated_indexes([2, 7, 1000])
     assert partition.update_production_status(
-        global_indices=[2, 7],
+        global_indexes=[2, 7],
         field_schema={
             "field_b": {"dtype": "torch.bool", "shape": (32,)},
             "field_a": {"dtype": "torch.int64", "shape": (32,)},
@@ -608,12 +608,12 @@ def test_get_consumption_status_parameter():
 
     # Add some data
     partition.update_production_status(
-        global_indices=[0, 1, 2, 3, 9],
+        global_indexes=[0, 1, 2, 3, 9],
         field_schema={"field_a": {"dtype": "torch.int64", "shape": (32,)}},
     )
 
     partition_another.update_production_status(
-        global_indices=[5, 6, 7],
+        global_indexes=[5, 6, 7],
         field_schema={"field_a": {"dtype": "torch.int64", "shape": (32,)}},
     )
 
@@ -765,7 +765,7 @@ def test_pre_allocated_indexes_in_scan_data_status():
 
     # Now produce some samples (0, 2, 4)
     partition.update_production_status(
-        global_indices=[0, 2, 4],
+        global_indexes=[0, 2, 4],
         field_schema={"input_ids": {"dtype": "torch.int32", "shape": (32,)}},
     )
 
@@ -801,7 +801,7 @@ def test_pre_allocated_indexes_mixed_with_dynamic():
     # Simulate adding more samples (indexes 5, 6, 7)
     # This would happen when producer calls update_production_status
     partition.update_production_status(
-        global_indices=[5, 6, 7],
+        global_indexes=[5, 6, 7],
         field_schema={"input_ids": {"dtype": "torch.int32", "shape": (32,)}},
     )
 
@@ -908,7 +908,7 @@ class TestDataPartitionStatusCustomMeta:
 
         # Set production status and custom_meta
         partition.update_production_status(
-            global_indices=[0, 1],
+            global_indexes=[0, 1],
             field_schema={"input_ids": {"dtype": "torch.int32", "shape": (512,)}},
         )
         partition.set_custom_meta({0: {"score": 0.9}, 1: {"score": 0.8}})
@@ -1186,7 +1186,7 @@ class TestFieldMetaIntegration:
 
         # Set up some data using update_production_status (which properly initializes global_indexes)
         partition.update_production_status(
-            global_indices=[0, 1, 2, 3, 4],
+            global_indexes=[0, 1, 2, 3, 4],
             field_schema={
                 "field_a": {"dtype": "torch.int32", "shape": (16,)},
                 "field_b": {"dtype": "torch.float32", "shape": (32,)},
@@ -1210,7 +1210,7 @@ class TestFieldMetaIntegration:
         partition = self._make_partition()
 
         assert partition.update_production_status(
-            global_indices=[0, 1, 2],
+            global_indexes=[0, 1, 2],
             field_schema={
                 "field_a": {"dtype": "torch.int32", "shape": (16,)},
                 "field_b": {
@@ -1243,11 +1243,11 @@ class TestFieldMetaIntegration:
 
         # Create nested field with different shapes using update_production_status
         partition.update_production_status(
-            global_indices=[0, 1],
+            global_indexes=[0, 1],
             field_schema={"nested_field": {"dtype": "torch.float32", "shape": (256,)}},
         )
         partition.update_production_status(
-            global_indices=[2],
+            global_indexes=[2],
             field_schema={"nested_field": {"dtype": "torch.float32", "shape": (128,)}},
         )
 
@@ -1351,7 +1351,7 @@ class TestFieldMetaIntegration:
 
         # Use update_production_status (which internally calls _update_field_metadata)
         partition.update_production_status(
-            global_indices=[0, 1, 2],
+            global_indexes=[0, 1, 2],
             field_schema={
                 "input_ids": {"dtype": "torch.int32", "shape": (512,), "is_nested": False, "is_non_tensor": False},
                 "attention_mask": {"dtype": "torch.bool", "shape": (512,), "is_nested": False, "is_non_tensor": False},
@@ -1370,7 +1370,7 @@ class TestFieldMetaIntegration:
 
         # Add data
         partition.update_production_status(
-            global_indices=[0, 1, 2, 3, 4],
+            global_indexes=[0, 1, 2, 3, 4],
             field_schema={"field_a": {"dtype": "torch.int32", "shape": (16,)}},
         )
 
@@ -1384,7 +1384,7 @@ class TestFieldMetaIntegration:
 
         # Create a regular field
         partition.update_production_status(
-            global_indices=[0, 1, 2],
+            global_indexes=[0, 1, 2],
             field_schema={"regular_field": {"dtype": "torch.float32", "shape": (512,), "is_nested": False}},
         )
 
@@ -1405,7 +1405,7 @@ class TestFieldMetaIntegration:
 
         # Create nested field
         partition.update_production_status(
-            global_indices=[0, 1],
+            global_indexes=[0, 1],
             field_schema={
                 "nested_field": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,), 1: (5,)}}
             },
@@ -1423,7 +1423,7 @@ class TestFieldMetaIntegration:
 
         # Create nested field
         partition.update_production_status(
-            global_indices=[0, 1, 2],
+            global_indexes=[0, 1, 2],
             field_schema={
                 "nested_field": {
                     "dtype": "torch.float32",
@@ -1445,7 +1445,7 @@ class TestFieldMetaIntegration:
 
         # Create nested field with only one sample
         partition.update_production_status(
-            global_indices=[0],
+            global_indexes=[0],
             field_schema={
                 "nested_field": {"dtype": "torch.float32", "is_nested": True, "per_sample_shapes": {0: (3,)}}
             },
