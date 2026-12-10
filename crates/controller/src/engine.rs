@@ -28,6 +28,7 @@ pub struct ControllerEngine {
     ports: (u16, u16),
     state: Arc<Mutex<ControllerState>>,
     sampler: Arc<SamplerSlot>,
+    metrics_enabled: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<()>>>,
 }
@@ -46,6 +47,8 @@ impl ControllerEngine {
         let worker_state = Arc::clone(&state);
         let sampler: Arc<SamplerSlot> = Arc::new(RwLock::new(None));
         let worker_sampler = Arc::clone(&sampler);
+        let metrics_enabled = Arc::new(AtomicBool::new(false));
+        let worker_metrics = Arc::clone(&metrics_enabled);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
         let (ready, started) = mpsc::sync_channel(1);
@@ -59,6 +62,7 @@ impl ControllerEngine {
                     &controller_id,
                     &worker_state,
                     &worker_sampler,
+                    &worker_metrics,
                 )
             })?;
         let Ok(ports) = started.recv() else {
@@ -69,6 +73,7 @@ impl ControllerEngine {
             ports,
             state,
             sampler,
+            metrics_enabled,
             stopping,
             worker: Some(worker),
         })
@@ -132,9 +137,11 @@ impl ControllerEngine {
     }
 
     pub fn clear_partition(&self, name: &str) -> Result<()> {
-        let removed = self.state_guard()?.clear_partition(name);
-        if removed && let Some(sampler) = active_sampler(&self.sampler) {
-            sampler.clear_cache(name).map_err(io::Error::other)?;
+        if self.state_guard()?.has_partition(name) {
+            if let Some(sampler) = active_sampler(&self.sampler) {
+                sampler.clear_cache(name).map_err(io::Error::other)?;
+            }
+            self.state_guard()?.clear_partition(name);
         }
         Ok(())
     }
@@ -174,6 +181,7 @@ impl ControllerEngine {
 
     pub fn enable_metrics(&self, buckets: Vec<f64>) -> Result<()> {
         self.state_guard()?.enable_metrics(buckets);
+        self.metrics_enabled.store(true, Ordering::Relaxed);
         Ok(())
     }
 

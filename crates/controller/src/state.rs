@@ -1005,8 +1005,8 @@ impl ControllerState {
             .get_or_insert_with(|| metrics::Metrics::new(buckets));
     }
 
-    pub(crate) fn metrics_enabled(&self) -> bool {
-        self.metrics.is_some()
+    pub(crate) fn has_partition(&self, name: &str) -> bool {
+        self.partitions.contains_key(name)
     }
 
     pub(crate) fn record_metric(
