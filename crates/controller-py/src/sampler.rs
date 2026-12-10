@@ -248,24 +248,24 @@ fn extract_sample_outcome(result: &Bound<'_, PyAny>) -> PyResult<SampleOutcome> 
             "sampler.sample() must return a (sampled_indexes, consumed_indexes) pair",
         )
     })?;
-    let Some(first) = iter.next() else {
+    let Some(first) = iter.next().transpose()? else {
         return Err(PyValueError::new_err(
             "sampler.sample() must return 2 items, got 0",
         ));
     };
-    let Some(second) = iter.next() else {
+    let Some(second) = iter.next().transpose()? else {
         return Err(PyValueError::new_err(
             "sampler.sample() must return 2 items, got 1",
         ));
     };
-    if iter.next().is_some() {
+    if iter.next().transpose()?.is_some() {
         return Err(PyValueError::new_err(
             "sampler.sample() must return 2 items, got more than 2",
         ));
     }
     Ok(SampleOutcome {
-        sampled: extract_index_vec(&first?)?,
-        consumed: extract_index_vec(&second?)?,
+        sampled: extract_index_vec(&first)?,
+        consumed: extract_index_vec(&second)?,
     })
 }
 

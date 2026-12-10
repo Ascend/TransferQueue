@@ -1493,36 +1493,31 @@ class TransferQueueController:
             # (production status is ready) and not yet consumed
             ready_for_consume_indexes = self.scan_data_status(partition_id, data_fields, task_name)
 
-            if type(self.sampler) is SequentialSampler and batch_size >= 0:
-                if len(ready_for_consume_indexes) < batch_size or batch_size == 0:
-                    logger.debug(
-                        f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
-                        f"samples with fields {data_fields} in partition {partition_id}, but only have "
-                        f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
-                    )
+            is_default_fifo = type(self.sampler) is SequentialSampler and batch_size >= 0
+            if len(ready_for_consume_indexes) < batch_size and (
+                is_default_fifo or not self.sampler.has_cached_result(partition_id, task_name, sampling_config)
+            ):
+                logger.debug(
+                    f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
+                    f"samples with fields {data_fields} in partition {partition_id}, but only have "
+                    f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
+                )
+                return BatchMeta.empty()
+
+            partition = self._get_partition(partition_id)
+            if is_default_fifo:
+                if batch_size == 0:
                     return BatchMeta.empty()
                 batch_global_indexes = ready_for_consume_indexes[:batch_size]
-                partition = self._get_partition(partition_id)
                 if partition is None:
                     raise ValueError(f"Partition {partition_id} not found")
                 partition.mark_consumed(task_name, batch_global_indexes)
             else:
-                if len(ready_for_consume_indexes) < batch_size:
-                    # Return cached result if available
-                    if not self.sampler.has_cached_result(partition_id, task_name, sampling_config):
-                        logger.debug(
-                            f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
-                            f"samples with fields {data_fields} in partition {partition_id}, but only have "
-                            f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
-                        )
-                        return BatchMeta.empty()
-
                 sampler_kwargs: dict[str, Any] = dict(kwargs)
                 if sampling_config:
                     sampler_kwargs.update(sampling_config)
                 sampler_kwargs["partition_id"] = partition_id
                 sampler_kwargs["task_name"] = task_name
-                partition = self._get_partition(partition_id)
                 sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
 
                 batch_global_indexes, consumed_indexes = self.sampler(
@@ -1547,15 +1542,13 @@ class TransferQueueController:
 
                 if partition is None:
                     raise ValueError(f"Partition {partition_id} not found")
-                ready_set = set(ready_for_consume_indexes)
                 active_indexes = partition.global_indexes
-                extra_sampled = [idx for idx in batch_global_indexes if idx not in ready_set]
-                for idx in (*extra_sampled, *(idx for idx in consumed_indexes if idx not in ready_set)):
+                for idx in (*batch_global_indexes, *consumed_indexes):
                     if idx < 0 or idx not in active_indexes:
                         raise ValueError(
                             f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
                         )
-                if extra_sampled and data_fields:
+                if data_fields:
                     cols: list[int] = []
                     for field_name in data_fields:
                         col = partition.field_name_mapping.get(field_name)
@@ -1567,9 +1560,9 @@ class TransferQueueController:
                         cols.append(col)
                     if partition.production_status is None:
                         raise ValueError(f"Partition {partition_id} has no production status")
-                    ready_matrix = partition.production_status[extra_sampled][:, cols] == 1
+                    ready_matrix = partition.production_status[batch_global_indexes][:, cols] == 1
                     if not bool(ready_matrix.all()):
-                        for row_pos, idx in enumerate(extra_sampled):
+                        for row_pos, idx in enumerate(batch_global_indexes):
                             for col_pos, field_name in enumerate(data_fields):
                                 if not bool(ready_matrix[row_pos, col_pos]):
                                     raise ValueError(
