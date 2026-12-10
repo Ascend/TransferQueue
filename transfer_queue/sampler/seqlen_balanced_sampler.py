@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import heapq
 import logging
 import os
@@ -63,6 +64,9 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
         self.dp_size = dp_size
         # Cache: (partition_id, task_name, batch_index) -> list[list[int]]
         self._balanced_cache: dict[tuple, list[list[int]]] = {}
+        # Hold samples assigned to slower DP ranks until they fetch them, keeping per-rank
+        # consumption progress accurate while preventing faster ranks from re-sampling them.
+        self._reserved: dict[tuple[str, str], set[int]] = {}
 
     def sample(
         self,
@@ -92,23 +96,32 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
         partition = kwargs.get("partition", None)
 
         cache_key = (partition_id, task_name, batch_index)
+        res_key = (partition_id, task_name)
 
         if cache_key in self._balanced_cache:
             # Return cached assignment for this dp_rank
             partitions = self._balanced_cache[cache_key]
-            if dp_rank < len(partitions):
+            if 0 <= dp_rank < len(partitions):
                 sampled = partitions[dp_rank]
             else:
                 sampled = []
+            if sampled:
+                reserved = self._reserved.get(res_key)
+                if reserved is not None:
+                    reserved.difference_update(sampled)
+                    if not reserved:
+                        del self._reserved[res_key]
             return sampled, sampled.copy()
 
         # --- First call: do global sampling + balancing ---
 
-        # Step 1: Use GRPO logic to select complete groups for the full
-        # global batch (batch_size * dp_size).
+        # Step 1: Exclude indices already reserved for other DP ranks in earlier batches,
+        # then use GRPO logic to select complete groups for the full global batch.
+        reserved = self._reserved.get(res_key)
+        candidate_indexes = [idx for idx in ready_indexes if idx not in reserved] if reserved else ready_indexes
         global_batch_size = batch_size * self.dp_size
         grpo_sampled, grpo_consumed = super().sample(
-            ready_indexes,
+            candidate_indexes,
             global_batch_size,
             task_name=task_name,
             partition_id=partition_id,
@@ -182,8 +195,12 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
             rank_sampled = partitions[rank_i] if rank_i < len(partitions) else []
             states[rank_i][batch_index] = (rank_sampled, rank_sampled.copy())
 
+        other_reserved = [idx for rank_i, part in enumerate(partitions) if rank_i != dp_rank for idx in part]
+        if other_reserved:
+            self._reserved.setdefault(res_key, set()).update(other_reserved)
+
         # Return this dp_rank's portion
-        sampled = partitions[dp_rank] if dp_rank < len(partitions) else []
+        sampled = partitions[dp_rank] if 0 <= dp_rank < len(partitions) else []
         # All samples are consumed (without replacement)
         return sampled, sampled.copy()
 
@@ -193,17 +210,22 @@ class SeqlenBalancedSampler(GRPOGroupNSampler):
         keys_to_remove = [k for k in self._balanced_cache if k[0] == partition_id]
         for k in keys_to_remove:
             del self._balanced_cache[k]
+        reserved_to_remove = [k for k in self._reserved if k[0] == partition_id]
+        for k in reserved_to_remove:
+            del self._reserved[k]
 
     def save_checkpoint(self) -> dict:
-        """Return sampler state including the balanced cache."""
-        state = super().save_checkpoint()
-        state["_balanced_cache"] = self._balanced_cache
+        """Return sampler state including the balanced cache and pending rank reservations."""
+        state = copy.deepcopy(super().save_checkpoint())
+        state["_balanced_cache"] = {k: [list(p) for p in v] for k, v in self._balanced_cache.items()}
+        state["_reserved"] = {k: set(v) for k, v in self._reserved.items()}
         return state
 
     def load_checkpoint(self, state: dict) -> None:
-        """Restore sampler state including the balanced cache."""
-        super().load_checkpoint(state)
-        self._balanced_cache = state["_balanced_cache"]
+        """Restore sampler state including the balanced cache and pending rank reservations."""
+        super().load_checkpoint({"_states": copy.deepcopy(state["_states"])})
+        self._balanced_cache = {k: [list(p) for p in v] for k, v in state["_balanced_cache"].items()}
+        self._reserved = {k: set(v) for k, v in state.get("_reserved", {}).items()}
 
 
 # Copied from https://github.com/volcengine/verl/blob/468adf22c43b744348051fccd7a5d830c6c3c36a/verl/utils/seqlen_balancing.py
