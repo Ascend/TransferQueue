@@ -507,7 +507,7 @@ class DataPartitionStatus:
     # ==================== Production Status Interface ====================
     def update_production_status(
         self,
-        global_indices: list[int],
+        global_indexes: list[int],
         field_schema: dict[str, dict[str, Any]],
         custom_backend_meta: dict[int, dict[str, Any]] | None = None,
         ready: bool = True,
@@ -517,7 +517,7 @@ class DataPartitionStatus:
         Handles dynamic expansion of both samples and fields.
 
         Args:
-            global_indices: List of sample indices to update
+            global_indexes: List of sample indices to update
             field_schema: Columnar field schema {field_name: {dtype, shape, is_nested, ...}}
             custom_backend_meta: Optional per-sample per-field
                 custom metadata provided by storage backend
@@ -543,7 +543,7 @@ class DataPartitionStatus:
             field_names = list(field_schema.keys())
 
             # Determine required capacity
-            max_sample_idx = max(global_indices) if global_indices else -1
+            max_sample_idx = max(global_indexes) if global_indexes else -1
             required_samples = max_sample_idx + 1
 
             # Ensure we have enough rows
@@ -560,20 +560,20 @@ class DataPartitionStatus:
                 self.ensure_fields_capacity(required_fields)
 
             # Update production status
-            if self.production_status is not None and global_indices and field_names:
+            if self.production_status is not None and global_indexes and field_names:
                 field_indices = [self.field_name_mapping.get(f) for f in field_names]
-                self.production_status[torch.tensor(global_indices)[:, None], torch.tensor(field_indices)] = int(ready)
+                self.production_status[torch.tensor(global_indexes)[:, None], torch.tensor(field_indices)] = int(ready)
 
             # Update field metadata
-            self._update_field_metadata(global_indices, field_schema, custom_backend_meta)
+            self._update_field_metadata(global_indexes, field_schema, custom_backend_meta)
 
             # Save these global_indexes and promote any pre-allocated slots now holding data.
-            self.global_indexes.update(global_indices)
+            self.global_indexes.update(global_indexes)
             if self.pre_allocated_global_indexes:
-                self.pre_allocated_global_indexes.difference_update(global_indices)
+                self.pre_allocated_global_indexes.difference_update(global_indexes)
 
             # A written value replaces the link it lands on; KV puts refuse linked fields up front.
-            self._drop_links(global_indices, field_names)
+            self._drop_links(global_indexes, field_names)
 
             return True
 
@@ -644,24 +644,24 @@ class DataPartitionStatus:
             self.consumption_status[task_name] = status
         return status
 
-    def mark_consumed(self, task_name: str, global_indices: list[int]):
+    def mark_consumed(self, task_name: str, global_indexes: list[int]):
         """
         Mark specific samples as consumed by a task.
 
         Args:
             task_name: Name of the consumer task
-            global_indices: List of sample indices to mark as consumed
+            global_indexes: List of sample indices to mark as consumed
 
         """
         try:
             consumption_status = self._get_consumption_tensor(task_name)
 
-            if consumption_status.numel() > 0 and global_indices:
-                consumption_status[global_indices] = 1
+            if consumption_status.numel() > 0 and global_indexes:
+                consumption_status[global_indexes] = 1
         except Exception as e:
             logger.error(
                 f"Error marking samples consumed for partition {self.partition_id}, task {task_name}: {e}. "
-                f"Target global_indices {global_indices}, but current consumption_status has "
+                f"Target global_indexes {global_indexes}, but current consumption_status has "
                 f"shape {consumption_status.shape}"
             )
 
@@ -801,7 +801,7 @@ class DataPartitionStatus:
         return {f: self.field_metadata[f].to_batch_schema(gi) for f in field_names if f in self.field_metadata}
 
     def get_field_custom_backend_meta(
-        self, global_indices: list[int], field_names: list[str]
+        self, global_indexes: list[int], field_names: list[str]
     ) -> dict[int, dict[str, Any]]:
         """
         Get custom_backend_meta for multiple samples and fields.
@@ -810,7 +810,7 @@ class DataPartitionStatus:
         The returned dictionary maps global_index to a dictionary of field_name to metadata.
 
         Args:
-            global_indices: List of global sample indices to retrieve metadata for
+            global_indexes: List of global sample indices to retrieve metadata for
             field_names: List of field names to filter by. Only metadata for these
                         fields will be included in the result.
 
@@ -826,18 +826,18 @@ class DataPartitionStatus:
         wanted = set(field_names)
         return {
             idx: {f: v for f, v in self.field_custom_backend_meta[idx].items() if f in wanted}
-            for idx in global_indices
+            for idx in global_indexes
             if idx in self.field_custom_backend_meta
         }
 
-    def get_custom_meta(self, global_indices: list[int]) -> dict[int, dict]:
+    def get_custom_meta(self, global_indexes: list[int]) -> dict[int, dict]:
         """
         Get custom_meta for multiple samples.
 
         This method retrieves user-defined per-sample metadata.
 
         Args:
-            global_indices: List of global sample indices to retrieve metadata for
+            global_indexes: List of global sample indices to retrieve metadata for
 
         Returns:
             Dictionary mapping global_index to custom metadata dict.
@@ -847,7 +847,7 @@ class DataPartitionStatus:
             >>> partition.get_custom_meta([0, 2])
             {0: {'score': 0.9}, 2: {'label': 'positive'}}
         """
-        return {idx: self.custom_meta[idx] for idx in global_indices if idx in self.custom_meta}
+        return {idx: self.custom_meta[idx] for idx in global_indexes if idx in self.custom_meta}
 
     def set_custom_meta(self, custom_meta: dict[int, dict]) -> None:
         """
@@ -1493,68 +1493,93 @@ class TransferQueueController:
             # (production status is ready) and not yet consumed
             ready_for_consume_indexes = self.scan_data_status(partition_id, data_fields, task_name)
 
-            if len(ready_for_consume_indexes) < batch_size:
-                # Return cached result if available
-                if not self.sampler.has_cached_result(partition_id, task_name, sampling_config):
+            if type(self.sampler) is SequentialSampler and batch_size >= 0:
+                if len(ready_for_consume_indexes) < batch_size or batch_size == 0:
                     logger.debug(
                         f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
                         f"samples with fields {data_fields} in partition {partition_id}, but only have "
                         f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
                     )
                     return BatchMeta.empty()
-
-            sampler_kwargs: dict[str, Any] = dict(kwargs)
-            if sampling_config:
-                sampler_kwargs.update(sampling_config)
-            sampler_kwargs["partition_id"] = partition_id
-            sampler_kwargs["task_name"] = task_name
-            partition = self._get_partition(partition_id)
-            sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
-
-            batch_global_indexes, consumed_indexes = self.sampler(
-                ready_for_consume_indexes,
-                batch_size,
-                **sampler_kwargs,
-            )
-            batch_global_indexes = [int(idx) for idx in batch_global_indexes]
-            consumed_indexes = [int(idx) for idx in consumed_indexes]
-
-            # Check if we got valid results from the sampler.
-            # Some samplers (e.g. SeqlenBalancedSampler) may return variable-size
-            # batches per DP rank, so we only check for empty results.
-            if len(batch_global_indexes) == 0:
-                logger.debug(
-                    f"Sampler returned no samples. Please check the sampler logic. "
-                    f"Expected: {batch_size}, before sampling: {len(ready_for_consume_indexes)}, "
-                    f"after sampling: {len(batch_global_indexes)}"
-                )
-
-                return BatchMeta.empty()
-
-            if partition is None:
-                raise ValueError(f"Partition {partition_id} not found")
-            active_indexes = partition.global_indexes
-            for idx in (*batch_global_indexes, *consumed_indexes):
-                if idx < 0 or idx not in active_indexes:
-                    raise ValueError(
-                        f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
-                    )
-            for field_name in data_fields:
-                col = partition.field_name_mapping.get(field_name)
-                if col is None:
-                    raise ValueError(
-                        f"sampler returned samples for unproduced field {field_name!r} in partition {partition_id}"
-                    )
-                for idx in batch_global_indexes:
-                    if partition.production_status is None or int(partition.production_status[idx, col]) != 1:
-                        raise ValueError(
-                            f"sampler returned unready global_index {idx} "
-                            f"(missing field {field_name!r}) in partition {partition_id}"
+                batch_global_indexes = ready_for_consume_indexes[:batch_size]
+                partition = self._get_partition(partition_id)
+                if partition is None:
+                    raise ValueError(f"Partition {partition_id} not found")
+                partition.mark_consumed(task_name, batch_global_indexes)
+            else:
+                if len(ready_for_consume_indexes) < batch_size:
+                    # Return cached result if available
+                    if not self.sampler.has_cached_result(partition_id, task_name, sampling_config):
+                        logger.debug(
+                            f"[{self.controller_id}]: Insufficient data for task {task_name}. Required: {batch_size} "
+                            f"samples with fields {data_fields} in partition {partition_id}, but only have "
+                            f"{len(ready_for_consume_indexes)} samples meeting the criteria. "
                         )
+                        return BatchMeta.empty()
 
-            # Mark samples as consumed if in fetch mode
-            if consumed_indexes:
-                partition.mark_consumed(task_name, consumed_indexes)
+                sampler_kwargs: dict[str, Any] = dict(kwargs)
+                if sampling_config:
+                    sampler_kwargs.update(sampling_config)
+                sampler_kwargs["partition_id"] = partition_id
+                sampler_kwargs["task_name"] = task_name
+                partition = self._get_partition(partition_id)
+                sampler_kwargs["partition"] = PartitionMetaView(partition_id, partition)
+
+                batch_global_indexes, consumed_indexes = self.sampler(
+                    ready_for_consume_indexes,
+                    batch_size,
+                    **sampler_kwargs,
+                )
+                batch_global_indexes = [int(idx) for idx in batch_global_indexes]
+                consumed_indexes = [int(idx) for idx in consumed_indexes]
+
+                # Check if we got valid results from the sampler.
+                # Some samplers (e.g. SeqlenBalancedSampler) may return variable-size
+                # batches per DP rank, so we only check for empty results.
+                if len(batch_global_indexes) == 0:
+                    logger.debug(
+                        f"Sampler returned no samples. Please check the sampler logic. "
+                        f"Expected: {batch_size}, before sampling: {len(ready_for_consume_indexes)}, "
+                        f"after sampling: {len(batch_global_indexes)}"
+                    )
+
+                    return BatchMeta.empty()
+
+                if partition is None:
+                    raise ValueError(f"Partition {partition_id} not found")
+                ready_set = set(ready_for_consume_indexes)
+                active_indexes = partition.global_indexes
+                extra_sampled = [idx for idx in batch_global_indexes if idx not in ready_set]
+                for idx in (*extra_sampled, *(idx for idx in consumed_indexes if idx not in ready_set)):
+                    if idx < 0 or idx not in active_indexes:
+                        raise ValueError(
+                            f"sampler returned unknown or inactive global_index {idx} in partition {partition_id}"
+                        )
+                if extra_sampled and data_fields:
+                    cols: list[int] = []
+                    for field_name in data_fields:
+                        col = partition.field_name_mapping.get(field_name)
+                        if col is None:
+                            raise ValueError(
+                                f"sampler returned samples for unproduced field {field_name!r} "
+                                f"in partition {partition_id}"
+                            )
+                        cols.append(col)
+                    if partition.production_status is None:
+                        raise ValueError(f"Partition {partition_id} has no production status")
+                    ready_matrix = partition.production_status[extra_sampled][:, cols] == 1
+                    if not bool(ready_matrix.all()):
+                        for row_pos, idx in enumerate(extra_sampled):
+                            for col_pos, field_name in enumerate(data_fields):
+                                if not bool(ready_matrix[row_pos, col_pos]):
+                                    raise ValueError(
+                                        f"sampler returned unready global_index {idx} "
+                                        f"(missing field {field_name!r}) in partition {partition_id}"
+                                    )
+
+                # Mark samples as consumed if in fetch mode
+                if consumed_indexes:
+                    partition.mark_consumed(task_name, consumed_indexes)
 
         elif mode == "force_fetch":
             batch_global_indexes = self.index_manager.get_indexes_for_partition(partition_id)

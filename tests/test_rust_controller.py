@@ -230,8 +230,8 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
             schema = partition.get_field_schema(["tokens"], ready_indexes)
             assert schema["tokens"]["is_nested"] is True
             assert len(schema["tokens"]["per_sample_shapes"]) == len(ready_indexes)
-            keys = partition.get_keys(ready_indexes)
-            tags = partition.get_custom_meta(ready_indexes)
+            keys = partition.get_keys(global_indexes=ready_indexes)
+            tags = partition.get_custom_meta(global_indexes=ready_indexes)
             assert keys.items() <= partition.get_keys().items()
             assert tags.items() <= partition.get_custom_meta().items()
             assert not hasattr(partition, "production_status")

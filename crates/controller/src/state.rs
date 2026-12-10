@@ -360,43 +360,24 @@ impl PartitionState {
     }
 
     fn fetch(&mut self, fields: &[&str], task: &str, count: usize) -> Vec<LocalRow> {
-        let Some(ready) = fields
-            .iter()
-            .map(|name| self.fields.get(*name).map(|field| &field.ready))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(ready) = field_ready_bitmaps(&self.fields, fields) else {
             return Vec::new();
         };
         let consumed = self.consumed.entry(task.to_owned()).or_default();
         if count == 0 || count > self.indexes.len() {
             return Vec::new();
         }
-        let mut cursor = self.consumed_cursor.get(task).copied().unwrap_or(0);
-        while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-            cursor += 1;
-        }
-        let start_word = cursor;
+        let cursor = advance_cursor(
+            consumed,
+            self.consumed_cursor.get(task).copied().unwrap_or(0),
+            self.active.0.len(),
+        );
 
         let rows = if self.seq_sorted {
             // Fast path: active rows are strictly ordered by insertion sequence, so scanning from
-            // `start_word` can stop immediately once `count` ready samples are collected.
+            // `cursor` can stop immediately once `count` ready samples are collected.
             let mut selected = Vec::with_capacity(count);
-            for word in start_word..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    selected.push(word * 64 + candidates.trailing_zeros() as usize);
-                    if selected.len() == count {
-                        break;
-                    }
-                    candidates &= candidates - 1;
-                }
-                if selected.len() == count {
-                    break;
-                }
-            }
+            selected.extend(ready_rows(&self.active, consumed, &ready, cursor).take(count));
             if selected.len() < count {
                 self.consumed_cursor.insert(task.to_owned(), cursor);
                 return Vec::new();
@@ -407,24 +388,16 @@ impl PartitionState {
             // sequence numbers in a bounded max-heap instead of materializing all ready candidates.
             let mut total_candidates = 0usize;
             let mut smallest = BinaryHeap::with_capacity(count + 1);
-            for word in start_word..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    let row = word * 64 + candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
-                    total_candidates += 1;
-                    let seq = self.seqs[row];
-                    if smallest.len() < count {
-                        smallest.push((seq, row));
-                    } else if let Some(&(max_seq, _)) = smallest.peek()
-                        && seq < max_seq
-                    {
-                        smallest.pop();
-                        smallest.push((seq, row));
-                    }
+            for row in ready_rows(&self.active, consumed, &ready, cursor) {
+                total_candidates += 1;
+                let seq = self.seqs[row];
+                if smallest.len() < count {
+                    smallest.push((seq, row));
+                } else if let Some(&(max_seq, _)) = smallest.peek()
+                    && seq < max_seq
+                {
+                    smallest.pop();
+                    smallest.push((seq, row));
                 }
             }
             if total_candidates < count {
@@ -441,55 +414,30 @@ impl PartitionState {
         for &row in &rows {
             consumed.set(row, true);
         }
-        while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-            cursor += 1;
-        }
-        self.consumed_cursor.insert(task.to_owned(), cursor);
+        let next_cursor = advance_cursor(consumed, cursor, self.active.0.len());
+        self.consumed_cursor.insert(task.to_owned(), next_cursor);
         rows
     }
 
     fn ready_global_indexes(&mut self, fields: &[&str], task: &str) -> Vec<GlobalIndex> {
-        let Some(ready) = fields
-            .iter()
-            .map(|name| self.fields.get(*name).map(|field| &field.ready))
-            .collect::<Option<Vec<_>>>()
-        else {
+        let Some(ready) = field_ready_bitmaps(&self.fields, fields) else {
             return Vec::new();
         };
         let consumed = self.consumed.entry(task.to_owned()).or_default();
-        let mut cursor = self.consumed_cursor.get(task).copied().unwrap_or(0);
-        while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-            cursor += 1;
-        }
+        let cursor = advance_cursor(
+            consumed,
+            self.consumed_cursor.get(task).copied().unwrap_or(0),
+            self.active.0.len(),
+        );
         self.consumed_cursor.insert(task.to_owned(), cursor);
 
+        let iter = ready_rows(&self.active, consumed, &ready, cursor);
         if self.seq_sorted {
-            let mut ready_indexes = Vec::new();
-            for word in cursor..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    let row = word * 64 + candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
-                    ready_indexes.push(self.indexes[row]);
-                }
-            }
-            ready_indexes
+            iter.map(|row| self.indexes[row]).collect()
         } else {
-            let mut ordered = Vec::new();
-            for word in cursor..self.active.0.len() {
-                let mut candidates = self.active.word(word) & !consumed.word(word);
-                for field in &ready {
-                    candidates &= field.word(word);
-                }
-                while candidates != 0 {
-                    let row = word * 64 + candidates.trailing_zeros() as usize;
-                    candidates &= candidates - 1;
-                    ordered.push((self.seqs[row], self.indexes[row]));
-                }
-            }
+            let mut ordered: Vec<_> = iter
+                .map(|row| (self.seqs[row], self.indexes[row]))
+                .collect();
             ordered.sort_unstable_by_key(|&(seq, _)| seq);
             ordered.into_iter().map(|(_, index)| index).collect()
         }
@@ -541,11 +489,12 @@ impl PartitionState {
             for row in consumed_rows {
                 consumed.set(row, true);
             }
-            let mut cursor = self.consumed_cursor.get(task).copied().unwrap_or(0);
-            while cursor < self.active.0.len() && consumed.word(cursor) == u64::MAX {
-                cursor += 1;
-            }
-            self.consumed_cursor.insert(task.to_owned(), cursor);
+            let next_cursor = advance_cursor(
+                consumed,
+                self.consumed_cursor.get(task).copied().unwrap_or(0),
+                self.active.0.len(),
+            );
+            self.consumed_cursor.insert(task.to_owned(), next_cursor);
         }
         Ok(self.snapshot(partition_id, &sampled_rows, fields, "fetch"))
     }
@@ -803,6 +752,45 @@ impl PartitionState {
         }
         Ok(())
     }
+}
+
+fn field_ready_bitmaps<'a>(
+    fields: &'a IndexMap<String, FieldState>,
+    names: &[&str],
+) -> Option<Vec<&'a Bitmap>> {
+    names
+        .iter()
+        .map(|name| fields.get(*name).map(|field| &field.ready))
+        .collect()
+}
+
+fn advance_cursor(consumed: &Bitmap, mut cursor: usize, word_len: usize) -> usize {
+    while cursor < word_len && consumed.word(cursor) == u64::MAX {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn ready_rows<'a>(
+    active: &'a Bitmap,
+    consumed: &'a Bitmap,
+    ready: &'a [&'a Bitmap],
+    start_word: usize,
+) -> impl Iterator<Item = LocalRow> + 'a {
+    (start_word..active.0.len()).flat_map(move |word| {
+        let mut mask = active.word(word) & !consumed.word(word);
+        for field in ready {
+            mask &= field.word(word);
+        }
+        std::iter::from_fn(move || {
+            if mask == 0 {
+                return None;
+            }
+            let row = word * 64 + mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            Some(row)
+        })
+    })
 }
 
 pub(super) fn parse_dtype(value: &Value, field_name: &str) -> StateResult<&'static str> {
