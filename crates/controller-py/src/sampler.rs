@@ -4,7 +4,7 @@
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyFloat, PyList, PyString};
+use pyo3::types::{PyBytes, PyDict, PyFloat, PyList, PyString, PyTracebackMethods};
 use tq_controller::rmpv::{self, Value};
 use tq_controller::{
     FieldSchemaView, MapEntries, SampleOutcome, SamplerBackend, StateReader, contains_ext,
@@ -243,10 +243,29 @@ fn extract_index_vec(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u64>> {
 }
 
 fn extract_sample_outcome(result: &Bound<'_, PyAny>) -> PyResult<SampleOutcome> {
-    let (sampled_obj, consumed_obj): (Bound<'_, PyAny>, Bound<'_, PyAny>) = result.extract()?;
+    let mut iter = result.try_iter().map_err(|_| {
+        PyValueError::new_err(
+            "sampler.sample() must return a (sampled_indexes, consumed_indexes) pair",
+        )
+    })?;
+    let Some(first) = iter.next() else {
+        return Err(PyValueError::new_err(
+            "sampler.sample() must return 2 items, got 0",
+        ));
+    };
+    let Some(second) = iter.next() else {
+        return Err(PyValueError::new_err(
+            "sampler.sample() must return 2 items, got 1",
+        ));
+    };
+    if iter.next().is_some() {
+        return Err(PyValueError::new_err(
+            "sampler.sample() must return 2 items, got more than 2",
+        ));
+    }
     Ok(SampleOutcome {
-        sampled: extract_index_vec(&sampled_obj)?,
-        consumed: extract_index_vec(&consumed_obj)?,
+        sampled: extract_index_vec(&first?)?,
+        consumed: extract_index_vec(&second?)?,
     })
 }
 
@@ -322,5 +341,12 @@ fn value_to_py<'py>(py: Python<'py>, value: &Value) -> PyResult<Bound<'py, PyAny
 }
 
 fn format_py_err(error: PyErr) -> String {
-    error.to_string()
+    Python::attach(|py| {
+        if let Some(tb) = error.traceback(py)
+            && let Ok(formatted_tb) = tb.format()
+        {
+            return format!("{formatted_tb}{error}");
+        }
+        error.to_string()
+    })
 }

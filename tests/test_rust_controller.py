@@ -212,9 +212,12 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
             with_replacement: bool = False,
             bad_index: bool = False,
             forced_index: int | None = None,
+            raise_key_error: bool = False,
             **kwargs: Any,
-        ) -> tuple[list[int], list[int] | set[int]]:
+        ) -> Any:
             assert self._states["rng"] == 42
+            if raise_key_error:
+                raise KeyError("boom_in_custom_sampler")
             if bad_index:
                 return [999999], [999999]
             if forced_index is not None:
@@ -247,7 +250,7 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
                     reverse=True,
                 )[:batch_size]
             consumed: list[int] | set[int] = [] if with_replacement else set(selected)
-            return selected, consumed
+            return [selected, consumed] if with_replacement else (selected, consumed)
 
     monkeypatch.delenv("TQ_CONTROLLER_BACKEND", raising=False)
     namespace = f"tq-{backend}-sampler-{uuid4().hex}"
@@ -384,12 +387,48 @@ def test_controller_custom_samplers_view_and_checkpoint_parity(monkeypatch, ray_
                 sampling_config={"forced_index": unready_idx},
             )
 
-        # Loading a default SequentialSampler checkpoint (`sampler_state=None` on Rust) while a
-        # custom sampler is registered must preserve its initialized `_states["rng"]`.
+        # Loading a default SequentialSampler checkpoint (`sampler_state=None` on Rust) must both
+        # preserve custom `_states["rng"]` AND clear stale per-partition caches; Python exceptions
+        # inside custom samplers must retain their Python traceback.
         if backend == "rust":
+            with pytest.raises(
+                RuntimeError, match=r"Traceback \(most recent call last\):[\s\S]*boom_in_custom_sampler"
+            ):
+                client.get_meta(
+                    ["tokens"],
+                    1,
+                    "custom",
+                    task_name="weighted",
+                    sampling_config={"raise_key_error": True},
+                )
+
             seq_ckpt = tmp_path / "seq_ckpt_rust"
             ray.get(actor.register_sampler.remote(tq.SequentialSampler))
             tq.save_checkpoint(seq_ckpt)
+
+            balanced = tq.SeqlenBalancedSampler(n_samples_per_prompt=1, dp_size=2)
+            ray.get(actor.register_sampler.remote(balanced))
+            # Dirty the in-memory `SeqlenBalancedSampler` cache after checkpoint time, then roll back
+            # to `seq_ckpt` (which has `sampler_state=None`) and verify stale cache was invalidated.
+            client.get_meta(
+                ["tokens"],
+                1,
+                "custom",
+                task_name="dirty_rank_task",
+                sampling_config={"dp_rank": 0, "batch_index": 0},
+            )
+            tq.load_checkpoint(seq_ckpt)
+            assert (
+                client.get_meta(
+                    ["tokens"],
+                    2,
+                    "custom",
+                    task_name="dirty_rank_task",
+                    sampling_config={"dp_rank": 1, "batch_index": 0},
+                ).size
+                == 0
+            )
+
             ray.get(actor.register_sampler.remote(_InspectAndWeightedSampler()))
             tq.load_checkpoint(seq_ckpt)
             rem_custom = client.get_meta(

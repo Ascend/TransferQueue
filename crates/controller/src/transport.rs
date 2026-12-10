@@ -214,10 +214,17 @@ pub(crate) fn dispatch(
             body,
         },
         Ok(Err(error)) => {
-            log_debug!(
-                controller_id,
-                "request_type={request_type} from sender={sender_id} failed: {error}"
-            );
+            if error.contains("Traceback (most recent call last):") {
+                log_error!(
+                    controller_id,
+                    "request_type={request_type} from sender={sender_id} failed:\n{error}"
+                );
+            } else {
+                log_debug!(
+                    controller_id,
+                    "request_type={request_type} from sender={sender_id} failed: {error}"
+                );
+            }
             Reply::error(Some(sender_id), format!("{request_type} failed: {error}"))
         }
         Err(payload) => {

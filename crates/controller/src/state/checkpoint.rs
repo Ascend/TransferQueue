@@ -76,11 +76,26 @@ impl ControllerState {
         sampler: Option<&dyn SamplerBackend>,
         path: &str,
     ) -> StateResult<()> {
-        let units = lock_state(state)?.num_storage_units();
+        let (units, stale_partitions) = {
+            let guard = lock_state(state)?;
+            let partitions = sampler
+                .is_some()
+                .then(|| guard.partitions.keys().cloned().collect::<HashSet<_>>());
+            (guard.num_storage_units(), partitions)
+        };
         let mut restored = Self::read_checkpoint(path, Some(units))?;
         let sampler_bytes = restored.sampler_state.take();
         if let Some(sampler) = sampler {
-            sampler.load_checkpoint(sampler_bytes.as_deref().map(|buf| buf.as_slice()))?;
+            if let Some(buf) = sampler_bytes.as_deref() {
+                sampler.load_checkpoint(Some(buf.as_slice()))?;
+            } else {
+                let mut to_clear = stale_partitions.unwrap_or_default();
+                to_clear.extend(restored.partitions.keys().cloned());
+                for partition_id in &to_clear {
+                    sampler.clear_cache(partition_id)?;
+                }
+                sampler.load_checkpoint(None)?;
+            }
         }
         let mut guard = lock_state(state)?;
         if guard.num_storage_units() != units {

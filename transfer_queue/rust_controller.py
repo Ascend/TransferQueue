@@ -108,7 +108,6 @@ class RustControllerActor:
         ip = get_node_ip_address()
         preallocate = int(os.environ.get("TQ_PRE_ALLOC_SAMPLE_NUM", 1))
         self._engine = ControllerEngine(ip, controller_id, preallocate=preallocate, sampler=custom_sampler)
-        self.sampler: BaseSampler = custom_sampler if custom_sampler is not None else SequentialSampler()
         handshake_port, request_port = self._engine.ports()
         self._server_info = ZMQServerInfo(
             role=Role.CONTROLLER,
@@ -237,7 +236,6 @@ class RustControllerActor:
         """
         custom_sampler = _resolve_custom_sampler(sampler)
         self._engine.set_sampler(custom_sampler)
-        self.sampler = custom_sampler if custom_sampler is not None else SequentialSampler()
 
     def start_metrics(self, port: int = 0) -> str:
         """Initialize and start the Prometheus metrics exporter.
