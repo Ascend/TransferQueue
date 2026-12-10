@@ -64,7 +64,9 @@ class BaseSampler(ABC):
                 ``partition`` (a read-only ``PartitionMetaView`` exposing ``partition_id``,
                 ``get_custom_meta``, ``get_keys``, ``get_field_names``, and
                 ``get_field_schema``) are provided automatically alongside any caller
-                ``sampling_config`` entries.
+                ``sampling_config`` entries. Returned metadata (including nested containers
+                inside ``get_custom_meta``) must be treated as read-only and not mutated in
+                place.
 
         Returns:
             List of sampled global indices of length batch_size

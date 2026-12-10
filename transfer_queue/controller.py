@@ -1074,6 +1074,11 @@ class PartitionMetaView:
     def get_custom_meta(self, global_indexes: list[int] | None = None) -> dict[int, dict[str, Any]]:
         """Return per-sample custom metadata tags for ``global_indexes`` (or all active rows if ``None``).
 
+        Note:
+            Per-sample tag dictionaries are shallow-copied to avoid ``deepcopy`` overhead on
+            the sampling hot path. Treat returned dictionaries and any nested containers
+            (``list``, ``dict``, etc.) as read-only; do not mutate them in place.
+
         Args:
             global_indexes: Optional sample indices to query; defaults to all active rows.
 

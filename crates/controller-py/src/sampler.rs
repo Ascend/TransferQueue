@@ -27,6 +27,10 @@ impl PartitionMetaView {
         &self.partition_id
     }
 
+    /// Return per-sample custom metadata tags for `global_indexes` (or all active rows if `None`).
+    ///
+    /// Treat returned dictionaries and any nested containers as read-only across controller
+    /// backends; do not mutate them in place inside `BaseSampler.sample`.
     #[pyo3(signature = (global_indexes=None))]
     fn get_custom_meta<'py>(
         &self,
