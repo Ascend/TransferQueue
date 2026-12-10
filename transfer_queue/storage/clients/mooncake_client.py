@@ -107,8 +107,54 @@ def _release_encoded_items(encoded_batch: Iterable[list[serial_utils.bytestr]]) 
         encoded.clear()
 
 
-def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list[int], *, to_buffer: bool) -> None:
-    """Copy between the pooled buffer and tensors; ``to_buffer=True`` copies into the pool.
+def _copy_tensors_into_buffer(lease, tensors: list[Tensor], offsets: list[int]) -> None:
+    """Pack tensors into the pooled send buffer, one ``copy_`` per run of adjacent rows.
+
+    Rows a caller slices out of one batch tensor stay adjacent and share a width, so
+    ``_aligned_offsets`` spaces them evenly and a whole field moves in a single strided copy.
+    A batch spanning several fields would otherwise copy row by row, and building those views
+    dominates the transfer once worker threads contend for the GIL.
+
+    Views are dropped even when a copy raises: the pool refuses to return a buffer while an
+    exported view of it is alive, and an exception would otherwise keep it in its frame.
+    """
+    start = 0
+    while start < len(tensors):
+        first, end = tensors[start], start + 1
+        width = first.nbytes
+        if width:
+            base, storage, dtype = first.data_ptr(), first.untyped_storage(), first.dtype
+            while end < len(tensors):
+                row = tensors[end]
+                if (
+                    row.nbytes != width
+                    or row.data_ptr() != base + (end - start) * width
+                    or row.dtype is not dtype
+                    or row.untyped_storage() is not storage
+                ):
+                    break
+                end += 1
+            rows, cols, data = end - start, first.numel(), first
+            if rows == 1:
+                staged = torch.frombuffer(lease.buffer, dtype=dtype, count=cols, offset=offsets[start]).view_as(first)
+            else:
+                stride = (offsets[start + 1] - offsets[start]) // first.element_size()
+                data = first.as_strided((rows, cols), (cols, 1))
+                staged = torch.frombuffer(
+                    lease.buffer, dtype=dtype, count=(rows - 1) * stride + cols, offset=offsets[start]
+                ).as_strided((rows, cols), (stride, 1))
+            try:
+                staged.copy_(data)
+            finally:
+                del staged
+        start = end
+
+
+def _copy_buffer_into_tensors(lease, tensors: list[Tensor], offsets: list[int]) -> None:
+    """Copy a pooled receive buffer back into caller-owned tensors.
+
+    Reads allocate their own destinations, so a whole group is usually one uniform block and
+    needs no run scan.
 
     Views are dropped even when a copy raises: the pool refuses to return a buffer while an
     exported view of it is alive, and an exception would otherwise keep it in its frame.
@@ -145,10 +191,7 @@ def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list
             (k, numel), (stride_elems, 1)
         )
         try:
-            if to_buffer:
-                staged.copy_(t0.as_strided((k, numel), (numel, 1), t0.storage_offset()))
-            else:
-                t0.as_strided((k, numel), (numel, 1), t0.storage_offset()).copy_(staged)
+            t0.as_strided((k, numel), (numel, 1), t0.storage_offset()).copy_(staged)
         finally:
             del staged
         return
@@ -156,10 +199,7 @@ def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list
     for tensor, off in zip(tensors, offsets, strict=True):
         staged = torch.frombuffer(lease.buffer, dtype=tensor.dtype, count=tensor.numel(), offset=off)
         try:
-            if to_buffer:
-                staged.view(tensor.shape).copy_(tensor)
-            else:
-                tensor.copy_(staged.view(tensor.shape))
+            tensor.copy_(staged.view(tensor.shape))
         finally:
             del staged
 
@@ -456,7 +496,7 @@ class MooncakeStoreClient(StorageKVClient):
             return group
 
         with _leased_buffer(lease, "send"):
-            _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=True)
+            _copy_tensors_into_buffer(lease, [batch_tensors[i] for i in group], offsets)
             keys = [batch_keys[i] for i in group]
             self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
         return []
@@ -689,7 +729,7 @@ class MooncakeStoreClient(StorageKVClient):
         keys = [batch_keys[i] for i in group]
         with _leased_buffer(lease, "receive"):
             self._batch_get_into_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
-            _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=False)
+            _copy_buffer_into_tensors(lease, [batch_tensors[i] for i in group], offsets)
         return []
 
     def _acquire_buffer(self, nbytes: int):
