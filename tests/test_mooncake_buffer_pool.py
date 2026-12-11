@@ -418,9 +418,17 @@ def test_failed_transfer_returns_the_buffer_and_keeps_the_cause(store, monkeypat
 
 
 @pytest.mark.parametrize("operation", ["get", "put"])
-def test_failed_copy_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, operation):
+@pytest.mark.parametrize("coalesced", [False, True], ids=["single", "run"])
+def test_failed_copy_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, operation, coalesced):
     client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=operation == "put")
     error = RuntimeError("copy failed")
+
+    if coalesced:
+        batch = torch.arange(12, dtype=torch.float32).reshape(3, 4)
+        keys, tensors = ["r0", "r1", "r2"], list(batch)
+        store.objects = {k: t.numpy().tobytes() for k, t in zip(keys, tensors, strict=True)}
+    else:
+        keys, tensors = KEYS, expected_tensors()
 
     def boom(self, source, *args, **kwargs):
         # A real copy_ failure leaves no Python mock frame holding either tensor.
@@ -432,9 +440,9 @@ def test_failed_copy_returns_the_buffer_and_keeps_the_cause(store, monkeypatch, 
 
     with pytest.raises(RuntimeError, match="copy failed") as exc:
         if operation == "get":
-            read_all(client)
+            read(client, keys, [tuple(t.shape) for t in tensors], [t.dtype for t in tensors])
         else:
-            client._put_tensors_thread_worker(KEYS, expected_tensors())
+            client._put_tensors_thread_worker(keys, tensors)
 
     assert exc.value is error
     assert pool.active == {} and pool.returned == len(pool.acquired) == 1
@@ -747,13 +755,17 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
     assert pool.active == {} and pool.returned == len(pool.acquired)
 
 
-def test_put_merges_adjacent_rows_into_one_copy(store, monkeypatch):
-    # Each key is a row view of its field's batch tensor, so a group spanning two fields has
-    # to cost one copy per field; copying per key is what makes cross-field batches slow.
+def test_merges_adjacent_rows_into_one_copy(store, monkeypatch):
+    # Adjacent rows within each field coalesce into one copy on both put and get, while
+    # non-adjacent rows, singletons, and 0-byte tensors stay separate or are skipped.
     client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
     fields = [torch.arange(12, dtype=torch.float32).reshape(3, 4), torch.arange(6, dtype=torch.int16).reshape(3, 2)]
-    keys = [f"{i}@f{f}" for f in range(len(fields)) for i in range(3)]
-    values = [row for field in fields for row in field]
+    gapped = torch.arange(9, dtype=torch.float32).reshape(3, 3)
+    singleton = torch.arange(5, dtype=torch.int64)
+    empty = torch.empty(0, dtype=torch.float32)
+
+    keys = ["f0_0", "f0_1", "f0_2", "f1_0", "f1_1", "f1_2", "g0", "g2", "single", "empty"]
+    values = [*fields[0], *fields[1], gapped[0], gapped[2], singleton, empty]
     copies = 0
     uncounted = torch.Tensor.copy_
 
@@ -765,12 +777,17 @@ def test_put_merges_adjacent_rows_into_one_copy(store, monkeypatch):
     monkeypatch.setattr(torch.Tensor, "copy_", counting_copy)
 
     assert client.put(keys, values) == [None] * len(keys)
+    # 2 field runs + 2 non-adjacent rows + 1 singleton + 0 for the empty tensor.
+    assert copies == 5
 
-    assert copies == len(fields)
-    assert len(pool.acquired) == 1 and pool.returned == 1
+    copies = 0
+    got = client.get(keys, [tuple(v.shape) for v in values], [v.dtype for v in values])
+    # On get, allocate_empty_tensors packs g0 and g2 contiguously in the float32 block.
+    assert copies == 4
+    for actual, expected in zip(got, values, strict=True):
+        assert actual.shape == expected.shape and torch.equal(actual, expected)
     assert not store.registered
-    for key, value in zip(keys, values, strict=True):
-        assert store.objects[key] == value.numpy().tobytes()
+    assert pool.active == {} and pool.returned == len(pool.acquired) == 2
 
 
 def test_put_repeated_key_preserves_input_order(store, monkeypatch):
