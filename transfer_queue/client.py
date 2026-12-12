@@ -374,8 +374,9 @@ class AsyncTransferQueueClient:
             data_parser: SimpleStorage-only callback run on each storage unit. It
                 receives that unit's slice as a plain field-to-batch dict: dense
                 tensors remain tensors; nested tensors and NonTensorStack columns
-                become lists. Modify values in place while preserving field names,
-                sample count, and sample order. This can turn references such as
+                become lists. Return a dict preserving field names, sample count,
+                and sample order, replacing entries with new values rather than
+                mutating input buffers in place. This can turn references such as
                 URLs into payloads.
 
         Without metadata, start with an empty partition and submit the initial data

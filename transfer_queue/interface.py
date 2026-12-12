@@ -387,10 +387,9 @@ def kv_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -453,8 +452,9 @@ def kv_batch_put(
             NumPy arrays or scalars, tuples, sets, and custom objects are not supported.
         data_parser: Optional callable to parse raw reference data (e.g., URLs) into real content
             before storage. The input is a plain dict (not TensorDict) mapping field names to
-            batched values. The parser  **must modify data in-place** without adding/removing
-            keys or changing element counts/order. Only supported by ``SimpleStorage`` backend.
+            batched values. Return a dict with the same keys, element counts, and sample order,
+            replacing entries with new values rather than mutating input buffers in place.
+            Only supported by ``SimpleStorage`` backend.
 
     Returns:
         KVBatchMeta: Metadata object containing stored keys, tags, partition ID,
@@ -806,7 +806,8 @@ def kv_update(
         fields: New values keyed by field name.
         merge_fn: ``merge_fn(old, new) -> stored`` for fields the key already holds,
             hidden ones included. SimpleStorage runs it once per field on the unit
-            that owns the sample.
+            that owns the sample. Return a new value without mutating ``old`` in place
+            so a failed multi-field update leaves existing stored values unchanged.
         finalize: If False, the updated fields stay hidden from consumers until an update
             with True (the default), so a field built over several updates never shows an
             intermediate value. Hiding a field that is already ready is not guaranteed:
@@ -888,10 +889,9 @@ async def async_kv_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -1004,10 +1004,9 @@ async def async_kv_batch_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the keys, tags, partition_id, and fields.

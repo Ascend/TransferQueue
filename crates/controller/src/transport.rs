@@ -484,6 +484,58 @@ mod tests {
     }
 
     #[test]
+    fn routers_answer_dealers_until_stopped() {
+        struct StopOnDrop<'a>(&'a AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        fn round_trip(port: u16, identity: &[u8], request: &[u8]) -> String {
+            let context = zmq::Context::new();
+            let dealer = context.socket(zmq::DEALER).unwrap();
+            dealer.set_linger(0).unwrap();
+            dealer.set_identity(identity).unwrap();
+            dealer.set_rcvtimeo(5_000).unwrap();
+            dealer.set_sndtimeo(5_000).unwrap();
+            dealer.connect(&format!("tcp://127.0.0.1:{port}")).unwrap();
+            dealer.send(request, 0).unwrap();
+            let reply = dealer.recv_multipart(0).unwrap();
+            assert_eq!(reply.len(), 1, "DEALER sees the reply without the route");
+            let value = rmpv::decode::read_value(&mut &reply[0][..]).unwrap();
+            let fields = value.as_map().unwrap();
+            wire::text(fields, "request_type").unwrap().to_owned()
+        }
+
+        let sockets = Sockets::bind(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
+        let (handshake_port, request_port) = sockets.ports();
+        let stopping = AtomicBool::new(false);
+        let state = Mutex::new(ControllerState::new(1, 1));
+        let sampler: SamplerSlot = std::sync::RwLock::new(None);
+        let metrics_enabled = AtomicBool::new(false);
+
+        std::thread::scope(|scope| {
+            let worker = scope
+                .spawn(|| sockets.run(&stopping, "ctrl-test", &state, &sampler, &metrics_enabled));
+            let _stop_guard = StopOnDrop(&stopping);
+
+            let handshake = request_frame("HANDSHAKE", "storage-1", Value::Map(vec![]));
+            let list = request_frame("GET_LIST_PARTITIONS", "client-1", Value::Map(vec![]));
+            let handshake_reply = round_trip(handshake_port, b"storage-1", &handshake);
+            let list_reply = round_trip(request_port, b"client-1", &list);
+
+            let stop_started = Instant::now();
+            stopping.store(true, Ordering::Release);
+            worker.join().unwrap().unwrap();
+
+            assert!(stop_started.elapsed() < Duration::from_secs(2));
+            assert_eq!(handshake_reply, "HANDSHAKE_ACK");
+            assert_eq!(list_reply, "LIST_PARTITIONS_RESPONSE");
+        });
+    }
+
+    #[test]
     fn dispatch_recovers_from_poisoned_mutex_and_returns_request_error() {
         let state = Mutex::new(ControllerState::new(1, 1));
         let _ = panic::catch_unwind(AssertUnwindSafe(|| {
