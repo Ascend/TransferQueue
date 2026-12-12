@@ -48,7 +48,8 @@ python -m scripts.controller_benchmark --controller rust --clients 128 --index-s
 Both options add measurements after closed-loop and can be combined. `--rate` counts business
 requests per second across all connections. Fixed-rate windows schedule arrivals independently of
 replies. Each driver queues pending requests up to the largest of 32, its connection count and
-roughly a quarter second of arrivals. Excess arrivals are counted as unsent.
+roughly a quarter second of arrivals. Excess arrivals, and queued requests still unstarted more
+than 5 seconds past the window end, are counted as unsent.
 
 `--capacity` searches a grid in steps of approximately 1% of closed-loop throughput.
 Short probes locate a candidate boundary. For each budget (default 25 and 50 ms), the reported rate
@@ -56,9 +57,11 @@ must pass three full windows and the next grid point must fail at least once. Wi
 across budgets. Search assumes higher offered loads are harder to sustain. Results are estimates
 on this grid. The reported p99 for each operation is the worst of its three confirmation windows.
 
-A sustainable window must complete at least 99% of scheduled arrivals within the window, with no
-unsent requests. For windows of at least three seconds, the median backlog in the last third may
-exceed the first third by at most `max(2, ceil(rate * 0.005))` requests. Capacity additionally requires
+A sustainable window must have no unsent requests and complete at least 99% of scheduled arrivals
+(within a 1-request rounding floor) across its steady seconds (skipping the cold first second on
+windows of at least three seconds so steady-state pipeline fill does not penalize short probes).
+For windows of at least three seconds, the median backlog in the last third may exceed the first
+third by at most `max(2, ceil(rate * 0.005))` requests. Capacity additionally requires
 the scheduled p99 of **each** operation to fit the budget. An unsustained fixed rate or no confirmed
 capacity returns a nonzero exit status. RPC errors, timeouts and incorrect or empty batches abort the run.
 

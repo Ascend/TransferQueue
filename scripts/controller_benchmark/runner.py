@@ -34,17 +34,28 @@ from .results import summarize
 from .workload import PARTITION, Connection, Driver, populate
 
 
-def placement(drivers):
+def placement(drivers, sys_cpu=Path("/sys/devices/system/cpu"), cpus=None):
     """Prefer distinct physical cores on one NUMA node. Small CI runners share CPUs."""
+    if cpus is None:
+        if not hasattr(os, "sched_getaffinity"):
+            return []
+        cpus = sorted(os.sched_getaffinity(0))
     nodes = {}
-    for cpu in sorted(os.sched_getaffinity(0)):
-        root = Path(f"/sys/devices/system/cpu/cpu{cpu}")
-        core = root / "topology/core_id"
-        if not core.exists():
+    for cpu in cpus:
+        root = sys_cpu / f"cpu{cpu}"
+        topology = root / "topology"
+        siblings = topology / "thread_siblings_list"
+        core = topology / "core_id"
+        if siblings.exists():
+            core_key = siblings.read_text().strip()
+        elif core.exists():
+            pkg = topology / "physical_package_id"
+            core_key = (pkg.read_text().strip() if pkg.exists() else "", core.read_text().strip())
+        else:
             return []
         node = next(root.glob("node*"), root.parent).name
         cores = nodes.setdefault(node, {})
-        cores.setdefault(core.read_text().strip(), cpu)
+        cores.setdefault(core_key, cpu)
         if len(cores) == drivers + 4:
             return list(cores.values())
     return []
@@ -73,21 +84,25 @@ async def driver_loop(pipe, config, info, indexes, rank, count, cpus):
     with zmq.asyncio.Context() as context:
         context.set(zmq.MAX_SOCKETS, min(4096, context.get(zmq.SOCKET_LIMIT)))
         connections = [Connection(context, info) for _ in range(count)]
-        for i in range(0, count, 32):
-            await asyncio.gather(*(conn.call("connect", {}) for conn in connections[i : i + 32]))
-        driver = Driver(config, rank, indexes, connections)
-        await driver.reset(initialize=True)
-        pipe.send(None)
-        while command := pipe.recv():
-            if command == "reset":
-                await driver.reset()
-                gc.collect()
-                pipe.send(None)
-            else:
-                start, seconds, rate, collect = command
-                result = await driver.run(start, seconds, rate)
-                pipe.send(result if collect else None)
-                del result
+        try:
+            for i in range(0, count, 32):
+                await asyncio.gather(*(conn.call("connect", {}) for conn in connections[i : i + 32]))
+            driver = Driver(config, rank, indexes, connections)
+            await driver.reset(initialize=True)
+            pipe.send(None)
+            while command := pipe.recv():
+                if command == "reset":
+                    await driver.reset()
+                    gc.collect()
+                    pipe.send(None)
+                else:
+                    start, seconds, rate, collect = command
+                    result = await driver.run(start, seconds, rate)
+                    pipe.send(result if collect else None)
+                    del result
+        finally:
+            for conn in connections:
+                conn.close()
 
 
 def dispatch(pipes, command, timeout=90):
@@ -129,6 +144,7 @@ def controller_case(config, backend, clients, span, cpus):
         indexes = asyncio.run(populate(info, config, span))
         allocated = None
         if backend == "python":
+            # Read the row count directly so we do not clone status tensors or inflate Controller RSS.
             allocated = ray.get(
                 actor.__ray_call__.remote(lambda a: a.partitions[PARTITION].allocated_samples_num), timeout=30
             )
@@ -149,9 +165,12 @@ def controller_case(config, backend, clients, span, cpus):
             if warmup:
                 dispatch(pipes, (time.perf_counter() + 0.08, warmup, rate, False), warmup + 60)
             dispatch(pipes, "reset")
-            process.cpu_percent()
             start = time.perf_counter() + 0.08
-            samples = dispatch(pipes, (start, seconds, rate, True), seconds + 60)
+            for pipe in pipes:
+                pipe.send((start, seconds, rate, True))
+            time.sleep(max(0.0, start - time.perf_counter()))
+            process.cpu_percent()
+            samples = receive(pipes, seconds + 60)
             cpu = process.cpu_percent()
             result = summarize(samples, seconds, rate)
             result["controller_cpu_pct"] = cpu

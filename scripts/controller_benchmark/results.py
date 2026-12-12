@@ -74,9 +74,13 @@ def summarize(samples, seconds, rate):
         result["backlog_by_second"] = backlog
         third = seconds // 3
         growth = median(backlog[-third:]) - median(backlog[:third]) if third else 0
+        # Skip the cold first second on multi-second windows so steady-state pipeline fill
+        # (`rate * mean_latency`) does not falsely fail short probes or higher latency budgets.
+        steady = completed[1:] if seconds >= 3 else completed
+        deficit = rate * len(steady) - sum(steady)
         result["sustained"] = (
             not any(op["unsent"] for op in operations.values())
-            and result["rps"] >= rate * 0.99
+            and deficit <= max(1, math.ceil(rate * len(steady) * 0.01))
             and growth <= max(2, math.ceil(rate * 0.005))
         )
     return result
@@ -127,6 +131,7 @@ def search_capacity(measure, config, closed_rps, step):
         low, high = narrow(low, high, budget, probe)
 
         # A noisy short probe may place the boundary on either side of the real one.
+        # Restore the confirmation bracket so `low` has 3 passes (or 0) and `high` has >= 1 failure.
         if low > verified and not confirm(low, budget):
             high, low = low, verified
         else:
@@ -148,6 +153,11 @@ def benchmark(measure, config, previous=None):
     if config.rate is not None:
         result["fixed"] = measure(config.rate, config.duration)
     if config.capacity:
-        step = previous["capacity"]["step"] if previous else max(1, round(closed["rps"] / 100))
-        result["capacity"] = search_capacity(measure, config, closed["rps"], step)
+        if closed["sustained"]:
+            step = previous["capacity"]["step"] if previous else max(1, round(closed["rps"] / 100))
+            result["capacity"] = search_capacity(measure, config, closed["rps"], step)
+        else:
+            step = previous["capacity"]["step"] if previous else 1
+            bounds = {str(b): {"max_rps": 0, "next_rps": step, "p99_ms": None} for b in sorted(config.p99_budget)}
+            result["capacity"] = {"step": step, "bounds": bounds, "probes": {}, "confirmations": {}}
     return result

@@ -15,15 +15,26 @@
 
 """Regression checks for workload selection, rate accounting and baseline comparisons."""
 
+import asyncio
 import json
 from collections import Counter
 from dataclasses import asdict
+from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
 
 from scripts.controller_benchmark import OPERATIONS, WORKLOAD_VERSION, Config
-from scripts.controller_benchmark.__main__ import parse_args, report, validate_baseline
+from scripts.controller_benchmark.__main__ import (
+    cpu_model,
+    format_revision,
+    parse_args,
+    report,
+    validate_baseline,
+)
 from scripts.controller_benchmark.results import Metrics, benchmark, p99s, summarize
+from scripts.controller_benchmark.runner import placement
+from scripts.controller_benchmark.workload import Driver
 
 
 def window(rate, seconds, *, scout=False):
@@ -160,3 +171,152 @@ def test_growing_backlog_fails_even_at_99_percent_throughput():
     result = summarize([(ops, 0, 70)], 3, 300)
     assert result["rps"] == 297
     assert not result["sustained"]
+
+
+def test_steady_pipeline_fill_and_small_rate_rounding_pass_sustained():
+    def build(per_second, total):
+        ops = {op: Metrics() for op in OPERATIONS}
+        # Split totals across the three operations; summarize pools completed_by_second across them.
+        for name in OPERATIONS:
+            count = total - 2 * (total // 4) if name == "fetch" else total // 4
+            ops[name].rpc_ms.extend([35.0] * count)
+            ops[name].scheduled_ms.extend([35.0] * count)
+            for sec, sec_total in enumerate(per_second):
+                part = sec_total - 2 * (sec_total // 4) if name == "fetch" else sec_total // 4
+                ops[name].completed[sec] = part
+        return [(ops, 0, 50.0)]
+
+    # 3s probe at 1000 req/s with steady 35ms latency loses 35 completions only in cold second 0.
+    steady_probe = summarize(build([965, 1000, 1000], 3000), 3, 1000)
+    assert steady_probe["sustained"]
+    assert steady_probe["backlog_by_second"] == [35, 35, 35]
+
+    # Small rate (30 req/s, 3s) with a single request draining after stop stays sustained.
+    small_rate = summarize(build([30, 30, 29], 90), 3, 30)
+    assert small_rate["sustained"]
+
+    # Genuine shortfall in steady seconds still fails.
+    shortfall = summarize(build([965, 980, 980], 3000), 3, 1000)
+    assert not shortfall["sustained"]
+
+
+def test_unsustained_closed_loop_skips_capacity_search(capsys):
+    calls = []
+
+    def measure(rate, seconds, *, scout=False):
+        calls.append((rate, seconds, scout))
+        row = window(rate, seconds, scout=scout)
+        row["rps"] = 0.0
+        row["sustained"] = False
+        return row
+
+    config = Config(capacity=True, p99_budget=[25, 50])
+    result = benchmark(measure, config)
+    assert len(calls) == 1
+    assert result["capacity"]["bounds"] == {
+        "25": {"max_rps": 0, "next_rps": 1, "p99_ms": None},
+        "50": {"max_rps": 0, "next_rps": 1, "p99_ms": None},
+    }
+    report(result, None)
+    assert "no confirmed rate" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("drivers", [2, 6, 8])
+def test_schedule_balances_operations_across_drivers(drivers):
+    config = Config(clients=[drivers], drivers=drivers, samples=64, batch_size=8, index_span=[64])
+    total = 400
+    per_driver = []
+    seen_times = []
+
+    async def collect():
+        start = perf_counter() - 10.0
+        for rank in range(drivers):
+            driver = Driver(config, rank, list(range(64)), [object()])
+            driver.metrics = {op: Metrics() for op in OPERATIONS}
+            driver.start = start
+            queue = asyncio.Queue(total + 2)
+            await driver.schedule(queue, rate=1000, total=total)
+            counts = Counter()
+            while (item := queue.get_nowait()) is not None:
+                op, planned = item
+                counts[op] += 1
+                seen_times.append(round((planned - start) * 1000))
+            per_driver.append(counts)
+
+    asyncio.run(collect())
+    assert sorted(seen_times) == list(range(total))
+    for counts in per_driver:
+        for op, share in [("fetch", 0.5), ("kv", 0.25), ("notify", 0.25)]:
+            expected = total * share / drivers
+            assert abs(counts[op] - expected) <= 2
+
+
+def test_fixed_rate_drain_grace_bounds_overload_and_conserves_arrivals():
+    class SlowConnection:
+        async def call(self, operation, body):
+            if operation in ("fetch", "kv", "notify"):
+                await asyncio.sleep(0.03)
+            if operation == "fetch":
+                return {"metadata": SimpleNamespace(size=body["batch_size"])}
+            if operation == "kv":
+                return {"metadata": SimpleNamespace(global_indexes=[int(k.split("-")[1]) for k in body["keys"]])}
+            return {"success": True}
+
+    config = Config(clients=[2], drivers=1, samples=32, batch_size=4, index_span=[32], duration=1, rate=100)
+    driver = Driver(config, 0, list(range(32)), [SlowConnection(), SlowConnection()])
+
+    async def run_overloaded():
+        await driver.reset(initialize=False)
+        t0 = perf_counter()
+        sample = await driver.run(t0, seconds=1, rate=100, drain_grace=0.05)
+        return sample, perf_counter() - t0
+
+    sample, elapsed = asyncio.run(run_overloaded())
+    assert elapsed < 1.5
+    result = summarize([sample], 1, 100)
+    assert not result["sustained"]
+    assert sum(op["unsent"] for op in result["operations"].values()) > 0
+
+
+def test_small_fixture_sizes_enough_fetch_tasks_for_concurrency():
+    config = Config(samples=64, batch_size=32, clients=[128], drivers=8, index_span=[64])
+    all_tasks = set()
+    for rank in range(8):
+        driver = Driver(config, rank, list(range(64)), [object()] * 16)
+        assert driver.budget == 1
+        assert len(driver.tasks) >= 17
+        assert all_tasks.isdisjoint(driver.tasks)
+        all_tasks.update(driver.tasks)
+
+
+def test_placement_handles_siblings_and_repeated_core_ids(tmp_path):
+    # Layout 1: SMT pairs with no NUMA node symlinks and thread_siblings_list.
+    smt = tmp_path / "smt"
+    for cpu, sibling in [(0, "0,6"), (1, "1,7"), (2, "2,8"), (3, "3,9"), (4, "4,10"), (5, "5,11"), (6, "0,6")]:
+        topo = smt / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "thread_siblings_list").write_text(f"{sibling}\n")
+    assert placement(2, sys_cpu=smt, cpus=[0, 1, 2, 3, 4, 5, 6]) == [0, 1, 2, 3, 4, 5]
+
+    # Layout 2: No thread_siblings_list or NUMA nodes, core_id repeats across physical packages.
+    pkgs = tmp_path / "pkgs"
+    for cpu in range(6):
+        topo = pkgs / f"cpu{cpu}" / "topology"
+        topo.mkdir(parents=True)
+        (topo / "core_id").write_text("0\n")
+        (topo / "physical_package_id").write_text(f"{cpu}\n")
+    assert placement(2, sys_cpu=pkgs, cpus=list(range(6))) == [0, 1, 2, 3, 4, 5]
+
+
+def test_cpu_model_and_revision_formatting(tmp_path):
+    x86 = tmp_path / "x86"
+    x86.write_text("processor\t: 0\nmodel name\t: Intel Xeon Test\n\nprocessor\t: 1\nmodel name\t: Other\n")
+    assert cpu_model(x86) == "Intel Xeon Test"
+
+    arm = tmp_path / "arm"
+    arm.write_text("processor\t: 0\nCPU implementer\t: 0x48\nCPU architecture: 8\nCPU part\t: 0xd01\n")
+    assert cpu_model(arm) == "0x48 8 0xd01"
+
+    assert format_revision({"revision": "abcdef123456", "dirty": True}) == "abcdef12-dirty"
+    assert format_revision({"revision": "abcdef123456", "dirty": False}) == "abcdef12"
+    assert format_revision({"revision": "abcdef123456"}) == "abcdef12"

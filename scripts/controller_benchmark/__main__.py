@@ -26,7 +26,7 @@ import tempfile
 from dataclasses import asdict
 from pathlib import Path
 
-from . import OPERATIONS, WORKLOAD_VERSION, Config
+from . import OPERATIONS, WORKLOAD_VERSION, Config, available_cpus
 from .results import benchmark, p99s
 
 
@@ -108,29 +108,65 @@ def validate_baseline(data):
     return config
 
 
-def environment(config, cpus):
+def cpu_model(cpuinfo=Path("/proc/cpuinfo")):
+    if cpuinfo.exists():
+        fields = {}
+        for line in cpuinfo.read_text().splitlines():
+            if ":" not in line:
+                if fields:
+                    break
+                continue
+            key, value = (part.strip() for part in line.split(":", 1))
+            fields.setdefault(key, value)
+        for key in ("model name", "Model", "Hardware"):
+            if fields.get(key):
+                return fields[key]
+        arm_ids = [
+            fields[k]
+            for k in ("CPU implementer", "CPU architecture", "CPU variant", "CPU part", "CPU revision")
+            if k in fields
+        ]
+        if arm_ids:
+            return " ".join(arm_ids)
+    return platform.processor() or platform.machine()
+
+
+def git_revision(root):
+    try:
+        revision = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=root, text=True, stderr=subprocess.DEVNULL
+        ).strip()
+        dirty = bool(
+            subprocess.check_output(
+                ["git", "status", "--porcelain"], cwd=root, text=True, stderr=subprocess.DEVNULL
+            ).strip()
+        )
+    except (OSError, subprocess.CalledProcessError):
+        return "unknown", False
+    return revision, dirty
+
+
+def format_revision(env):
+    return f"{env['revision'][:8]}{'-dirty' if env.get('dirty') else ''}"
+
+
+def environment(config, cpus, root=None):
     import ray
     import torch
     import zmq
 
-    cpu = next(
-        (
-            line.split(":", 1)[1].strip()
-            for line in Path("/proc/cpuinfo").read_text().splitlines()
-            if line.startswith("model name")
-        ),
-        platform.processor(),
-    )
+    revision, dirty = git_revision(root or Path(__file__).resolve().parents[2])
     env = {
-        "cpu": cpu,
+        "cpu": cpu_model(),
         "arch": platform.machine(),
-        "placement": cpus or sorted(os.sched_getaffinity(0)),
+        "placement": cpus or available_cpus(),
         "pinned": bool(cpus),
         "python": platform.python_version(),
         "torch": torch.__version__,
         "ray": ray.__version__,
         "pyzmq": zmq.__version__,
-        "revision": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
+        "revision": revision,
+        "dirty": dirty,
     }
     if config.controller != "python":
         from transfer_queue import _controller_engine
@@ -180,7 +216,7 @@ def main(argv=None):
         TQ_PRE_ALLOC_SAMPLE_NUM="1",
         CUDA_VISIBLE_DEVICES="",
         RAY_USAGE_STATS_ENABLED="0",
-        PYTHONPATH=os.pathsep.join([str(root), os.environ.get("PYTHONPATH", "")]),
+        PYTHONPATH=os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")])),
     )
     import ray
 
@@ -191,13 +227,15 @@ def main(argv=None):
     if Path(transfer_queue.__file__).resolve().parent.parent != root:
         raise SystemExit(f"Unexpected TransferQueue import from {transfer_queue.__file__}")
     cpus = placement(config.drivers)
-    env = environment(config, cpus)
+    env = environment(config, cpus, root=root)
     if baseline:
         old = baseline["environment"]
         if any(old[k] != env[k] for k in ("arch", "cpu", "placement", "pinned")):
             raise SystemExit("CPU model or placement differs. Rerun the baseline on this machine.")
-        print(f"Changes relative to {old['revision'][:8]}")
-    print(f"Testing {env['revision'][:8]} with {config.drivers} drivers, CPU placement: {cpus or 'shared'}", flush=True)
+        print(f"Changes relative to {format_revision(old)}")
+    print(
+        f"Testing {format_revision(env)} with {config.drivers} drivers, CPU placement: {cpus or 'shared'}", flush=True
+    )
     results = []
     with tempfile.TemporaryDirectory(prefix="tq", dir="/tmp") as tmp:
         os.environ["RAY_TMPDIR"] = tmp

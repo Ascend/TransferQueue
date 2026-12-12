@@ -25,6 +25,13 @@ OPERATIONS = ("fetch", "kv", "notify")
 MIX = ("fetch", "kv", "fetch", "notify")
 
 
+def available_cpus():
+    """Return the CPUs available to this process (Linux affinity mask, else logical CPU range)."""
+    if hasattr(os, "sched_getaffinity"):
+        return sorted(os.sched_getaffinity(0))
+    return list(range(os.cpu_count() or 1))
+
+
 @dataclass
 class Config:
     """All workload settings needed to run the same cases on another checkout."""
@@ -70,7 +77,7 @@ class Config:
         if self.rate is not None and self.rate * self.duration < len(MIX):
             raise ValueError("--rate must schedule at least four requests per window")
         if self.drivers is None:
-            available = len(os.sched_getaffinity(0))
+            available = len(available_cpus())
             self.drivers = min(8, min(self.clients), max(1, available - 4))
         if not 1 <= self.drivers <= min(self.clients):
             raise ValueError("Need at least one driver and at least one connection per driver")

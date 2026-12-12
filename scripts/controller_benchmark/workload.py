@@ -17,10 +17,11 @@
 
 import asyncio
 import itertools
+import math
 import random
 from collections import deque
 from dataclasses import dataclass
-from time import perf_counter, thread_time
+from time import perf_counter, process_time
 from uuid import uuid4
 
 import torch
@@ -34,8 +35,10 @@ from . import MIX, OPERATIONS, Config
 from .results import Metrics
 
 PARTITION = "controller-benchmark"
+PADDING_CHUNK = 65536
 RPC = {
     "connect": (ZMQRequestType.GET_LIST_PARTITIONS, ZMQRequestType.LIST_PARTITIONS_RESPONSE),
+    "insert": (ZMQRequestType.GET_META, ZMQRequestType.GET_META_RESPONSE),
     "fetch": (ZMQRequestType.GET_META, ZMQRequestType.GET_META_RESPONSE),
     "kv": (ZMQRequestType.KV_RETRIEVE_META, ZMQRequestType.KV_RETRIEVE_META_RESPONSE),
     "notify": (ZMQRequestType.NOTIFY_DATA_UPDATE, ZMQRequestType.NOTIFY_DATA_UPDATE_ACK),
@@ -48,9 +51,13 @@ class Connection:
         self.identity = f"bench-{uuid4().hex}"
         self.server = info.id
         self.socket = create_zmq_socket(context, zmq.DEALER, info.ip, self.identity.encode())
+        self.socket.setsockopt(zmq.LINGER, 0)
         self.socket.setsockopt(zmq.SNDTIMEO, 30_000)
         self.socket.setsockopt(zmq.RCVTIMEO, 30_000)
         self.socket.connect(info.to_addr("request_handle_socket"))
+
+    def close(self):
+        self.socket.close(linger=0)
 
     async def call(self, operation, body):
         request_type, expected = RPC[operation]
@@ -79,24 +86,33 @@ async def populate(info, config, span):
     """Reserve lower indexes in a separate partition to control sparsity without adding live rows."""
     with zmq.asyncio.Context() as context:
         conn = Connection(context, info)
-        padding = span - config.samples
-        if padding:
-            await conn.call(
-                "fetch", {"partition_id": "padding", "mode": "insert", "batch_size": padding, "data_fields": []}
-            )
-        fields = schema([f"field-{i:03d}" for i in range(config.fields)])
-        indexes = []
-        for start in range(0, config.samples, 4096):
-            batch = keys(start, min(4096, config.samples - start))
-            reply = await conn.call("kv", {"partition_id": PARTITION, "keys": batch, "create": True})
-            rows = reply["metadata"].global_indexes
-            indexes.extend(rows)
-            await conn.call(
-                "notify", {"partition_id": PARTITION, "global_indexes": rows, "field_schema": fields, "ready": True}
-            )
-        if sorted(indexes) != list(range(padding, span)):
-            raise RuntimeError("Controller indexes differ from the requested span")
-        return indexes
+        try:
+            padding = span - config.samples
+            for start in range(0, padding, PADDING_CHUNK):
+                await conn.call(
+                    "insert",
+                    {
+                        "partition_id": "padding",
+                        "mode": "insert",
+                        "batch_size": min(PADDING_CHUNK, padding - start),
+                        "data_fields": [],
+                    },
+                )
+            fields = schema([f"field-{i:03d}" for i in range(config.fields)])
+            indexes = []
+            for start in range(0, config.samples, 4096):
+                batch = keys(start, min(4096, config.samples - start))
+                reply = await conn.call("kv", {"partition_id": PARTITION, "keys": batch, "create": True})
+                rows = reply["metadata"].global_indexes
+                indexes.extend(rows)
+                await conn.call(
+                    "notify", {"partition_id": PARTITION, "global_indexes": rows, "field_schema": fields, "ready": True}
+                )
+            if sorted(indexes) != list(range(padding, span)):
+                raise RuntimeError("Controller indexes differ from the requested span")
+            return indexes
+        finally:
+            conn.close()
 
 
 @dataclass
@@ -116,8 +132,11 @@ class Driver:
         self.fields = [f"field-{i:03d}" for i in range(config.request_fields)]
         self.schema = schema(self.fields)
         # Each process has private consumption buffers, so a reset cannot race a peer's fetch.
-        self.tasks = [f"task-{i}" for i in range(rank, max(16, 2 * config.drivers), config.drivers)]
+        # Keep enough tasks per driver that small fixtures do not serialize connections on reset.
         self.budget = max(1, (config.samples * 3 // 4) // config.batch_size)
+        default_tasks = len(range(rank, max(16, 2 * config.drivers), config.drivers))
+        min_tasks = max(2, math.ceil(len(connections) / self.budget) + 1)
+        self.tasks = [f"task-{rank}-{i}" for i in range(max(default_tasks, min_tasks))]
 
     def fetch_body(self, name, size):
         return {
@@ -189,8 +208,9 @@ class Driver:
     async def schedule(self, queue, rate, total):
         drivers = self.config.drivers
         for n in range((total + drivers - 1) // drivers):
-            # Rotate ownership to avoid assigning all Fetch requests to the same drivers.
-            i = n * drivers + (self.rank + n) % drivers
+            # Advance the rank shift every two rounds so every driver gets an even operation mix
+            # even when `drivers == 2 (mod 4)`.
+            i = n * drivers + (self.rank + n // 2) % drivers
             if i >= total:
                 break
             planned = self.start + i / rate
@@ -205,12 +225,13 @@ class Driver:
         for _ in self.connections:
             await queue.put(None)
 
-    async def run(self, start, seconds, rate):
+    async def run(self, start, seconds, rate, *, drain_grace=5.0):
         self.metrics = {op: Metrics() for op in OPERATIONS}
         self.start, self.stop = start, start + seconds
         self.resets = 0
         mix = itertools.cycle(MIX)
         queue = asyncio.Queue(max(32, len(self.connections), (rate or 0) // (4 * self.config.drivers)))
+        drain_deadline = self.stop + drain_grace
 
         async def issue(conn):
             if rate is None:
@@ -218,14 +239,20 @@ class Driver:
                     await self.request(conn, next(mix))
             else:
                 while item := await queue.get():
-                    await self.request(conn, *item)
+                    operation, planned = item
+                    if perf_counter() >= drain_deadline:
+                        # Bound post-window drain so severely overloaded runs report UNSUSTAINED
+                        # instead of hitting the parent pipe timeout.
+                        self.metrics[operation].unsent += 1
+                        continue
+                    await self.request(conn, operation, planned)
 
         await asyncio.sleep(max(0, start - perf_counter()))
-        cpu = thread_time()
+        cpu = process_time()
         jobs = [issue(conn) for conn in self.connections]
         if rate is not None:
             jobs.append(self.schedule(queue, rate, rate * seconds))
         await asyncio.gather(*jobs)
         if rate is not None:
             await asyncio.sleep(max(0, self.stop - perf_counter()))
-        return self.metrics, self.resets, 100 * (thread_time() - cpu) / (perf_counter() - start)
+        return self.metrics, self.resets, 100 * (process_time() - cpu) / (perf_counter() - start)
