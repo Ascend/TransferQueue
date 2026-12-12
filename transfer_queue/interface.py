@@ -806,8 +806,7 @@ def kv_update(
         fields: New values keyed by field name.
         merge_fn: ``merge_fn(old, new) -> stored`` for fields the key already holds,
             hidden ones included. SimpleStorage runs it once per field on the unit
-            that owns the sample. Return a new value without mutating ``old`` in place
-            so a failed multi-field update leaves existing stored values unchanged.
+            that owns the sample. Return a new value without mutating ``old`` in place.
         finalize: If False, the updated fields stay hidden from consumers until an update
             with True (the default), so a field built over several updates never shows an
             intermediate value. Hiding a field that is already ready is not guaranteed:
@@ -824,8 +823,8 @@ def kv_update(
         NotImplementedError: If the storage backend is not SimpleStorage.
 
     Note:
-        A timeout has an unknown outcome because the storage unit may finish the
-        merge after the caller stops waiting. Do not blindly retry a merge.
+        A failed controller notification does not roll back committed writes.
+        A timeout leaves the outcome unknown. Do not blindly retry a merge.
     """
     tq_client = _maybe_create_tq_client()
     return tq_client._run_coroutine(
