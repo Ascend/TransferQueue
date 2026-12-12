@@ -284,6 +284,8 @@ Prebuilt Linux (`x86_64` and `aarch64`) wheels bundle the compiled Rust Controll
 
 For detailed performance benchmarks, please refer to [the full benchmark report](https://www.yuque.com/haomingzi-lfse7/lhp4el/gg98e39q8n10830e?singleDoc#).
 
+To compare metadata throughput and latency across revisions without running storage, see the [Controller benchmark](scripts/controller_benchmark/README.md).
+
 ### Stress Test
 Beyond throughput, we also validated stability under high concurrency. We provide a [stress test report](https://www.yuque.com/haomingzi-lfse7/lhp4el/mt0vedqy7c337pgg?singleDoc#) that demonstrates more than **8192 concurrent clients writing 2 TB of data** into TransferQueue across 4 nodes. The system remains stable without any crashes or data loss.
 
