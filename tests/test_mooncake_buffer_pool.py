@@ -756,8 +756,6 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
 
 
 def test_merges_adjacent_rows_into_one_copy(store, monkeypatch):
-    # Adjacent rows within each field coalesce into one copy on both put and get, while
-    # non-adjacent rows, singletons, and 0-byte tensors stay separate or are skipped.
     client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
     fields = [torch.arange(12, dtype=torch.float32).reshape(3, 4), torch.arange(6, dtype=torch.int16).reshape(3, 2)]
     gapped = torch.arange(9, dtype=torch.float32).reshape(3, 3)
@@ -782,8 +780,9 @@ def test_merges_adjacent_rows_into_one_copy(store, monkeypatch):
 
     copies = 0
     got = client.get(keys, [tuple(v.shape) for v in values], [v.dtype for v in values])
-    # On get, allocate_empty_tensors packs g0 and g2 contiguously in the float32 block.
-    assert copies == 4
+    # GET allocates one block per dtype. The shorter g0 and g2 rows now sit
+    # directly after the f0 rows, so all float32 rows share one copy.
+    assert copies == 3
     for actual, expected in zip(got, values, strict=True):
         assert actual.shape == expected.shape and torch.equal(actual, expected)
     assert not store.registered

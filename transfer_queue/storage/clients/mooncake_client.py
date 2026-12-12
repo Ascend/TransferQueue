@@ -107,57 +107,54 @@ def _release_encoded_items(encoded_batch: Iterable[list[serial_utils.bytestr]]) 
         encoded.clear()
 
 
-def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], offsets: list[int], *, to_buffer: bool) -> None:
-    """Copy between a pooled buffer and tensors, one ``copy_`` per run of adjacent rows.
+def _tight_layout(group: list[int], batch_ptrs: list[int], nbytes: list[int]) -> tuple[list[int], list[int], int]:
+    """Order ``group`` by tensor address and pack slots back-to-back with no padding."""
+    order = sorted(range(len(group)), key=lambda pos: batch_ptrs[group[pos]])
+    offsets = [0] * len(group)
+    off = 0
+    for pos in order:
+        offsets[pos] = off
+        off += nbytes[pos]
+    return order, offsets, off
 
-    Offsets must come from ``_aligned_offsets`` so equal-width rows are evenly spaced in the
-    pooled buffer. Views are dropped even when a copy raises: the pool refuses to return a
-    buffer while an exported view of it is alive, and an exception would otherwise keep it in
-    its frame.
-    """
-    if len(tensors) != len(offsets):
-        raise ValueError("tensors and offsets must have the same length")
 
-    start = 0
-    while start < len(tensors):
-        first, end = tensors[start], start + 1
-        width = first.nbytes
-        if width:
-            if first.is_contiguous():
-                base, storage, dtype = first.data_ptr(), first.untyped_storage(), first.dtype
-                while end < len(tensors):
-                    row = tensors[end]
-                    if (
-                        row.nbytes != width
-                        or row.data_ptr() != base + (end - start) * width
-                        or row.dtype is not dtype
-                        or row.untyped_storage() is not storage
-                        or not row.is_contiguous()
-                    ):
-                        break
-                    end += 1
+def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], *, to_buffer: bool) -> None:
+    """Copy contiguous CPU tensors in ``_tight_layout`` order, merging adjacent rows in the same storage."""
+    if not any(t.nbytes for t in tensors):
+        return
 
-            rows, cols = end - start, first.numel()
-            if rows == 1:
-                data = first
-                staged = torch.frombuffer(lease.buffer, dtype=first.dtype, count=cols, offset=offsets[start]).view(
-                    first.shape
-                )
+    data = torch.empty(0, dtype=torch.uint8)
+    staged = torch.frombuffer(lease.buffer, dtype=torch.uint8)
+    try:
+        offset = 0
+        index, count = 0, len(tensors)
+        while index < count:
+            first = tensors[index]
+            index += 1
+            run_bytes = first.nbytes
+            if not run_bytes:
+                continue
+
+            base = first.data_ptr()
+            storage = first.untyped_storage()
+            while index < count:
+                row = tensors[index]
+                row_bytes = row.nbytes
+                if row_bytes and (row.data_ptr() != base + run_bytes or row.untyped_storage() is not storage):
+                    break
+                run_bytes += row_bytes
+                index += 1
+
+            data.set_(storage, base - storage.data_ptr(), (run_bytes,))
+            if to_buffer:
+                staged.narrow(0, offset, run_bytes).copy_(data)
             else:
-                stride = (offsets[start + 1] - offsets[start]) // first.element_size()
-                data = first.as_strided((rows, cols), (cols, 1))
-                staged = torch.frombuffer(
-                    lease.buffer, dtype=first.dtype, count=(rows - 1) * stride + cols, offset=offsets[start]
-                ).as_strided((rows, cols), (stride, 1))
-
-            try:
-                if to_buffer:
-                    staged.copy_(data)
-                else:
-                    data.copy_(staged)
-            finally:
-                del staged
-        start = end
+                data.copy_(staged.narrow(0, offset, run_bytes))
+            offset += run_bytes
+    finally:
+        # A traceback can keep this frame alive. Drop the exported view
+        # before the caller returns the buffer to the pool.
+        del staged
 
 
 @StorageClientFactory.register("MooncakeStoreClient")
@@ -414,7 +411,7 @@ class MooncakeStoreClient(StorageKVClient):
         ):
             fallback: list[int] = []
             for group in split_by_bytes(batch_sizes, self._pool_share_bytes):
-                fallback += self._write_via_buffer_pool(group, batch_keys, batch_sizes, batch_tensors)
+                fallback += self._write_via_buffer_pool(group, batch_keys, batch_ptrs, batch_sizes, batch_tensors)
             if not fallback:
                 return
             batch_keys = [batch_keys[i] for i in fallback]
@@ -436,6 +433,7 @@ class MooncakeStoreClient(StorageKVClient):
         self,
         group: list[int],
         batch_keys: list[str],
+        batch_ptrs: list[int],
         batch_nbytes: list[int],
         batch_tensors: list[Tensor],
     ) -> list[int]:
@@ -446,14 +444,15 @@ class MooncakeStoreClient(StorageKVClient):
         is never leased.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        offsets, total = _aligned_offsets(nbytes)
+        order, offsets, total = _tight_layout(group, batch_ptrs, nbytes)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group
 
+        keys = [batch_keys[i] for i in group]
+        tensors = [batch_tensors[group[pos]] for pos in order]
         with _leased_buffer(lease, "send"):
-            _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=True)
-            keys = [batch_keys[i] for i in group]
+            _copy_between_buffer_and_tensors(lease, tensors, to_buffer=True)
             self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
         return []
 
@@ -644,7 +643,9 @@ class MooncakeStoreClient(StorageKVClient):
         # transfer) instead of paying it per group.
         fallback: list[int] = []
         for group in split_by_bytes(batch_nbytes, self._pool_share_bytes):
-            fallback += self._read_via_buffer_pool(group, batch_keys, batch_nbytes, batch_buffer_tensors)
+            fallback += self._read_via_buffer_pool(
+                group, batch_keys, batch_buffer_ptrs, batch_nbytes, batch_buffer_tensors
+            )
         if fallback:
             self._read_into_registered_tensors(
                 [batch_keys[i] for i in fallback],
@@ -667,6 +668,7 @@ class MooncakeStoreClient(StorageKVClient):
         self,
         group: list[int],
         batch_keys: list[str],
+        batch_ptrs: list[int],
         batch_nbytes: list[int],
         batch_tensors: list[Tensor],
     ) -> list[int]:
@@ -677,15 +679,16 @@ class MooncakeStoreClient(StorageKVClient):
         that headroom belongs to the other workers and to mooncake's own staging.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        offsets, total = _aligned_offsets(nbytes)
+        order, offsets, total = _tight_layout(group, batch_ptrs, nbytes)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group
 
         keys = [batch_keys[i] for i in group]
+        tensors = [batch_tensors[group[pos]] for pos in order]
         with _leased_buffer(lease, "receive"):
             self._batch_get_into_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
-            _copy_between_buffer_and_tensors(lease, [batch_tensors[i] for i in group], offsets, to_buffer=False)
+            _copy_between_buffer_and_tensors(lease, tensors, to_buffer=False)
         return []
 
     def _acquire_buffer(self, nbytes: int):
