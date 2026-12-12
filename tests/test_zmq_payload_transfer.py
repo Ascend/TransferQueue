@@ -854,7 +854,6 @@ async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
         )
         assert packed["arr"][0].flags.writeable
         packed["arr"][0][0] = 99
-        assert packed["arr"][0][0] == 99
 
         # Mutating the client's returned array must not affect what the storage unit holds.
         second = await client.request(
@@ -864,3 +863,4 @@ async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
 
     assert second.payload is not None
     assert second.payload["arr"][0][0] == 0
+    assert packed["arr"][0][0] == 99
