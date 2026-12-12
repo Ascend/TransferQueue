@@ -25,11 +25,14 @@ from msgspec import msgpack
 from tensordict import TensorDict
 
 from transfer_queue.metadata import BatchMeta
+from transfer_queue.utils import serial_utils
 from transfer_queue.utils.serial_utils import (
     _PICKLE_FALLBACK_SENTINEL,
     CUSTOM_TYPE_BATCH_META,
+    CUSTOM_TYPE_TENSOR_LIST,
     MsgpackDecoder,
     MsgpackEncoder,
+    PackedTensorList,
     _is_pickle_fallback,
     decode,
     decode_field_schema,
@@ -38,6 +41,70 @@ from transfer_queue.utils.serial_utils import (
     validate_metadata_dicts,
 )
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQMessageDecodeError, ZMQRequestType
+
+
+def test_tensor_list_extension_keeps_row_shapes_and_copies_readonly_input_once():
+    flat = torch.arange(5, dtype=torch.bfloat16)
+    shapes = [(), (0, 3), (2, 2)]
+    header, buffer = encode(PackedTensorList(flat, shapes))
+    ext = msgpack.decode(header)
+    assert ext.code == CUSTOM_TYPE_TENSOR_LIST == 7
+    assert msgpack.decode(ext.data) == [["bfloat16", [[], [0, 3], [2, 2]], 1]]
+    immutable = bytes(buffer)
+    result = decode([header, immutable])
+    assert isinstance(result, list)
+    torch.testing.assert_close(result, [flat[0], flat[:0].view(0, 3), flat[1:].view(2, 2)])
+    assert result[0].untyped_storage() is result[2].untyped_storage()
+    result[0].fill_(42)
+    assert immutable == bytes(buffer)
+    assert result[2][0, 0].item() == 1
+
+
+def test_large_tensor_list_splits_on_row_boundaries_without_copying(monkeypatch):
+    monkeypatch.setattr(serial_utils, "_TENSOR_LIST_FRAME_BYTES", 8)
+    flat = torch.arange(20, dtype=torch.int16)[2:17]
+    shapes = [(2,), (0,), (1, 2), (6,), (), (2, 2)]
+    frames = encode(PackedTensorList(flat, shapes))
+    assert [frame.nbytes for frame in frames[1:]] == [8, 12, 2, 8]
+    rows = decode(frames)
+    offset = 0
+    for row, shape in zip(rows, shapes, strict=True):
+        assert row.shape == shape
+        if row.numel():
+            assert row.data_ptr() == flat[offset].data_ptr()
+        offset += row.numel()
+    assert offset == flat.numel()
+    with pytest.raises(ValueError, match="frame index"):
+        decode(frames[:-1])
+
+
+def test_tensor_list_pickle_fallback_returns_only_selected_rows():
+    flat = torch.arange(1000)[10:15]
+    frames = encode({"rows": PackedTensorList(flat, [(2,), (3,)]), "large": 2**70})
+    assert _is_pickle_fallback(frames[0])
+    result = decode(frames)
+    assert result["large"] == 2**70
+    assert isinstance(result["rows"], list)
+    torch.testing.assert_close(result["rows"], [flat[:2], flat[2:]])
+    assert result["rows"][0].untyped_storage().nbytes() == flat.nbytes
+
+
+@pytest.mark.parametrize(
+    "meta, reason",
+    [
+        (["int32", [[1]], 0], "frame index"),
+        (["int32", [[1]], 2], "frame index"),
+        (["int32", [[-1]], 1], "shapes"),
+        (["int32", [], 1], "shapes"),
+        (["int32", [[0], []], 1], "expected 4"),
+        (["int32", [[1], [2]], 1], "expected 12"),
+        (["bad_dtype", [[], []], 1], "Invalid Torch dtype"),
+    ],
+)
+def test_tensor_list_rejects_invalid_metadata(meta, reason):
+    header = msgpack.encode(msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode([meta])))
+    with pytest.raises(ZMQMessageDecodeError, match=reason):
+        ZMQMessage.deserialize([header, b"12345678"])
 
 
 def test_batch_meta_round_trips_through_native_msgpack():

@@ -17,6 +17,7 @@
 # This implementation is inspired by https://github.com/vllm-project/vllm/blob/main/vllm/v1/serial_utils.py
 
 
+import math
 import pickle
 import struct
 import warnings
@@ -42,6 +43,8 @@ CUSTOM_TYPE_TENSOR = 3  # For tensor with buffer reference
 CUSTOM_TYPE_NESTED_TENSOR = 4  # For nested tensor (strided or jagged)
 CUSTOM_TYPE_NUMPY = 5  # For numpy ndarray with buffer reference
 CUSTOM_TYPE_BATCH_META = 6  # Plain MessagePack metadata in the extension payload
+CUSTOM_TYPE_TENSOR_LIST = 7  # Row shapes and frame references for one column
+_TENSOR_LIST_FRAME_BYTES = 8 * 1024 * 1024
 
 # 0xC1 is permanently reserved (invalid) in msgpack spec — safe to use as pickle fallback sentinel.
 _PICKLE_FALLBACK_SENTINEL = b"\xc1\xfe\xed"
@@ -59,6 +62,45 @@ warnings.filterwarnings(action="ignore", message=r"The given buffer is not writa
 # This enables the global _encoder/_decoder instances to be safely used across threads
 _encoder_aux_buffers: ContextVar[list[bytestr] | None] = ContextVar("encoder_aux_buffers", default=None)
 _decoder_aux_buffers: ContextVar[Sequence[bytestr] | None] = ContextVar("decoder_aux_buffers", default=None)
+
+
+class PackedTensorList:
+    """Internal opt-in for one column. Ordinary lists still use the per-item codec."""
+
+    __slots__ = ("flat", "shapes")
+
+    def __init__(self, flat: torch.Tensor, shapes: list[tuple[int, ...]]):
+        self.flat = flat
+        self.shapes = shapes
+
+    def chunks(self):
+        """Keep whole rows together while avoiding large receive buffers."""
+        if self.flat.nbytes <= _TENSOR_LIST_FRAME_BYTES:
+            yield self.flat, self.shapes
+            return
+        limit = _TENSOR_LIST_FRAME_BYTES // self.flat.element_size()
+        start = offset = count = 0
+        for i, shape in enumerate(self.shapes):
+            length = math.prod(shape)
+            if count and count + length > limit:
+                yield self.flat.narrow(0, offset, count), self.shapes[start:i]
+                start = i
+                offset += count
+                count = 0
+            count += length
+        yield self.flat.narrow(0, offset, count), self.shapes[start:]
+
+    def __reduce__(self):
+        # The whole message can fall back to pickle. A slice may share storage
+        # with rows outside this reply, so serialize only the selected elements.
+        return _split_tensor_list, (self.flat.clone(), self.shapes)
+
+
+def _split_tensor_list(flat: torch.Tensor, shapes: list[tuple[int, ...]]) -> list[torch.Tensor]:
+    if shapes.count(shapes[0]) == len(shapes):
+        return list(flat.view(len(shapes), *shapes[0]).unbind())
+    rows = flat.split([math.prod(shape) for shape in shapes])
+    return [row if row.shape == shape else row.view(shape) for row, shape in zip(rows, shapes, strict=True)]
 
 
 class MsgpackEncoder:
@@ -106,6 +148,13 @@ class MsgpackEncoder:
         """
         if isinstance(obj, torch.Tensor):
             return self._encode_tensor(obj)
+
+        if isinstance(obj, PackedTensorList):
+            chunks = []
+            for flat, shapes in obj.chunks():
+                dtype, _, idx = self._encode_regular_tensor_meta(flat)
+                chunks.append((dtype, shapes, idx))
+            return msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode(chunks))
 
         # Handle TensorDict explicitly for recursive zero-copy
         if isinstance(obj, TensorDictBase):
@@ -303,7 +352,7 @@ class MsgpackDecoder:
             # If tensordict not available, return as dict
             return obj
 
-    def _decode_tensor(self, meta: tuple) -> torch.Tensor:
+    def _decode_tensor(self, meta: tuple, *, writable: bool = False) -> torch.Tensor:
         """Decode tensor from (dtype, shape, buffer_idx) tuple."""
         dtype, shape, idx = meta
         buffer = self.aux_buffers[idx]
@@ -312,10 +361,26 @@ class MsgpackDecoder:
         if not buffer:  # Handle empty tensors
             return torch.empty(shape, dtype=torch_dtype)
 
+        if writable and memoryview(buffer).readonly:
+            buffer = bytearray(buffer)
+
         # Create uint8 tensor from buffer, then view as original dtype and reshape
         arr = torch.frombuffer(buffer, dtype=torch.uint8)
         # Convert back to proper shape & type
         return arr.view(torch_dtype).view(shape)
+
+    def _decode_tensor_rows(self, dtype: str, shapes: list[tuple[int, ...]], idx: int) -> list[torch.Tensor]:
+        if not 0 < idx < len(self.aux_buffers):
+            raise ValueError(f"Invalid tensor list frame index {idx}")
+        if not shapes or any(dim < 0 for shape in shapes for dim in shape):
+            raise ValueError("Invalid tensor list shapes")
+        count = sum(map(math.prod, shapes))
+        expected = count * parse_torch_dtype(dtype, "tensor list").itemsize
+        actual = memoryview(self.aux_buffers[idx]).nbytes
+        if actual != expected:
+            raise ValueError(f"Tensor list frame {idx} has {actual} bytes, expected {expected}")
+        flat = self._decode_tensor((dtype, (count,), idx), writable=True)
+        return _split_tensor_list(flat, shapes)
 
     def _decode_nested_tensor(self, nested_meta: dict) -> torch.Tensor:
         """Decode nested tensor from serialized sub-tensors."""
@@ -359,6 +424,14 @@ class MsgpackDecoder:
         if code == CUSTOM_TYPE_TENSOR:
             meta = pickle.loads(data)
             return self._decode_tensor(meta)
+        if code == CUSTOM_TYPE_TENSOR_LIST:
+            chunks = msgpack.decode(data, type=list[tuple[str, list[tuple[int, ...]], int]])
+            if not chunks:
+                raise ValueError("Empty tensor list extension")
+            rows = []
+            for chunk in chunks:
+                rows.extend(self._decode_tensor_rows(*chunk))
+            return rows
         if code == CUSTOM_TYPE_NESTED_TENSOR:
             nested_meta = pickle.loads(data)
             return self._decode_nested_tensor(nested_meta)
