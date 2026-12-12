@@ -28,12 +28,11 @@ from uuid import uuid4
 
 import psutil
 import ray
-import zmq
-import zmq.asyncio
 
 from transfer_queue.utils.enum_utils import ExplicitEnum, Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode, encode
+from transfer_queue.utils.zmq_backend import AsyncSocket, zmq
 
 logger = get_logger(__name__)
 
@@ -362,7 +361,8 @@ def create_zmq_socket(
         identity: Optional socket identity
     """
     mem = psutil.virtual_memory()
-    socket = ctx.socket(socket_type)
+    # The backend's asyncio socket class keeps RCVTIMEO/SNDTIMEO working on both bindings.
+    socket = ctx.socket(socket_type, AsyncSocket) if isinstance(ctx, zmq.asyncio.Context) else ctx.socket(socket_type)
 
     # Enable IPv6 if the IP address is IPv6
     if is_ipv6_address(ip):

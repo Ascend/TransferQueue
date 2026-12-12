@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 import torch
-import zmq
 from omegaconf import DictConfig
 from tensordict import NonTensorStack, TensorDict
 
@@ -43,6 +42,7 @@ from transfer_queue.storage.payload_transfer import (
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import _pack_tensor_values
+from transfer_queue.utils.zmq_backend import CONTEXT_SOCKET_LIMIT, zmq
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
@@ -250,6 +250,8 @@ class AsyncSimpleStorageManager(StorageManager):
         context ceiling does not. At a few thousand units the product passes ZMQ_MAX_SOCKETS,
         where a lease fails with EMFILE instead of degrading.
         """
+        if not CONTEXT_SOCKET_LIMIT:
+            return
         try:
             budget = self.zmq_context.get(zmq.MAX_SOCKETS)
         except zmq.ZMQError:  # pragma: no cover - context already terminating

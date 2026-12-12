@@ -27,8 +27,6 @@ from uuid import uuid4
 
 import ray
 import torch
-import zmq
-import zmq.asyncio
 from omegaconf import DictConfig
 from tensordict import NonTensorStack, TensorDict
 from torch import Tensor
@@ -38,6 +36,7 @@ from transfer_queue.storage.clients.base import StorageClientFactory
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import _pack_tensor_values
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     STORAGE_MANAGER_IDENTITY_PREFIX,
     ZMQMessage,

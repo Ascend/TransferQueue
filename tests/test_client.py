@@ -19,13 +19,13 @@ from unittest.mock import patch
 
 import pytest
 import torch
-import zmq
 from tensordict import NonTensorStack, TensorDict
 
 from transfer_queue import TransferQueueClient
 from transfer_queue.client import AsyncTransferQueueClient
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
     ZMQRequestType,

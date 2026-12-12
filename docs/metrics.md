@@ -61,7 +61,7 @@ Steps:
 | `TQ_METRICS_COLLECT_INTERVAL` | `10` | Background collection interval (seconds) |
 | `TQ_METRICS_STORAGE_TIMEOUT` | `5` | ZMQ timeout for storage unit queries (seconds) |
 | `TQ_ACCEPT_PROBE_INTERVAL` | `0` (off) | Accept-queue sampling period (seconds); enables the accept-queue metrics below |
-| `TQ_STORAGE_ZMQ_BACKLOG` | `4096` | Accept-queue depth for the storage unit's listening socket |
+| `TQ_STORAGE_ZMQ_BACKLOG` | `4096` | Accept-queue depth for the storage unit's listening socket (pyzmq only; pyomq uses 1024) |
 
 ## Architecture
 
@@ -168,7 +168,7 @@ drop counters are cumulative since the probe started, so use `rate()` on them.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `tq_storage_accept_queue_backlog` | Gauge | `storage_unit_id` | Configured accept-queue depth (`TQ_STORAGE_ZMQ_BACKLOG`) |
+| `tq_storage_accept_queue_backlog` | Gauge | `storage_unit_id` | Accept-queue depth of the listening socket (`TQ_STORAGE_ZMQ_BACKLOG`, or 1024 with pyomq) |
 | `tq_storage_accept_queue_peak` | Gauge | `storage_unit_id` | Deepest accept-queue occupancy seen by the probe |
 | `tq_storage_accept_queue_peak_utilization_ratio` | Gauge | `storage_unit_id` | Peak occupancy as a fraction of the backlog |
 | `tq_storage_socket_drops` | Gauge | `storage_unit_id` | Connections dropped on this listening socket since the probe started |

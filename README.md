@@ -215,6 +215,8 @@ pip install TransferQueue
 ```
 Prebuilt Linux (`x86_64` and `aarch64`) wheels bundle the compiled Rust Controller extension, so no Rust toolchain is required at runtime.
 
+On Python 3.12+, sockets use [pyomq](https://pypi.org/project/pyomq/), a pyzmq-compatible binding over the Rust ZMTP engine OMQ; older Pythons use pyzmq. Set `TQ_ZMQ_BACKEND=pyzmq` (or `pyomq`) to force one. Both speak ZMTP 3.x, so mixed processes interoperate.
+
 ### Install from source code
 
 1. Clone the source code from the GitHub repository

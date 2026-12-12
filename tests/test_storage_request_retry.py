@@ -22,7 +22,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import numpy as np
 import pytest
 import torch
-import zmq
 from tensordict import TensorDict
 
 from transfer_queue.metadata import BatchMeta
@@ -39,6 +38,7 @@ from transfer_queue.storage.payload_transfer import (
 )
 from transfer_queue.utils import common
 from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
 

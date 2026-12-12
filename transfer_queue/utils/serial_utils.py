@@ -29,12 +29,12 @@ import cloudpickle
 import msgspec
 import numpy as np
 import torch
-import zmq
 from msgspec import msgpack
 from tensordict import TensorDictBase
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.zmq_backend import zmq
 
 CUSTOM_TYPE_PICKLE = 1
 CUSTOM_TYPE_CLOUDPICKLE = 2

@@ -21,7 +21,6 @@ import numpy as np
 import pytest
 import ray
 import torch
-import zmq
 from msgspec import msgpack
 
 from transfer_queue.client import AsyncTransferQueueClient
@@ -29,6 +28,7 @@ from transfer_queue.controller import TQ_CONTROLLER_ZMQ_MAX_SOCKETS, TransferQue
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage.managers.base import StorageManager
 from transfer_queue.utils.checkpoint_utils import validate_checkpoint
+from transfer_queue.utils.zmq_backend import CONTEXT_SOCKET_LIMIT, zmq
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, create_zmq_socket
 
 # Set up logging
@@ -1643,6 +1643,7 @@ class TestTransferQueueControllerCheckpoint:
         print("✓ load_checkpoint raises on missing file")
 
 
+@pytest.mark.skipif(not CONTEXT_SOCKET_LIMIT, reason="OMQ has no per-context socket ceiling")
 class TestControllerSocketBudget:
     """The controller's context must hold more sockets than libzmq's default 1023.
 

@@ -93,16 +93,10 @@ macro_rules! log_info {
     };
 }
 
-macro_rules! log_warn {
-    ($id:expr, $($arg:tt)*) => {
-        $crate::log::emit($crate::log::Level::Warning, $id, format_args!($($arg)*))
-    };
-}
-
 macro_rules! log_error {
     ($id:expr, $($arg:tt)*) => {
         $crate::log::emit($crate::log::Level::Error, $id, format_args!($($arg)*))
     };
 }
 
-pub(crate) use {log_debug, log_error, log_info, log_warn};
+pub(crate) use {log_debug, log_error, log_info};

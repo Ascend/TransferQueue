@@ -50,7 +50,6 @@ import numpy as np
 import psutil
 import ray
 import torch
-import zmq
 
 from transfer_queue.storage.exceptions import StorageKeyNotFoundError as StorageKeyNotFoundError
 from transfer_queue.storage.payload_transfer import (
@@ -68,6 +67,7 @@ from transfer_queue.utils.common import get_env_bool, set_pytorch_auto_parallel_
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
+from transfer_queue.utils.zmq_backend import ATOMIC_SEND_MULTIPART, LISTEN_BACKLOG_OPTION, zmq
 from transfer_queue.utils.zmq_utils import (
     STORAGE_CLIENT_IDENTITY_PREFIXES,
     ZMQMessage,
@@ -117,6 +117,7 @@ class _SSDValueRef:
 
 
 # Accept-queue depth for the client-facing ROUTER. A full queue loses connections silently.
+# pyzmq only: OMQ listeners use a fixed backlog of 1024.
 TQ_STORAGE_ZMQ_BACKLOG = int(os.environ.get("TQ_STORAGE_ZMQ_BACKLOG", 4096))
 
 # Accept-queue sampling period in seconds; 0 disables the probe. Keep sub-second.
@@ -1008,7 +1009,8 @@ class SimpleStorageUnit:
         self._node_ip = get_node_ip_address()
 
         self.put_get_socket = create_zmq_socket(self.zmq_context, zmq.ROUTER, self._node_ip)
-        self.put_get_socket.setsockopt(zmq.BACKLOG, TQ_STORAGE_ZMQ_BACKLOG)
+        if LISTEN_BACKLOG_OPTION:
+            self.put_get_socket.setsockopt(zmq.BACKLOG, TQ_STORAGE_ZMQ_BACKLOG)
 
         while True:
             try:
@@ -1204,9 +1206,13 @@ class SimpleStorageUnit:
         prepared = [
             part
             if isinstance(part, zmq.Frame)
-            else zmq.Frame(memoryview(part), copy=None, copy_threshold=router_socket.copy_threshold)
+            else zmq.Frame(memoryview(part), copy=None, copy_threshold=zmq.COPY_THRESHOLD)
             for part in (identity, *response_frames)
         ]
+        if ATOMIC_SEND_MULTIPART:
+            # Queued whole or not at all, so a failure cannot leave a partial envelope behind.
+            router_socket.send_multipart(prepared, copy=False)
+            return
         last = len(prepared) - 1
         sent_partial = False
         try:

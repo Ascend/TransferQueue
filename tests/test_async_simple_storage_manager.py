@@ -22,7 +22,6 @@ import numpy as np
 import pytest
 import pytest_asyncio
 import torch
-import zmq
 from tensordict import NonTensorStack, TensorDict
 
 from transfer_queue.controller import TransferQueueController
@@ -31,6 +30,7 @@ from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
 
@@ -218,7 +218,7 @@ async def test_async_storage_manager_error_handling():
     # Mock ZMQ operations
     with (
         patch("transfer_queue.storage.managers.base.create_zmq_socket") as mock_create_socket,
-        patch("zmq.Poller") as mock_poller,
+        patch.object(zmq, "Poller") as mock_poller,
     ):
         # Create mock socket with proper sync methods
         mock_socket = Mock()

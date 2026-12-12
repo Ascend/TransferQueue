@@ -27,7 +27,6 @@ from threading import Thread
 from unittest.mock import patch
 
 import pytest
-import zmq
 
 import transfer_queue.utils.zmq_utils as zmq_utils
 from transfer_queue.client import AsyncTransferQueueClient, TransferQueueClient
@@ -35,6 +34,7 @@ from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage.managers.base import StorageManager
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_backend import CONTEXT_SOCKET_LIMIT, TQ_ZMQ_BACKEND, zmq
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
 
@@ -150,6 +150,7 @@ async def test_shared_context_reused_across_concurrent_calls(echo_controller, mo
     client.close()
 
 
+@pytest.mark.skipif(TQ_ZMQ_BACKEND != "pyzmq", reason="pyomq 0.30 contexts have no get()")
 def test_client_context_has_fixed_io_thread_pool(echo_controller):
     client = AsyncTransferQueueClient(
         client_id="client_fixed_context_pool",
@@ -187,7 +188,7 @@ def _no_context_left_open():
         created.append(ctx)
         return ctx
 
-    with patch("zmq.asyncio.Context", side_effect=_spy):
+    with patch.object(zmq.asyncio, "Context", side_effect=_spy):
         try:
             yield created
         finally:
@@ -236,6 +237,8 @@ def test_invalid_max_sockets_does_not_leak_a_context(echo_controller):
                 )
             assert created == [], "the lower bound needs no context, so none should be built"
 
+    if not CONTEXT_SOCKET_LIMIT:
+        return  # OMQ has no per-context socket ceiling to exceed.
     # Above ZMQ_SOCKET_LIMIT: this one genuinely needs a live context, so it must be
     # destroyed rather than hoisted.
     with _no_context_left_open() as created:
@@ -294,6 +297,7 @@ def test_each_scenario_gets_its_own_pool(echo_controller):
     client.close()
 
 
+@pytest.mark.skipif(not CONTEXT_SOCKET_LIMIT, reason="OMQ has no per-context socket ceiling")
 @pytest.mark.parametrize(
     "pool_size, units, warns",
     [

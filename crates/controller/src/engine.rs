@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rmpv::Value;
+use tokio::sync::Notify;
 
 use crate::Result;
 use crate::sampler::{SamplerBackend, SamplerSlot, StateReader, active_sampler};
@@ -29,7 +30,7 @@ pub struct ControllerEngine {
     state: Arc<Mutex<ControllerState>>,
     sampler: Arc<SamplerSlot>,
     metrics_enabled: Arc<AtomicBool>,
-    stopping: Arc<AtomicBool>,
+    stop: Arc<Notify>,
     worker: Option<JoinHandle<Result<()>>>,
 }
 
@@ -49,21 +50,27 @@ impl ControllerEngine {
         let worker_sampler = Arc::clone(&sampler);
         let metrics_enabled = Arc::new(AtomicBool::new(false));
         let worker_metrics = Arc::clone(&metrics_enabled);
-        let stopping = Arc::new(AtomicBool::new(false));
-        let worker_stopping = Arc::clone(&stopping);
+        let stop = Arc::new(Notify::new());
+        let worker_stop = Arc::clone(&stop);
         let (ready, started) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("tq-controller".into())
             .spawn(move || {
-                let sockets = Sockets::bind(ip)?;
-                ready.send(sockets.ports())?;
-                sockets.run(
-                    &worker_stopping,
-                    &controller_id,
-                    &worker_state,
-                    &worker_sampler,
-                    &worker_metrics,
-                )
+                // Requests decode and dispatch on this thread; OMQ's own IO thread does the socket I/O.
+                let runtime = tokio::runtime::Builder::new_current_thread().build()?;
+                runtime.block_on(async {
+                    let sockets = Sockets::bind(ip).await?;
+                    ready.send(sockets.ports())?;
+                    sockets
+                        .run(
+                            &worker_stop,
+                            &controller_id,
+                            &worker_state,
+                            &worker_sampler,
+                            &worker_metrics,
+                        )
+                        .await
+                })
             })?;
         let Ok(ports) = started.recv() else {
             join(worker)?;
@@ -74,7 +81,7 @@ impl ControllerEngine {
             state,
             sampler,
             metrics_enabled,
-            stopping,
+            stop,
             worker: Some(worker),
         })
     }
@@ -194,7 +201,8 @@ impl ControllerEngine {
 
     pub fn close(&mut self) -> Result<()> {
         if let Some(worker) = self.worker.take() {
-            self.stopping.store(true, Ordering::Release);
+            // A stored permit wakes the worker even if it is busy dispatching right now.
+            self.stop.notify_one();
             join(worker)?;
         }
         Ok(())
