@@ -35,11 +35,14 @@ class Metrics:
 def summarize(samples, seconds, rate):
     import numpy as np
 
-    def percentiles(arrays):
+    def percentiles(arrays, unsent):
         values = np.concatenate(arrays)
+        labels = ("p50", "p95", "p99")
         if not values.size:
+            if rate is not None and unsent:
+                return dict.fromkeys(labels)
             raise RuntimeError("No replies for one of the operations. Increase the duration or reduce the load.")
-        return dict(zip(("p50", "p95", "p99"), np.percentile(values, [50, 95, 99]).tolist(), strict=True))
+        return dict(zip(labels, np.percentile(values, [50, 95, 99]).tolist(), strict=True))
 
     completed = [0] * seconds
     operations = {}
@@ -47,14 +50,15 @@ def summarize(samples, seconds, rate):
         metrics = [worker[name] for worker, _, _ in samples]
         counts = [sum(m.completed[i] for m in metrics) for i in range(seconds)]
         completed = [a + b for a, b in zip(completed, counts, strict=True)]
+        unsent = sum(m.unsent for m in metrics)
         ops = operations[name] = {
             "rps": sum(counts) / seconds,
             "replies": sum(len(m.rpc_ms) for m in metrics),
-            "unsent": sum(m.unsent for m in metrics),
-            "rpc_ms": percentiles([m.rpc_ms for m in metrics]),
+            "unsent": unsent,
+            "rpc_ms": percentiles([m.rpc_ms for m in metrics], unsent),
         }
         if rate is not None:
-            ops["scheduled_ms"] = percentiles([m.scheduled_ms for m in metrics])
+            ops["scheduled_ms"] = percentiles([m.scheduled_ms for m in metrics], unsent)
 
     result = {
         "target_rps": rate,

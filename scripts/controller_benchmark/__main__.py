@@ -176,6 +176,8 @@ def environment(config, cpus, root=None):
 
 
 def metric(value, old):
+    if value is None:
+        return "N/A"
     delta = f" ({value / old - 1:+.1%})" if old else ""
     return f"{value:.2f}{delta}"
 

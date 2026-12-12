@@ -49,7 +49,9 @@ Both options add measurements after closed-loop and can be combined. `--rate` co
 requests per second across all connections. Fixed-rate windows schedule arrivals independently of
 replies. Each driver queues pending requests up to the largest of 32, its connection count and
 roughly a quarter second of arrivals. Excess arrivals, and queued requests still unstarted more
-than 5 seconds past the window end, are counted as unsent.
+than 5 seconds past the window end, are counted as unsent. If all requests for an operation
+go unsent, the window is unsustainable. Its missing latency percentiles appear as `N/A` in
+the console and `null` in JSON. Capacity search can still check lower rates.
 
 `--capacity` searches a grid in steps of approximately 1% of closed-loop throughput.
 Short probes locate a candidate boundary. For each budget (default 25 and 50 ms), the reported rate

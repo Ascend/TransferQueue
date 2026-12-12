@@ -282,6 +282,38 @@ def test_fixed_rate_drain_grace_bounds_overload_and_conserves_arrivals():
     assert sum(op["unsent"] for op in result["operations"].values()) > 0
 
 
+def test_unsent_operations_report_missing_latency_and_capacity_search_continues(capsys):
+    # One slow Fetch ties up the only connection until the other three arrivals expire.
+    ops = {name: Metrics(unsent=1) for name in OPERATIONS}
+    ops["fetch"].rpc_ms.append(6100)
+    ops["fetch"].scheduled_ms.append(6100)
+    overload = summarize([(ops, 0, 50)], 1, 4)
+    assert not overload["sustained"]
+    assert p99s(overload) == {"fetch": 6100, "kv": None, "notify": None}
+    saved = json.loads(json.dumps(overload, allow_nan=False))
+    assert saved["operations"]["kv"]["rpc_ms"] == {"p50": None, "p95": None, "p99": None}
+
+    def measure(rate, seconds, *, scout=False):
+        if rate is None:
+            return {**window(None, seconds), "rps": 4}
+        return overload if rate == 4 else window(rate, seconds, scout=scout)
+
+    result = benchmark(measure, Config(duration=1, rate=4, capacity=True, p99_budget=[25]))
+    assert result["capacity"]["bounds"]["25"]["max_rps"] == 3
+    report(result, None)
+    assert "kv N/A  notify N/A UNSUSTAINED" in capsys.readouterr().out
+
+
+def test_missing_replies_require_accounted_unsent_arrivals():
+    ops = {name: Metrics() for name in OPERATIONS}
+    with pytest.raises(RuntimeError, match="No replies"):
+        summarize([(ops, 0, 50)], 1, None)
+    for metric in ops.values():
+        metric.unsent = 1
+    with pytest.raises(RuntimeError, match="Expected 4 arrivals, got 3"):
+        summarize([(ops, 0, 50)], 1, 4)
+
+
 def test_small_fixture_sizes_enough_fetch_tasks_for_concurrency():
     config = Config(samples=64, batch_size=32, clients=[128], drivers=8, index_span=[64])
     all_tasks = set()
