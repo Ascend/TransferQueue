@@ -808,3 +808,59 @@ async def test_request_validates_send_arguments_locally():
         with pytest.raises(ValueError, match="requires send"):
             await client.request(peer_info, RequestHeader(write_op, {"global_indexes": [0]}))
     pool.alease.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_large_multiframe_get_exceeding_1024_frames_round_trips(monkeypatch):
+    """A single-unit GET emitting >1024 frames (1 header + 512 * 2 tensors) completes intact."""
+    num_samples = 512
+    indexes = list(range(num_samples))
+    payload = {
+        "input_ids": torch.arange(num_samples * 4, dtype=torch.int64).view(num_samples, 4),
+        "weights": torch.linspace(0.0, 1.0, steps=num_samples * 4, dtype=torch.float32).view(num_samples, 4),
+    }
+
+    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, _unit):
+        await client.request(peer_info, RequestHeader(Operation.PUT, {"global_indexes": indexes}), send=payload)
+        reply = await client.request(
+            peer_info,
+            RequestHeader(Operation.GET, {"global_indexes": indexes, "fields": ["input_ids", "weights"]}),
+        )
+
+    assert reply.payload is not None
+    assert torch.equal(torch.stack(reply.payload["input_ids"]), payload["input_ids"])
+    assert torch.equal(torch.stack(reply.payload["weights"]), payload["weights"])
+
+
+@pytest.mark.asyncio
+async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
+    """GET replies return caller-owned, writable NumPy arrays that survive packing into NonTensorStack."""
+    items = [np.arange(3, dtype=np.int64), np.arange(4, dtype=np.int64)]
+
+    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, _unit):
+        await client.request(
+            peer_info,
+            RequestHeader(Operation.PUT, {"global_indexes": [0, 1]}),
+            send={"arr": items},
+        )
+        first = await client.request(
+            peer_info,
+            RequestHeader(Operation.GET, {"global_indexes": [0, 1], "fields": ["arr"]}),
+        )
+        assert first.payload is not None
+        packed = TensorDict(
+            {"arr": AsyncSimpleStorageManager._pack_field_values(first.payload["arr"])},
+            batch_size=2,
+        )
+        assert packed["arr"][0].flags.writeable
+        packed["arr"][0][0] = 99
+
+        # Mutating the client's returned array must not affect what the storage unit holds.
+        second = await client.request(
+            peer_info,
+            RequestHeader(Operation.GET, {"global_indexes": [0, 1], "fields": ["arr"]}),
+        )
+
+    assert second.payload is not None
+    assert second.payload["arr"][0][0] == 0
+    assert packed["arr"][0][0] == 99

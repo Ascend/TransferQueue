@@ -239,7 +239,11 @@ class StorageUnitData:
         return result
 
     def put_data(self, field_data: dict[str, Any], global_indexes: list) -> None:
-        """Put data into storage.
+        """Store field values by reference until overwritten or cleared.
+
+        Values are never mutated in place by the storage unit, so backing memory passed in by a
+        ``PayloadTransfer`` backend must remain valid for the object's lifetime in ``field_data``
+        (not tied to a receive buffer reclaimed when the request returns).
 
         Args:
             field_data: Dict with field names as keys, data list as values.

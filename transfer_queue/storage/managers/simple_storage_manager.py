@@ -466,10 +466,9 @@ class AsyncSimpleStorageManager(StorageManager):
                          field_name -> batched values. For a regular tensor column the
                          value is a batched tensor; for nested tensors (jagged or strided)
                          and NonTensorStack columns the values are extracted into a list.
-                         It must modify values in-place based on the original keys; do not
-                         add or remove keys. The number of elements per column must also
-                         remain unchanged. Do not change the inner order of values within
-                         each column. Executed distributedly on each SimpleStorageUnit.
+                         Return a dict with the same keys, element counts, and inner order,
+                         replacing entries with new values rather than mutating input
+                         buffers in place. Executed distributedly on each SimpleStorageUnit.
         """
 
         logger.debug(f"[{self.storage_manager_id}]: receive put_data request, putting {metadata.size} samples.")
