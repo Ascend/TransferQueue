@@ -19,12 +19,13 @@ import asyncio
 import json
 from collections import Counter
 from dataclasses import asdict
+from itertools import cycle, islice
 from time import perf_counter
 from types import SimpleNamespace
 
 import pytest
 
-from scripts.controller_benchmark import OPERATIONS, WORKLOAD_VERSION, Config
+from scripts.controller_benchmark import MIX, OPERATIONS, WORKLOAD_VERSION, Config
 from scripts.controller_benchmark.__main__ import (
     cpu_model,
     format_revision,
@@ -176,14 +177,13 @@ def test_growing_backlog_fails_even_at_99_percent_throughput():
 def test_steady_pipeline_fill_and_small_rate_rounding_pass_sustained():
     def build(per_second, total):
         ops = {op: Metrics() for op in OPERATIONS}
-        # Split totals across the three operations; summarize pools completed_by_second across them.
-        for name in OPERATIONS:
-            count = total - 2 * (total // 4) if name == "fetch" else total // 4
-            ops[name].rpc_ms.extend([35.0] * count)
-            ops[name].scheduled_ms.extend([35.0] * count)
-            for sec, sec_total in enumerate(per_second):
-                part = sec_total - 2 * (sec_total // 4) if name == "fetch" else sec_total // 4
-                ops[name].completed[sec] = part
+        for name in islice(cycle(MIX), total):
+            ops[name].rpc_ms.append(35.0)
+            ops[name].scheduled_ms.append(35.0)
+        replies = cycle(MIX)
+        for sec, count in enumerate(per_second):
+            for name in islice(replies, count):
+                ops[name].completed[sec] += 1
         return [(ops, 0, 50.0)]
 
     # 3s probe at 1000 req/s with steady 35ms latency loses 35 completions only in cold second 0.
@@ -194,6 +194,10 @@ def test_steady_pipeline_fill_and_small_rate_rounding_pass_sustained():
     # Small rate (30 req/s, 3s) with a single request draining after stop stays sustained.
     small_rate = summarize(build([30, 30, 29], 90), 3, 30)
     assert small_rate["sustained"]
+
+    # Of 102 steady arrivals, one late reply meets 99% and two fall below it.
+    assert summarize(build([51, 51, 50], 153), 3, 51)["sustained"]
+    assert not summarize(build([51, 51, 49], 153), 3, 51)["sustained"]
 
     # Genuine shortfall in steady seconds still fails.
     shortfall = summarize(build([965, 980, 980], 3000), 3, 1000)

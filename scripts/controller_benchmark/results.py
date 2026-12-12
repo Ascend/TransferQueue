@@ -77,10 +77,10 @@ def summarize(samples, seconds, rate):
         # Skip the cold first second on multi-second windows so steady-state pipeline fill
         # (`rate * mean_latency`) does not falsely fail short probes or higher latency budgets.
         steady = completed[1:] if seconds >= 3 else completed
-        deficit = rate * len(steady) - sum(steady)
+        expected = rate * len(steady)
         result["sustained"] = (
             not any(op["unsent"] for op in operations.values())
-            and deficit <= max(1, math.ceil(rate * len(steady) * 0.01))
+            and expected - sum(steady) <= max(1, expected // 100)
             and growth <= max(2, math.ceil(rate * 0.005))
         )
     return result
