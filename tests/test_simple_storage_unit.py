@@ -40,7 +40,6 @@ import pytest
 import ray
 import tensordict
 import torch
-import zmq
 
 from transfer_queue.storage.simple_storage import (
     HybridStorageUnitData,
@@ -51,6 +50,7 @@ from transfer_queue.storage.simple_storage import (
     _SSDValueRef,
 )
 from transfer_queue.utils.serial_utils import MsgpackDecoder, MsgpackEncoder
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     STORAGE_MANAGER_IDENTITY_PREFIX,
     ZMQMessage,

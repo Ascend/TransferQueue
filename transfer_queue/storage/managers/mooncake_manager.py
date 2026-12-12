@@ -15,9 +15,8 @@
 
 from typing import Any
 
-import zmq
-
 from transfer_queue.storage.managers.base import KVStorageManager, StorageManagerFactory
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 

@@ -28,7 +28,6 @@ from uuid import uuid4
 import numpy as np
 import pytest
 import torch
-import zmq.asyncio
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
@@ -52,6 +51,7 @@ from transfer_queue.storage.simple_storage import (
 )
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     STORAGE_MANAGER_IDENTITY_PREFIX,
     ZMQMessage,

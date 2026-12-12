@@ -3,106 +3,46 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::any::Any;
-use std::ffi::c_void;
-use std::hint;
 use std::io;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
+
+use omq_tokio::{Context, Endpoint, Message, Options, Socket, SocketType};
+use tokio::sync::Notify;
 
 use crate::Result;
 use crate::engine::lock_state;
-use crate::log::{log_debug, log_error, log_info, log_warn};
+use crate::log::{log_debug, log_error, log_info};
 use crate::sampler::{SamplerBackend, SamplerSlot, active_sampler};
 use crate::state::{ControllerState, parse_fetch_request};
 use crate::wire::{self, BatchMeta, Body, Reply, Request};
-
-const BATCH_DRAIN_LIMIT: usize = 256;
-// Spin briefly before sleeping in zmq::poll so back-to-back ping-pong RPCs avoid kernel wakeups.
-const IDLE_SPIN_WINDOW: Duration = Duration::from_micros(100);
-const DEFAULT_ZMQ_MAX_SOCKETS: i32 = 4096;
 
 struct Routed {
     route: Vec<u8>,
     data: Vec<Vec<u8>>,
 }
 
-struct ZmqContext(*mut c_void);
-
-// SAFETY: libzmq contexts (`zmq_ctx_t`) are thread-safe across threads.
-unsafe impl Send for ZmqContext {}
-unsafe impl Sync for ZmqContext {}
-
-impl ZmqContext {
-    fn new_with_socket_budget() -> Result<(Self, usize)> {
-        let raw = unsafe { zmq_sys::zmq_ctx_new() };
-        if raw.is_null() {
-            return Err(zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }).into());
-        }
-        let context = Self(raw);
-        let limit = unsafe { zmq_sys::zmq_ctx_get(context.0, zmq_sys::ZMQ_SOCKET_LIMIT as i32) };
-        if limit < 0 {
-            return Err(zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }).into());
-        }
-        let target = configured_max_sockets()?.min(limit);
-        if unsafe { zmq_sys::zmq_ctx_set(context.0, zmq_sys::ZMQ_MAX_SOCKETS as i32, target) } != 0
-        {
-            return Err(zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }).into());
-        }
-        let actual = unsafe { zmq_sys::zmq_ctx_get(context.0, zmq_sys::ZMQ_MAX_SOCKETS as i32) };
-        if actual < 0 {
-            return Err(zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }).into());
-        }
-        Ok((context, actual as usize))
-    }
-
-    fn router_socket(&self) -> std::result::Result<zmq::Socket, zmq::Error> {
-        let sock = unsafe { zmq_sys::zmq_socket(self.0, zmq_sys::ZMQ_ROUTER as i32) };
-        if sock.is_null() {
-            return Err(zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }));
-        }
-        // SAFETY: `sock` was freshly created on `self.0` and is closed before `_context` drops.
-        Ok(unsafe { zmq::Socket::from_raw(sock) })
-    }
-}
-
-impl Drop for ZmqContext {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            loop {
-                let rc = unsafe { zmq_sys::zmq_ctx_term(self.0) };
-                if rc == 0
-                    || zmq::Error::from_raw(unsafe { zmq_sys::zmq_errno() }) != zmq::Error::EINTR
-                {
-                    break;
-                }
-            }
-        }
-    }
-}
-
-// Field order is load-bearing: `handshake` and `request` must drop before `_context` terminates.
 pub(crate) struct Sockets {
-    handshake: zmq::Socket,
-    request: zmq::Socket,
-    _context: ZmqContext,
+    handshake: Socket,
+    request: Socket,
+    // Owns the IO thread that drives both sockets.
+    _context: Context,
     ports: (u16, u16),
-    max_sockets: usize,
 }
 
 impl Sockets {
-    pub(crate) fn bind(ip: IpAddr) -> Result<Self> {
-        let (context, max_sockets) = ZmqContext::new_with_socket_budget()?;
-        let (handshake, handshake_port) = bind_router(&context, ip)?;
-        let (request, request_port) = bind_router(&context, ip)?;
+    pub(crate) async fn bind(ip: IpAddr) -> Result<Self> {
+        let context = Context::new();
+        let (handshake, handshake_port) = bind_router(&context, ip).await?;
+        let (request, request_port) = bind_router(&context, ip).await?;
         Ok(Self {
             handshake,
             request,
             _context: context,
             ports: (handshake_port, request_port),
-            max_sockets,
         })
     }
 
@@ -110,83 +50,46 @@ impl Sockets {
         self.ports
     }
 
-    #[cfg(test)]
-    pub(crate) fn max_sockets(&self) -> usize {
-        self.max_sockets
-    }
-
-    pub(crate) fn run(
+    pub(crate) async fn run(
         self,
-        stopping: &AtomicBool,
+        stop: &Notify,
         controller_id: &str,
         state: &Mutex<ControllerState>,
         sampler: &SamplerSlot,
         metrics_enabled: &AtomicBool,
     ) -> Result<()> {
-        log_info!(
-            controller_id,
-            "started ZMQ worker (ports={:?}, max_sockets={})",
-            self.ports,
-            self.max_sockets
-        );
-        let mut idle_since: Option<Instant> = None;
-        while !stopping.load(Ordering::Acquire) {
-            let mut progressed = false;
-            for _ in 0..BATCH_DRAIN_LIMIT {
-                if stopping.load(Ordering::Acquire) {
-                    break;
+        log_info!(controller_id, "started ZMQ worker (ports={:?})", self.ports);
+        // `recv` is cancel-safe, so the losing arm never drops a message. Requests are still served
+        // one at a time on this thread: custom-sampler fetches rely on that for atomicity.
+        loop {
+            tokio::select! {
+                () = stop.notified() => break,
+                message = self.handshake.recv() => {
+                    let Some(message) = routed(&message?) else { continue };
+                    match wire::handshake(&message.data).encode(controller_id) {
+                        Ok(reply) => send(&self.handshake, message.route, reply, controller_id),
+                        Err(error) => log_error!(controller_id, "handshake encode error: {error}"),
+                    }
                 }
-                let Some(message) = receive(&self.handshake, controller_id)? else {
-                    break;
-                };
-                progressed = true;
-                match wire::handshake(&message.data).encode(controller_id) {
-                    Ok(reply) => send(&self.handshake, &message.route, &reply, controller_id),
-                    Err(error) => log_error!(controller_id, "handshake encode error: {error}"),
+                request = self.request.recv() => {
+                    let Some(request) = routed(&request?) else { continue };
+                    let reply = dispatch(
+                        controller_id,
+                        state,
+                        sampler,
+                        metrics_enabled,
+                        &request.data,
+                    );
+                    let receiver = reply.receiver.clone();
+                    let encoded = reply.encode(controller_id).or_else(|error| {
+                        log_error!(controller_id, "reply encode error: {error}");
+                        Reply::error(receiver, error.to_string()).encode(controller_id)
+                    });
+                    match encoded {
+                        Ok(frame) => send(&self.request, request.route, frame, controller_id),
+                        Err(error) => log_error!(controller_id, "fallback reply encode error: {error}"),
+                    }
                 }
-            }
-            for _ in 0..BATCH_DRAIN_LIMIT {
-                if stopping.load(Ordering::Acquire) {
-                    break;
-                }
-                let Some(request) = receive(&self.request, controller_id)? else {
-                    break;
-                };
-                progressed = true;
-                let reply = dispatch(
-                    controller_id,
-                    state,
-                    sampler,
-                    metrics_enabled,
-                    &request.data,
-                );
-                let receiver = reply.receiver.clone();
-                let encoded = reply.encode(controller_id).or_else(|error| {
-                    log_error!(controller_id, "reply encode error: {error}");
-                    Reply::error(receiver, error.to_string()).encode(controller_id)
-                });
-                match encoded {
-                    Ok(frame) => send(&self.request, &request.route, &frame, controller_id),
-                    Err(error) => log_error!(controller_id, "fallback reply encode error: {error}"),
-                }
-            }
-            if progressed {
-                idle_since = None;
-                continue;
-            }
-            if idle_since.get_or_insert_with(Instant::now).elapsed() < IDLE_SPIN_WINDOW {
-                hint::spin_loop();
-                continue;
-            }
-            let mut items = [
-                self.handshake.as_poll_item(zmq::POLLIN),
-                self.request.as_poll_item(zmq::POLLIN),
-            ];
-            match zmq::poll(&mut items, 50) {
-                Ok(0) | Err(zmq::Error::EINTR) => {}
-                Ok(_) => idle_since = None,
-                Err(zmq::Error::ETERM) => break,
-                Err(error) => log_warn!(controller_id, "ZMQ poll error: {error}"),
             }
         }
         log_info!(controller_id, "stopped ZMQ worker");
@@ -380,84 +283,37 @@ fn panic_message(payload: &(dyn Any + Send)) -> &str {
     }
 }
 
-fn configured_max_sockets() -> Result<i32> {
-    match std::env::var("TQ_CONTROLLER_ZMQ_MAX_SOCKETS") {
-        Ok(raw) if !raw.is_empty() => {
-            let parsed: i32 = raw.parse().map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!(
-                        "TQ_CONTROLLER_ZMQ_MAX_SOCKETS must be a positive integer, got {raw:?}"
-                    ),
-                )
-            })?;
-            if parsed < 1 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("TQ_CONTROLLER_ZMQ_MAX_SOCKETS must be at least 1, got {parsed}"),
-                )
-                .into());
-            }
-            Ok(parsed)
-        }
-        _ => Ok(DEFAULT_ZMQ_MAX_SOCKETS),
-    }
+fn routed(message: &Message) -> Option<Routed> {
+    let mut parts = message.iter().map(|part| part.to_vec());
+    Some(Routed {
+        route: parts.next()?,
+        data: parts.collect(),
+    })
 }
 
-fn receive(socket: &zmq::Socket, controller_id: &str) -> Result<Option<Routed>> {
-    loop {
-        let frames = match socket.recv_multipart(zmq::DONTWAIT) {
-            Ok(frames) => frames,
-            Err(zmq::Error::EAGAIN | zmq::Error::EINTR) => return Ok(None),
-            Err(zmq::Error::ETERM) => return Err(zmq::Error::ETERM.into()),
-            Err(error) => {
-                log_error!(controller_id, "ZMQ receive error: {error}");
-                return Ok(None);
-            }
-        };
-        let mut frames = frames.into_iter();
-        if let Some(route) = frames.next() {
-            return Ok(Some(Routed {
-                route,
-                data: frames.collect(),
-            }));
-        }
-    }
-}
-
-fn send(socket: &zmq::Socket, route: &[u8], frame: &[u8], controller_id: &str) {
-    if let Err(error) = socket.send_multipart([route, frame], 0) {
+// Never wait on one peer: a full or departed peer loses its reply, as on libzmq's ROUTER, so a
+// client that stops reading cannot stall every other client behind it.
+fn send(socket: &Socket, route: Vec<u8>, frame: Vec<u8>, controller_id: &str) {
+    if let Err(error) = socket.try_send(Message::multipart([route, frame])) {
         log_error!(controller_id, "ZMQ send error: {error}");
     }
 }
 
-fn bind_router(context: &ZmqContext, ip: IpAddr) -> Result<(zmq::Socket, u16)> {
-    let socket = context.router_socket()?;
-    socket.set_linger(0)?;
-    socket.set_rcvhwm(0)?;
-    socket.set_sndhwm(0)?;
-    socket.set_sndtimeo(50)?;
-    let endpoint = if ip.is_ipv6() {
-        socket.set_ipv6(true)?;
-        format!("tcp://[{ip}]:*")
-    } else {
-        format!("tcp://{ip}:*")
+async fn bind_router(context: &Context, ip: IpAddr) -> Result<(Socket, u16)> {
+    let socket = context.socket(SocketType::Router, Options::default());
+    let endpoint = format!("tcp://{}", SocketAddr::new(ip, 0));
+    let Endpoint::Tcp { port, .. } = socket.bind(endpoint.as_str()).await? else {
+        return Err(io::Error::other("OMQ did not report a bound TCP port").into());
     };
-    socket.bind(&endpoint)?;
-    let bound = socket
-        .get_last_endpoint()?
-        .map_err(|_| io::Error::other("ZeroMQ returned a non-UTF-8 endpoint"))?;
-    let (_, port) = bound
-        .rsplit_once(':')
-        .ok_or_else(|| io::Error::other("ZeroMQ did not report a bound port"))?;
-    Ok((socket, port.parse()?))
+    Ok((socket, port))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rmpv::Value;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
 
     fn request_frame(request_type: &str, sender_id: &str, body: Value) -> Vec<u8> {
         let mut buf = Vec::new();
@@ -476,11 +332,61 @@ mod tests {
         buf
     }
 
+    fn reply_type(reply: &Message) -> String {
+        assert_eq!(reply.len(), 1, "DEALER sees the reply without the route");
+        let value = rmpv::decode::read_value(&mut &reply[0][..]).unwrap();
+        let fields = value.as_map().unwrap();
+        wire::text(fields, "request_type").unwrap().to_owned()
+    }
+
+    async fn round_trip(port: u16, identity: &'static [u8], request: Vec<u8>) -> String {
+        let context = Context::new();
+        let dealer = context.socket(SocketType::Dealer, Options::default().identity(identity));
+        dealer
+            .connect(format!("tcp://127.0.0.1:{port}").as_str())
+            .await
+            .unwrap();
+        dealer.send(Message::single(request)).await.unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(5), dealer.recv())
+            .await
+            .expect("controller replied")
+            .unwrap();
+        reply_type(&reply)
+    }
+
     #[test]
-    fn sockets_raise_max_sockets_above_libzmq_default() {
-        let sockets = Sockets::bind(IpAddr::V4(Ipv4Addr::LOCALHOST)).unwrap();
-        assert!(sockets.max_sockets() > 1023);
-        assert_eq!(sockets.max_sockets(), DEFAULT_ZMQ_MAX_SOCKETS as usize);
+    fn routers_answer_dealers_until_stopped() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let sockets = Sockets::bind(IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap();
+            let (handshake_port, request_port) = sockets.ports();
+            let state = Mutex::new(ControllerState::new(1, 1));
+            let sampler = std::sync::RwLock::new(None);
+            let metrics_enabled = AtomicBool::new(false);
+            let stop = Notify::new();
+            let server = sockets.run(&stop, "ctrl-test", &state, &sampler, &metrics_enabled);
+            let clients = async {
+                let handshake = request_frame("HANDSHAKE", "storage-1", Value::Map(vec![]));
+                let list = request_frame("GET_LIST_PARTITIONS", "client-1", Value::Map(vec![]));
+                let replies = (
+                    round_trip(handshake_port, b"storage-1", handshake).await,
+                    round_trip(request_port, b"client-1", list).await,
+                );
+                stop.notify_one();
+                replies
+            };
+            let (served, replies) = tokio::join!(server, clients);
+            served.unwrap();
+            assert_eq!(
+                replies,
+                ("HANDSHAKE_ACK".into(), "LIST_PARTITIONS_RESPONSE".into())
+            );
+        });
     }
 
     #[test]

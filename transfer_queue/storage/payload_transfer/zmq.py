@@ -20,8 +20,6 @@ from __future__ import annotations
 import errno
 from threading import Event, Lock
 
-import zmq
-
 from transfer_queue.storage.payload_transfer.base import (
     Operation,
     PayloadPeerInfo,
@@ -35,6 +33,7 @@ from transfer_queue.storage.payload_transfer.errors import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
     ZMQMessageDecodeError,

@@ -1,6 +1,7 @@
 ray[default]
 tensordict>=0.10.0
 pyzmq
+pyomq>=0.30.5; python_version >= "3.12"
 hydra-core
 numpy
 msgspec

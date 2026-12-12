@@ -37,10 +37,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 try:
-    import zmq
-
     from transfer_queue.metrics import TQMetricsExporter
     from transfer_queue.utils.enum_utils import Role
+    from transfer_queue.utils.zmq_backend import zmq
     from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
     _HAS_DEPS = True
@@ -250,7 +249,7 @@ class TestStorageQuerySocketPool:
         ctx = zmq.Context()
         try:
             exporter = TQMetricsExporter(zmq_context=ctx)
-            with patch("zmq.Context") as minted:
+            with patch.object(zmq, "Context") as minted:
                 exporter._get_socket_pool()
             minted.assert_not_called()
         finally:

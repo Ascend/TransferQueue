@@ -37,11 +37,11 @@ from threading import Thread
 from typing import Any
 
 import psutil
-import zmq
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram
 from prometheus_client.core import CounterMetricFamily, HistogramMetricFamily
 
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import (
     METRICS_COLLECTOR_IDENTITY_PREFIX,
     ZMQMessage,

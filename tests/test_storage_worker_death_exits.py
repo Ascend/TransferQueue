@@ -28,12 +28,11 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
-import zmq
-import zmq.utils.garbage
 
 from transfer_queue.storage import simple_storage
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils import common
+from transfer_queue.utils.zmq_backend import ATOMIC_SEND_MULTIPART, TQ_ZMQ_BACKEND, zmq
 
 _StorageUnitClass = SimpleStorageUnit.__ray_metadata__.modified_class
 
@@ -139,13 +138,14 @@ def test_poll_error_during_shutdown_exits_cleanly():
     exit_call.assert_not_called()
 
 
+@pytest.mark.skipif(ATOMIC_SEND_MULTIPART, reason="pyomq never sends a partial multipart reply")
 @pytest.mark.parametrize("fail_on_frame_idx", [1, 2])
 def test_mid_multipart_reply_failure_aborts_process_without_misrouting(fail_on_frame_idx):
     """Once a non-final SNDMORE frame entered ROUTER, a subsequent send failure aborts the unit."""
     unit = _unit()
     unit._metrics = None
     unit._perf_monitor = MagicMock()
-    router = MagicMock(copy_threshold=zmq.COPY_THRESHOLD)
+    router = MagicMock()
     calls = 0
 
     def fail_after_sndmore(_frame, flags=0, **_kwargs):
@@ -195,8 +195,25 @@ def test_set_pytorch_threads_falls_back_to_logical_cores_when_physical_is_none(m
         torch.set_num_threads(previous)
 
 
+@pytest.mark.skipif(not ATOMIC_SEND_MULTIPART, reason="pyomq sends replies as one multipart message")
+def test_failed_atomic_reply_leaves_router_untainted():
+    """A reply that fails to send queues no frame, so the ROUTER stays usable for later requests."""
+    unit = _unit()
+    router = MagicMock()
+    router.send_multipart.side_effect = MemoryError("simulated OOM")
+
+    with pytest.raises(MemoryError):
+        unit._send_multipart_reply(router, b"TQ_STORAGE_client", [b"header", b"payload"])
+
+    router.send.assert_not_called()
+    assert unit._router_tainted is False
+
+
+@pytest.mark.skipif(TQ_ZMQ_BACKEND != "pyzmq", reason="covers pyzmq's zero-copy garbage collector thread")
 def test_send_multipart_reply_honors_copy_threshold_without_gc_on_small_frames():
     """Small reply frames must copy inline below copy_threshold instead of waking pyzmq's GC thread."""
+    import zmq.utils.garbage
+
     unit = _unit()
     ctx = zmq.Context()
     router = ctx.socket(zmq.ROUTER)

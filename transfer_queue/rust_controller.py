@@ -18,7 +18,6 @@ from uuid import uuid4
 
 import ray
 import torch
-import zmq
 from msgspec import msgpack
 from omegaconf import DictConfig
 
@@ -29,6 +28,7 @@ from transfer_queue.sampler import BaseSampler, SequentialSampler, resolve_sampl
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode, parse_torch_dtype
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQServerInfo, get_node_ip_address
 
 logger = get_logger(__name__)

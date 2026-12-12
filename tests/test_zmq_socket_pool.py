@@ -36,11 +36,10 @@ import threading
 from unittest.mock import patch
 
 import pytest
-import zmq
-import zmq.asyncio
 
 import transfer_queue.utils.zmq_utils as zmq_utils
 from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQServerInfo, ZMQSocketPool
 
 

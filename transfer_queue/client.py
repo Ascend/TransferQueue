@@ -21,8 +21,6 @@ from functools import wraps
 from typing import Any, Callable
 
 import torch
-import zmq
-import zmq.asyncio
 from tensordict import TensorDict
 
 from transfer_queue.controller import PUBLIC_PARTITION
@@ -33,6 +31,7 @@ from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleSt
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import limit_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.zmq_backend import CONTEXT_SOCKET_LIMIT, zmq
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
@@ -113,6 +112,7 @@ class AsyncTransferQueueClient:
             zmq_max_sockets: Per-client socket limit. Defaults to
                 ``TQ_CLIENT_ZMQ_MAX_SOCKETS``, or 8192 when unset. The default is
                 clamped to libzmq's limit; an explicit value above that limit raises.
+                Ignored under pyomq, which has no per-context socket ceiling.
                 Storage managers borrowing this context share the budget, and a
                 PUT/GET may open a socket per storage unit. Large limits also need
                 enough file descriptors (``ulimit -n``).
@@ -157,7 +157,8 @@ class AsyncTransferQueueClient:
         try:
             # ZMQ_SOCKET_LIMIT is a property of the built context, so this last check cannot
             # be hoisted above it; destroy the context rather than leak it on failure.
-            socket_limit = self.zmq_context.get(zmq.SOCKET_LIMIT)
+            # OMQ has no per-context socket ceiling, so pyomq skips the whole budget.
+            socket_limit = self.zmq_context.get(zmq.SOCKET_LIMIT) if CONTEXT_SOCKET_LIMIT else max_sockets
             if explicitly_requested:
                 # A value the caller asked for must not be silently reinterpreted.
                 if max_sockets > socket_limit:
@@ -173,7 +174,8 @@ class AsyncTransferQueueClient:
                     f"build's ZMQ_SOCKET_LIMIT ({socket_limit})."
                 )
                 max_sockets = socket_limit
-            self.zmq_context.set(zmq.MAX_SOCKETS, max_sockets)
+            if CONTEXT_SOCKET_LIMIT:
+                self.zmq_context.set(zmq.MAX_SOCKETS, max_sockets)
         except BaseException:
             self.zmq_context.destroy(linger=0)
             raise

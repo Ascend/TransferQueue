@@ -30,7 +30,6 @@ from uuid import uuid4
 import numpy as np
 import ray
 import torch
-import zmq
 from omegaconf import DictConfig
 from torch import Tensor
 
@@ -42,6 +41,7 @@ from transfer_queue.utils import serial_utils
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
+from transfer_queue.utils.zmq_backend import CONTEXT_SOCKET_LIMIT, zmq
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
     ZMQRequestType,
@@ -2353,9 +2353,10 @@ class TransferQueueController:
     def _init_zmq_socket(self):
         """Initialize ZMQ sockets for communication."""
         self.zmq_context = zmq.Context()
-        # Before any socket is opened on it: libzmq applies MAX_SOCKETS at socket creation.
-        socket_limit = self.zmq_context.get(zmq.SOCKET_LIMIT)
-        self.zmq_context.set(zmq.MAX_SOCKETS, min(TQ_CONTROLLER_ZMQ_MAX_SOCKETS, socket_limit))
+        if CONTEXT_SOCKET_LIMIT:
+            # Before any socket is opened on it: libzmq applies MAX_SOCKETS at socket creation.
+            socket_limit = self.zmq_context.get(zmq.SOCKET_LIMIT)
+            self.zmq_context.set(zmq.MAX_SOCKETS, min(TQ_CONTROLLER_ZMQ_MAX_SOCKETS, socket_limit))
         self._node_ip = get_node_ip_address()
 
         while True:

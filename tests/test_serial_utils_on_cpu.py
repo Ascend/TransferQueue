@@ -20,7 +20,6 @@ import enum
 import numpy as np
 import pytest
 import torch
-import zmq
 from msgspec import msgpack
 from tensordict import TensorDict
 
@@ -37,6 +36,7 @@ from transfer_queue.utils.serial_utils import (
     encode_field_schema,
     validate_metadata_dicts,
 )
+from transfer_queue.utils.zmq_backend import zmq
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQMessageDecodeError, ZMQRequestType
 
 
