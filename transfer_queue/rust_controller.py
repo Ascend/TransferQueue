@@ -25,7 +25,7 @@ from omegaconf import DictConfig
 from transfer_queue.controller import DataPartitionStatus, FieldMeta
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.metrics import REQUEST_LATENCY_BUCKETS, RustControllerMetrics
-from transfer_queue.sampler import BaseSampler
+from transfer_queue.sampler import BaseSampler, SequentialSampler, resolve_sampler
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode, parse_torch_dtype
@@ -89,12 +89,9 @@ def _partition_from_snapshot(name: str, snapshot: dict) -> DataPartitionStatus:
 class RustControllerActor:
     """Expose discovery and management methods for the in-process Rust Controller."""
 
-    def __init__(self, sampler: BaseSampler | type[BaseSampler] | str | None = None) -> None:
-        if sampler is not None:
-            logger.warning(
-                f"Rust Controller does not support custom sampler configuration (got {sampler!r}); "
-                "using the built-in default FIFO sampling instead."
-            )
+    def __init__(self, sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler) -> None:
+        resolved = resolve_sampler(sampler)
+        custom_sampler = None if type(resolved) is SequentialSampler else resolved
         try:
             from transfer_queue._controller_engine import ControllerEngine
         except ImportError as error:
@@ -103,7 +100,7 @@ class RustControllerActor:
         controller_id = f"TQ_CONTROLLER_{uuid4().hex[:8]}"
         ip = get_node_ip_address()
         preallocate = int(os.environ.get("TQ_PRE_ALLOC_SAMPLE_NUM", 1))
-        self._engine = ControllerEngine(ip, controller_id, preallocate=preallocate)
+        self._engine = ControllerEngine(ip, controller_id, preallocate=preallocate, sampler=custom_sampler)
         handshake_port, request_port = self._engine.ports()
         self._server_info = ZMQServerInfo(
             role=Role.CONTROLLER,
@@ -218,6 +215,20 @@ class RustControllerActor:
             path: Absolute path to a checkpoint file previously written by ``save_checkpoint()``.
         """
         self._engine.load_checkpoint(path)
+
+    def register_sampler(
+        self,
+        sampler: BaseSampler | type[BaseSampler] | str | None = SequentialSampler,
+    ) -> None:
+        """Register a sampler instance or subclass after the controller is initialized.
+
+        Args:
+            sampler: Sampler instance or ``BaseSampler`` subclass to use for ``fetch``
+                requests. Passing ``SequentialSampler`` restores the built-in native
+                Rust FIFO fast path.
+        """
+        resolved = resolve_sampler(sampler)
+        self._engine.set_sampler(None if type(resolved) is SequentialSampler else resolved)
 
     def start_metrics(self, port: int = 0) -> str:
         """Initialize and start the Prometheus metrics exporter.

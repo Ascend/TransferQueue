@@ -68,14 +68,14 @@ def load_checkpoint(
 
 **Prerequisite**: `tq.init()` must have been called and the system must be in a clean state (no prior data operations). `load_checkpoint` restores state into a running system; it does not launch components.
 
-Restore with the Controller backend that saved the checkpoint. The experimental Rust Controller writes a versioned `controller_state.msgpack` in place of `controller_state.pkl`. Keep the checkpoint directory stable throughout restore.
+Restore with the Controller backend that saved the checkpoint. The experimental Rust Controller writes a versioned `controller_state.msgpack` in place of `controller_state.pkl` (embedding an optional pickled `sampler_state` dictionary when a custom Python `BaseSampler` is configured). Keep the checkpoint directory stable throughout restore.
 
 ## Checkpoint Directory Layout
 
 ```
 checkpoint_dir/
 ├── metadata.json                        # Flags and user metadata
-├── controller_state.pkl                 # Controller state (pickle)
+├── controller_state.pkl                 # Controller state (pickle; or controller_state.msgpack on rust backend)
 └── simple_storage/
     ├── storage_unit_info.json           # Position-to-ID manifest
     ├── su_0_<id>.pkl                    # StorageUnit at position 0

@@ -1,4 +1,4 @@
-# This workflow runs the SimpleStorage performance test
+# Exercise the Controller in isolation before the SimpleStorage performance test.
 name: Performance Test
 
 on:
@@ -37,6 +37,10 @@ jobs:
         python -m pip install --upgrade pip
         pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
         pip install -e .
+    - name: Smoke test the Controller benchmark
+      run: |
+        python -m scripts.controller_benchmark --controller ${{ matrix.controller }} \
+          --clients 8 --drivers 2 --index-span 4096 --warmup 1 --duration 3
     - name: Start Ray cluster
       run: |
         # Get the host IP

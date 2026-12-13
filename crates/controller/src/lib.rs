@@ -6,10 +6,14 @@
 
 mod engine;
 mod log;
+pub mod sampler;
 mod state;
 mod transport;
 mod wire;
 
 pub use engine::ControllerEngine;
+pub use rmpv;
+pub use sampler::{FieldSchemaView, MapEntries, SampleOutcome, SamplerBackend, StateReader};
+pub use wire::contains_ext;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;

@@ -43,6 +43,10 @@ impl RawMsgpack {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.0
     }
+
+    pub(crate) fn arc_bytes(&self) -> Arc<[u8]> {
+        Arc::clone(&self.0)
+    }
 }
 
 impl Serialize for RawMsgpack {
@@ -84,12 +88,21 @@ pub(crate) fn list<'a>(fields: &'a Map, key: &str) -> std::result::Result<&'a [V
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
+/// Return whether `value` contains any MessagePack `Ext` node (e.g. auxiliary buffer descriptors).
+pub fn contains_ext(value: &Value) -> bool {
+    match value {
+        Value::Ext(_, _) => true,
+        Value::Array(items) => items.iter().any(contains_ext),
+        Value::Map(entries) => entries
+            .iter()
+            .any(|(key, val)| contains_ext(key) || contains_ext(val)),
+        _ => false,
+    }
+}
+
 pub(crate) fn decode(frames: &[Vec<u8>]) -> std::result::Result<Request, String> {
-    let [frame] = frames else {
-        return Err(format!(
-            "expected a single MessagePack frame, received {} frames",
-            frames.len()
-        ));
+    let Some(frame) = frames.first() else {
+        return Err("expected a single MessagePack frame, received 0 frames".into());
     };
     let mut input = frame.as_slice();
     let value = rmpv::decode::read_value(&mut input).map_err(|error| error.to_string())?;
@@ -115,6 +128,18 @@ pub(crate) fn decode(frames: &[Vec<u8>]) -> std::result::Result<Request, String>
             _ => None,
         })
         .ok_or("missing or invalid body")?;
+    if frames.len() > 1 {
+        let is_fetch = field(&body, "mode").is_none_or(|value| value.as_str() == Some("fetch"));
+        let has_sampling_ext = request_type == "GET_META"
+            && is_fetch
+            && field(&body, "sampling_config").is_some_and(contains_ext);
+        if !has_sampling_ext {
+            return Err(format!(
+                "expected a single MessagePack frame, received {} frames",
+                frames.len()
+            ));
+        }
+    }
     Ok(Request {
         request_type,
         sender_id,
@@ -410,6 +435,37 @@ mod tests {
         );
         assert!(
             decode(&[valid.clone(), valid.clone()])
+                .err()
+                .unwrap()
+                .contains("single MessagePack frame")
+        );
+
+        let with_sampling_ext = request_frame(
+            "GET_META",
+            "client-1",
+            Value::Map(vec![
+                ("partition_id".into(), "p0".into()),
+                (
+                    "sampling_config".into(),
+                    Value::Map(vec![("scores".into(), Value::Ext(5, vec![1, 2, 3]))]),
+                ),
+            ]),
+        );
+        assert!(decode(&[with_sampling_ext, vec![0, 0, 0, 0]]).is_ok());
+        let insert_with_ext = request_frame(
+            "GET_META",
+            "client-1",
+            Value::Map(vec![
+                ("partition_id".into(), "p0".into()),
+                ("mode".into(), "insert".into()),
+                (
+                    "sampling_config".into(),
+                    Value::Map(vec![("scores".into(), Value::Ext(5, vec![1, 2, 3]))]),
+                ),
+            ]),
+        );
+        assert!(
+            decode(&[insert_with_ext, vec![0, 0, 0, 0]])
                 .err()
                 .unwrap()
                 .contains("single MessagePack frame")

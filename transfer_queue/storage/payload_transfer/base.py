@@ -104,6 +104,13 @@ class PayloadTransfer(ABC):
         host-owned listener supplied via ``address`` (for example when control-plane RPCs
         share the same port). ``SimpleStorageUnit`` synchronizes storage state internally,
         so transport threads may invoke ``handle`` directly once request field data is ready.
+
+        Server-side lifetime:
+            ``SimpleStorageUnit`` retains decoded ``PUT`` / ``UPDATE`` field values by reference
+            until overwritten or cleared, without mutating their underlying buffers in place.
+            Backends must ensure backing memory stays valid for that storage lifetime rather
+            than returning views into transport receive buffers reclaimed when ``handle`` exits
+            (in-place mutability on the server is not required).
         """
 
     # ==================== Client-side (called by AsyncSimpleStorageManager) ====================
@@ -125,6 +132,9 @@ class PayloadTransfer(ABC):
 
         Read path (``GET``, ``send=None``):
             Backend allocates receive buffers and returns decoded field values in ``reply.payload``.
+            Returned field values must carry caller-owned, writable buffers safe to retain and
+            mutate after ``request()`` returns (non-tensor / NumPy values are not repacked by
+            ``AsyncSimpleStorageManager`` before reaching user code).
 
         Errors and in-flight memory:
             - ``StorageRejected``: StorageUnit rejected a delivered request; peer state stays usable.

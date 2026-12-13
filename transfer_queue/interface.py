@@ -33,7 +33,6 @@ import os
 import shutil
 import subprocess
 import time
-import warnings
 from collections import Counter, defaultdict
 from dataclasses import dataclass
 from importlib import resources
@@ -43,7 +42,7 @@ from uuid import uuid4
 
 import ray
 import torch
-from omegaconf import DictConfig, OmegaConf, open_dict
+from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
@@ -52,8 +51,7 @@ from transfer_queue.client import TransferQueueClient
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.kv_lock import _close_lock_managers, _lock_settings, _start_lock_managers
 from transfer_queue.metadata import KVBatchMeta
-from transfer_queue.sampler import *  # noqa: F401
-from transfer_queue.sampler import BaseSampler
+from transfer_queue.sampler import resolve_sampler
 from transfer_queue.storage.bootstrap import StorageBootstrapProvider
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 from transfer_queue.utils.checkpoint_utils import validate_checkpoint
@@ -158,18 +156,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         >>> metadata = tq.get_meta(...)
         >>> data = tq.get_data(metadata)
     """
-    # TODO(0.2.1): Remove deprecated `controller.polling_mode` config handling.
-    controller_conf = conf.get("controller") if conf is not None else None
-    has_legacy_polling_mode = controller_conf is not None and "polling_mode" in controller_conf.keys()
-    if has_legacy_polling_mode:
-        warnings.warn(
-            "`controller.polling_mode` is deprecated and ignored, and will be removed in 0.2.1. "
-            "Remove this setting. "
-            "A metadata fetch returns an empty BatchMeta when no batch is available.",
-            FutureWarning,
-            stacklevel=2,
-        )
-
     if _init_from_existing():
         return conf
 
@@ -182,42 +168,20 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
         final_conf = OmegaConf.merge(final_conf, conf)
     if env_controller_backend := os.environ.get("TQ_CONTROLLER_BACKEND"):
         final_conf.controller.backend = env_controller_backend
-    # TODO(0.2.1): Remove with `controller.polling_mode` deprecation above.
-    if has_legacy_polling_mode:
-        with open_dict(final_conf.controller):
-            del final_conf.controller["polling_mode"]
 
     controller_backend = final_conf.controller.backend
     controller_cls: Any
-    sampler: Any = final_conf.controller.sampler
+    if controller_backend not in ("python", "rust"):
+        raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
+
+    sampler = resolve_sampler(final_conf.controller.sampler)
+
     if controller_backend == "python":
-        # TODO(hz): support load custom sampler class from external module.
-        try:
-            if isinstance(sampler, BaseSampler):
-                # user pass a pre-initialized sampler instance
-                sampler = sampler
-            elif isinstance(sampler, type) and issubclass(sampler, BaseSampler):
-                # user pass a sampler class
-                sampler = sampler()
-            elif isinstance(sampler, str):
-                # user pass a sampler name str
-                # try to convert as sampler class
-                sampler = globals()[final_conf.controller.sampler]
-        except KeyError:
-            raise ValueError(f"Could not find sampler {final_conf.controller.sampler}") from None
         controller_cls = TransferQueueController
-    elif controller_backend == "rust":
-        if sampler is not None:
-            logger.warning(
-                f"Rust Controller does not support custom sampler configuration (got {sampler!r}); "
-                "using the built-in default FIFO sampling instead."
-            )
-        sampler = None
+    else:
         from transfer_queue.rust_controller import RustControllerActor
 
         controller_cls = RustControllerActor
-    else:
-        raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
     lock_settings = _lock_settings()
 
     try:
@@ -423,10 +387,9 @@ def kv_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -489,8 +452,9 @@ def kv_batch_put(
             NumPy arrays or scalars, tuples, sets, and custom objects are not supported.
         data_parser: Optional callable to parse raw reference data (e.g., URLs) into real content
             before storage. The input is a plain dict (not TensorDict) mapping field names to
-            batched values. The parser  **must modify data in-place** without adding/removing
-            keys or changing element counts/order. Only supported by ``SimpleStorage`` backend.
+            batched values. Return a dict with the same keys, element counts, and sample order,
+            replacing entries with new values rather than mutating input buffers in place.
+            Only supported by ``SimpleStorage`` backend.
 
     Returns:
         KVBatchMeta: Metadata object containing stored keys, tags, partition ID,
@@ -842,7 +806,7 @@ def kv_update(
         fields: New values keyed by field name.
         merge_fn: ``merge_fn(old, new) -> stored`` for fields the key already holds,
             hidden ones included. SimpleStorage runs it once per field on the unit
-            that owns the sample.
+            that owns the sample. Return a new value without mutating ``old`` in place.
         finalize: If False, the updated fields stay hidden from consumers until an update
             with True (the default), so a field built over several updates never shows an
             intermediate value. Hiding a field that is already ready is not guaranteed:
@@ -859,8 +823,8 @@ def kv_update(
         NotImplementedError: If the storage backend is not SimpleStorage.
 
     Note:
-        A timeout has an unknown outcome because the storage unit may finish the
-        merge after the caller stops waiting. Do not blindly retry a merge.
+        A failed controller notification does not roll back committed writes.
+        A timeout leaves the outcome unknown. Do not blindly retry a merge.
     """
     tq_client = _maybe_create_tq_client()
     return tq_client._run_coroutine(
@@ -924,10 +888,9 @@ async def async_kv_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -1040,10 +1003,9 @@ async def async_kv_batch_put(
                      mapping field_name -> batched values. For a regular tensor column
                      the value is a batched tensor; for nested tensors (jagged or
                      strided) and NonTensorStack columns the values are extracted into
-                     a list. It must modify values in-place based on the original keys;
-                     do not add or remove keys. The number of elements per column must
-                     also remain unchanged. Do not change the inner order of values
-                     within each column. Only supported by SimpleStorage.
+                     a list. Return a dict with the same keys, element counts, and
+                     inner sample order, replacing entries with new values rather than
+                     mutating input buffers in place. Only supported by SimpleStorage.
 
     Returns:
         KVBatchMeta: Metadata containing the keys, tags, partition_id, and fields.

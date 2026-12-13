@@ -16,7 +16,6 @@
 import asyncio
 import os
 import time
-import warnings
 from collections import defaultdict
 from collections.abc import Mapping
 from operator import itemgetter
@@ -225,16 +224,6 @@ class AsyncSimpleStorageManager(StorageManager):
 
         self.config = config
         server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
-
-        if server_infos is None:
-            server_infos = config.get("storage_unit_infos", None)
-            if server_infos is not None:
-                warnings.warn(
-                    "The config entry `storage_unit_infos` will be deprecated in 0.1.7, please use `zmq_info` instead.",
-                    category=DeprecationWarning,
-                    stacklevel=2,
-                )
-
         if server_infos is None:
             raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
 
@@ -477,10 +466,9 @@ class AsyncSimpleStorageManager(StorageManager):
                          field_name -> batched values. For a regular tensor column the
                          value is a batched tensor; for nested tensors (jagged or strided)
                          and NonTensorStack columns the values are extracted into a list.
-                         It must modify values in-place based on the original keys; do not
-                         add or remove keys. The number of elements per column must also
-                         remain unchanged. Do not change the inner order of values within
-                         each column. Executed distributedly on each SimpleStorageUnit.
+                         Return a dict with the same keys, element counts, and inner order,
+                         replacing entries with new values rather than mutating input
+                         buffers in place. Executed distributedly on each SimpleStorageUnit.
         """
 
         logger.debug(f"[{self.storage_manager_id}]: receive put_data request, putting {metadata.size} samples.")

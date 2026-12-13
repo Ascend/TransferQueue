@@ -5,12 +5,13 @@
 use std::io;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, mpsc};
 use std::thread::{self, JoinHandle};
 
 use rmpv::Value;
 
 use crate::Result;
+use crate::sampler::{SamplerBackend, SamplerSlot, StateReader, active_sampler};
 use crate::state::ControllerState;
 use crate::transport::Sockets;
 use crate::wire::encode_metadata_list;
@@ -26,6 +27,8 @@ pub(crate) fn lock_state(
 pub struct ControllerEngine {
     ports: (u16, u16),
     state: Arc<Mutex<ControllerState>>,
+    sampler: Arc<SamplerSlot>,
+    metrics_enabled: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     worker: Option<JoinHandle<Result<()>>>,
 }
@@ -42,6 +45,10 @@ impl ControllerEngine {
         }
         let state = Arc::new(Mutex::new(ControllerState::new(units, preallocate)));
         let worker_state = Arc::clone(&state);
+        let sampler: Arc<SamplerSlot> = Arc::new(RwLock::new(None));
+        let worker_sampler = Arc::clone(&sampler);
+        let metrics_enabled = Arc::new(AtomicBool::new(false));
+        let worker_metrics = Arc::clone(&metrics_enabled);
         let stopping = Arc::new(AtomicBool::new(false));
         let worker_stopping = Arc::clone(&stopping);
         let (ready, started) = mpsc::sync_channel(1);
@@ -50,7 +57,13 @@ impl ControllerEngine {
             .spawn(move || {
                 let sockets = Sockets::bind(ip)?;
                 ready.send(sockets.ports())?;
-                sockets.run(&worker_stopping, &controller_id, &worker_state)
+                sockets.run(
+                    &worker_stopping,
+                    &controller_id,
+                    &worker_state,
+                    &worker_sampler,
+                    &worker_metrics,
+                )
             })?;
         let Ok(ports) = started.recv() else {
             join(worker)?;
@@ -59,9 +72,24 @@ impl ControllerEngine {
         Ok(Self {
             ports,
             state,
+            sampler,
+            metrics_enabled,
             stopping,
             worker: Some(worker),
         })
+    }
+
+    pub fn state_reader(&self) -> StateReader {
+        StateReader::new(&self.state)
+    }
+
+    pub fn set_sampler(&self, sampler: Option<Arc<dyn SamplerBackend>>) -> Result<()> {
+        let mut guard = self
+            .sampler
+            .write()
+            .map_err(|_| io::Error::other("Controller sampler slot poisoned"))?;
+        *guard = sampler;
+        Ok(())
     }
 
     /// Handshake port followed by the request port.
@@ -109,7 +137,12 @@ impl ControllerEngine {
     }
 
     pub fn clear_partition(&self, name: &str) -> Result<()> {
-        self.state_guard()?.clear_partition(name);
+        if self.state_guard()?.has_partition(name) {
+            if let Some(sampler) = active_sampler(&self.sampler) {
+                sampler.clear_cache(name).map_err(io::Error::other)?;
+            }
+            self.state_guard()?.clear_partition(name);
+        }
         Ok(())
     }
 
@@ -126,26 +159,29 @@ impl ControllerEngine {
     }
 
     pub fn save_checkpoint(&self, path: &str) -> Result<()> {
-        ControllerState::save_checkpoint_unlocked(&self.state, path)
+        let sampler = active_sampler(&self.sampler);
+        ControllerState::save_checkpoint_unlocked(&self.state, sampler.as_deref(), path)
             .map_err(io::Error::other)
             .map_err(Into::into)
     }
 
-    pub fn validate_checkpoint(path: &str, units: Option<usize>) -> Result<()> {
+    pub fn validate_checkpoint(path: &str, units: Option<usize>) -> Result<Option<Vec<u8>>> {
         ControllerState::read_checkpoint(path, units)
-            .map(|_| ())
+            .map(|state| state.sampler_state.map(serde_bytes::ByteBuf::into_vec))
             .map_err(io::Error::other)
             .map_err(Into::into)
     }
 
     pub fn load_checkpoint(&self, path: &str) -> Result<()> {
-        ControllerState::load_checkpoint_unlocked(&self.state, path)
+        let sampler = active_sampler(&self.sampler);
+        ControllerState::load_checkpoint_unlocked(&self.state, sampler.as_deref(), path)
             .map_err(io::Error::other)
             .map_err(Into::into)
     }
 
     pub fn enable_metrics(&self, buckets: Vec<f64>) -> Result<()> {
         self.state_guard()?.enable_metrics(buckets);
+        self.metrics_enabled.store(true, Ordering::Relaxed);
         Ok(())
     }
 

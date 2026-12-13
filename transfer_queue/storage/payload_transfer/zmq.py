@@ -18,8 +18,10 @@
 from __future__ import annotations
 
 import errno
+from itertools import pairwise
 from threading import Event, Lock
 
+import torch
 import zmq
 
 from transfer_queue.storage.payload_transfer.base import (
@@ -35,6 +37,7 @@ from transfer_queue.storage.payload_transfer.errors import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.utils.serial_utils import PackedTensorList
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
     ZMQMessageDecodeError,
@@ -67,6 +70,72 @@ _WIRE_TYPES = {
     Operation.UPDATE: (ZMQRequestType.UPDATE_DATA, ZMQRequestType.UPDATE_DATA_RESPONSE, ZMQRequestType.UPDATE_ERROR),
 }
 _OPERATIONS_BY_REQUEST = {req_type: op for op, (req_type, _, _) in _WIRE_TYPES.items()}
+
+
+# Skip short lists before inspecting tensors. For scattered rows, bound
+# copies by the mean bytes per row and by the total across the reply.
+_MIN_PACK_ROWS = 4
+_MAX_MEAN_ROW_BYTES = 64 * 1024
+_MAX_CAT_REPLY_BYTES = 64 * 1024 * 1024
+
+
+def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList, int]:
+    """Return the wire value and the number of bytes allocated for concatenation."""
+    first = rows[0]
+    if not first.is_cpu or first.layout != torch.strided or first.is_nested:
+        return rows, 0
+
+    storage = first.untyped_storage()
+    start = first.data_ptr()
+    adjacent = True
+    total = 0
+    # A large first row can still fit the column's mean-size limit. Stop only
+    # when the running total exceeds the budget and a copy is unavoidable.
+    for row in rows:
+        if type(row) is not torch.Tensor or not row.is_cpu or row.layout != torch.strided or row.is_nested:
+            return rows, 0
+        if adjacent:
+            adjacent = row.is_contiguous() and row.untyped_storage() is storage and row.data_ptr() == start + total
+        total += row.nbytes
+        if not adjacent and total > budget:
+            return rows, 0
+
+    # Packing saves no frames when every pair of consecutive rows exceeds the frame target.
+    limit = PackedTensorList.FRAME_BYTES
+    if total > limit and all(a.nbytes + b.nbytes > limit for a, b in pairwise(rows)):
+        return rows, 0
+
+    dtype = first.dtype
+    shapes = []
+    for row in rows:
+        if row.dtype != dtype:
+            return rows, 0
+        shapes.append(tuple(row.shape))
+
+    if adjacent or total == 0:
+        # as_strided preserves the first row's offset and checks the storage bounds.
+        flat = first.as_strided((total // first.element_size(),), (1,))
+        return PackedTensorList(flat, shapes), 0
+
+    flat = torch.cat([t if t.ndim == 1 else t.reshape(-1) for t in rows])
+    return PackedTensorList(flat, shapes), total
+
+
+def _pack_get_columns(payload: dict) -> dict:
+    result = payload
+    remaining = _MAX_CAT_REPLY_BYTES
+    for name, rows in payload.items():
+        if not isinstance(rows, list) or len(rows) < _MIN_PACK_ROWS or type(rows[0]) is not torch.Tensor:
+            continue
+        budget = min(remaining, len(rows) * _MAX_MEAN_ROW_BYTES)
+        packed, copied = _pack_tensor_rows(rows, budget)
+        if packed is rows:
+            continue
+        if result is payload:
+            result = dict(payload)
+        result[name] = packed
+        remaining -= copied
+    return result
 
 
 class ZmqPayloadTransfer(PayloadTransfer):
@@ -180,7 +249,7 @@ class ZmqPayloadTransfer(PayloadTransfer):
                 reply = self._handle(RequestHeader(operation, params), data)
             result = dict(reply.meta)
             if reply.payload is not None:
-                result["data"] = reply.payload
+                result["data"] = _pack_get_columns(reply.payload) if operation == Operation.GET else reply.payload
             reply_type = response_type
         except StorageRejected as exc:
             marker = f"[{KEY_NOT_FOUND_MARKER}] " if exc.missing_key else ""

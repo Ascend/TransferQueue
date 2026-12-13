@@ -4,11 +4,16 @@
 
 use std::fmt::Display;
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
-use tq_controller::ControllerEngine as Engine;
+use tq_controller::{ControllerEngine as Engine, SamplerBackend};
+
+mod sampler;
+
+use sampler::{PartitionMetaView, PySamplerBackend};
 
 #[pyclass(module = "transfer_queue._controller_engine")]
 struct ControllerEngine {
@@ -20,13 +25,14 @@ struct ControllerEngine {
 #[pymethods]
 impl ControllerEngine {
     #[new]
-    #[pyo3(signature = (ip, controller_id, storage_units=1, preallocate=1))]
+    #[pyo3(signature = (ip, controller_id, storage_units=1, preallocate=1, sampler=None))]
     fn new(
         py: Python<'_>,
         ip: &str,
         controller_id: String,
         storage_units: usize,
         preallocate: usize,
+        sampler: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         let ip = ip.parse::<IpAddr>().map_err(|error| {
             PyValueError::new_err(format!("Invalid Controller bind address {ip:?}: {error}"))
@@ -36,7 +42,23 @@ impl ControllerEngine {
             .map_err(|error| {
                 PyRuntimeError::new_err(format!("Rust Controller failed to start: {error}"))
             })?;
+        if let Some(sampler_obj) = sampler {
+            let backend: Arc<dyn SamplerBackend> =
+                Arc::new(PySamplerBackend::new(sampler_obj, engine.state_reader()));
+            py.detach(|| engine.set_sampler(Some(backend)))
+                .map_err(runtime_err)?;
+        }
         Ok(Self { engine })
+    }
+
+    #[pyo3(signature = (sampler=None))]
+    fn set_sampler(&self, py: Python<'_>, sampler: Option<Py<PyAny>>) -> PyResult<()> {
+        let backend: Option<Arc<dyn SamplerBackend>> =
+            sampler.map(|obj| -> Arc<dyn SamplerBackend> {
+                Arc::new(PySamplerBackend::new(obj, self.engine.state_reader()))
+            });
+        py.detach(|| self.engine.set_sampler(backend))
+            .map_err(runtime_err)
     }
 
     fn ports(&self) -> (u16, u16) {
@@ -143,8 +165,13 @@ impl ControllerEngine {
 #[pyfunction]
 #[pyo3(signature = (path, storage_units=None))]
 fn validate_checkpoint(py: Python<'_>, path: &str, storage_units: Option<usize>) -> PyResult<()> {
-    py.detach(|| Engine::validate_checkpoint(path, storage_units))
-        .map_err(|error| PyValueError::new_err(error.to_string()))
+    let sampler_state = py
+        .detach(|| Engine::validate_checkpoint(path, storage_units))
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    if let Some(bytes) = sampler_state {
+        sampler::decode_sampler_state(py, &bytes)?;
+    }
+    Ok(())
 }
 
 fn runtime_err(error: impl Display) -> PyErr {
@@ -154,5 +181,6 @@ fn runtime_err(error: impl Display) -> PyErr {
 #[pymodule]
 fn _controller_engine(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<ControllerEngine>()?;
+    module.add_class::<PartitionMetaView>()?;
     module.add_function(wrap_pyfunction!(validate_checkpoint, module)?)
 }
