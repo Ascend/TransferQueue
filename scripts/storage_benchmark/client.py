@@ -16,13 +16,12 @@
 """Generate one client's data and time sequential requests to a shared storage unit."""
 
 import asyncio
+from array import array
 from time import perf_counter_ns
 
 import torch
 import zmq.asyncio
-from tensordict import NonTensorStack, TensorDict
 
-from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 from transfer_queue.storage.payload_transfer import Operation, RequestHeader, ZmqPayloadTransfer
 from transfer_queue.utils.zmq_utils import STORAGE_MANAGER_IDENTITY_PREFIX, ZMQSocketPool
 
@@ -43,7 +42,7 @@ def verify(payload, data):
 
 
 def prepare(case, rank):
-    """Pass real regular and nested batches through the same selection used by the storage manager."""
+    """Build the batched tensors and lists of rows sent to a single storage unit."""
     dtype = getattr(torch, case.dtype)
     width = case.cell_bytes // dtype.itemsize
     generator = torch.Generator().manual_seed(42 + rank)
@@ -54,7 +53,7 @@ def prepare(case, rank):
         if case.layout == "text" or (case.layout == "mixed" and col == 0):
             strings = [f"{i}-{col}-{rank}".ljust(case.cell_bytes, "x")[: case.cell_bytes] for i in range(case.rows)]
             expected[name] = strings
-            data[name] = TensorDict({name: NonTensorStack(*strings)}, batch_size=[case.rows])[name]
+            data[name] = strings
             continue
         tensor = torch.randint(0, 127, (case.rows, width), dtype=dtype, generator=generator)
         rows = list(tensor.unbind())
@@ -63,15 +62,17 @@ def prepare(case, rank):
             lengths = [width - half, width + half] * (case.rows // 2) + [width] * (case.rows % 2)
             rows = list(tensor.flatten().split(lengths))
         expected[name] = rows
-        data[name] = torch.nested.nested_tensor(rows) if case.layout in ("nested", "ragged") else tensor
+        if case.layout in ("nested", "ragged"):
+            data[name] = list(torch.nested.as_nested_tensor(rows, layout=torch.jagged).unbind())
+        else:
+            data[name] = tensor
 
     start = rank * case.rows
     indexes = list(range(start, start + case.rows))
     writes = []
     for offset in range(0, case.rows, case.block_rows):
         stop = min(case.rows, offset + case.block_rows)
-        positions = list(range(offset, stop))
-        fields = {k: AsyncSimpleStorageManager._select_by_positions(v, positions) for k, v in data.items()}
+        fields = {k: v[offset:stop] for k, v in data.items()}
         put = RequestHeader(Operation.PUT, {"global_indexes": indexes[offset:stop], "data_parser": None})
         writes.append((put, fields))
     if case.layout == "reverse":
@@ -90,7 +91,7 @@ def init_client(barrier):
     torch.set_num_threads(1)
 
 
-async def exercise(client, peer, case, rank, warmup, iterations):
+async def exercise(client, peer, case, rank, warmup, iterations, barrier):
     writes, get, expected = prepare(case, rank)
     for header, fields in writes:
         await client.request(peer, header, send=fields)
@@ -104,11 +105,11 @@ async def exercise(client, peer, case, rank, warmup, iterations):
         for header, fields in calls:
             await client.request(peer, header, send=fields)
 
-    # The worker drains setup replies before any client starts the timed window.
-    _barrier.wait()
-    _barrier.wait()
-    latencies = {"GET": [], "PUT": []}
-    cycles = []
+    latencies = {"GET": array("Q"), "PUT": array("Q")}
+    cycles = array("Q")
+    # All clients finish warmup before the parent starts worker sampling.
+    barrier.wait()
+    barrier.wait()
     start = perf_counter_ns()
     for _ in range(iterations):
         begin = perf_counter_ns()
@@ -122,17 +123,13 @@ async def exercise(client, peer, case, rank, warmup, iterations):
 
 
 def run_rank(peer, case, rank, warmup, iterations):
-    try:
-        with zmq.asyncio.Context() as context:
-            pool = ZMQSocketPool(
-                context, STORAGE_MANAGER_IDENTITY_PREFIX + str(rank), "put_get_socket", timeout=60, maxsize=1
-            )
-            client = ZmqPayloadTransfer(owner_id=f"bench-{rank}", pool=pool)
-            try:
-                return asyncio.run(exercise(client, peer, case, rank, warmup, iterations))
-            finally:
-                client.shutdown()
-                pool.close()
-    except BaseException:
-        _barrier.abort()
-        raise
+    with zmq.asyncio.Context() as context:
+        pool = ZMQSocketPool(
+            context, STORAGE_MANAGER_IDENTITY_PREFIX + str(rank), "put_get_socket", timeout=60, maxsize=1
+        )
+        client = ZmqPayloadTransfer(owner_id=f"bench-{rank}", pool=pool)
+        try:
+            return asyncio.run(exercise(client, peer, case, rank, warmup, iterations, _barrier))
+        finally:
+            client.shutdown()
+            pool.close()

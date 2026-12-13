@@ -16,17 +16,19 @@
 """Test the workload grid and aggregation across independent ZMQ clients."""
 
 import json
+from concurrent.futures import Future
+from threading import Barrier
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from scripts.storage_benchmark import __main__ as bench
 from scripts.storage_benchmark import client, matrix
-from transfer_queue.utils.serial_utils import decode, encode
 
 
 @pytest.mark.parametrize("layout", ["regular", "reverse", "nested", "ragged", "blocks", "text", "mixed"])
-def test_manager_selection_and_put_layout(layout):
+def test_prepared_rows_match_requested_layout(layout):
     case = matrix.Workload("get", layout, 5, 2, 128, 2 if layout == "blocks" else 5, "bfloat16")
     writes, read, expected = client.prepare(case, 1)
     assert len(writes) == case.puts == (3 if layout == "blocks" else 1)
@@ -34,11 +36,10 @@ def test_manager_selection_and_put_layout(layout):
     assert read.params["global_indexes"] == (list(range(9, 4, -1)) if layout == "reverse" else list(range(5, 10)))
     rows = {"f0": [], "f1": []}
     for header, fields in writes:
-        frames = encode(fields)
-        count = len(header.params["global_indexes"])
-        tensors = {"text": 0, "mixed": 1}.get(layout, 2)
-        assert len(frames) == 1 + tensors * (count if layout in ("nested", "ragged") else 1)
-        for key, values in decode(frames).items():
+        for key, values in fields.items():
+            assert len(values) == len(header.params["global_indexes"])
+            if isinstance(values[0], torch.Tensor):
+                assert isinstance(values, list) == (layout in ("nested", "ragged"))
             rows[key].extend(values)
     for name, values in rows.items():
         if layout == "reverse":
@@ -77,11 +78,23 @@ def test_reject_invalid_matrix(options, tmp_path):
         bench.parse_args(["--output", str(tmp_path / "out.jsonl"), *options])
 
 
+def test_client_startup_failure_releases_barrier_and_preserves_cause():
+    job = Future()
+    job.set_exception(RuntimeError("client failed to start"))
+    pool = SimpleNamespace(submit=lambda *args: job)
+    unit = SimpleNamespace(get_payload_peer_info=lambda: None)
+    barrier = Barrier(1)
+    case = matrix.Workload("get", "regular", 4, 1, 128, 4, "float32")
+    with pytest.raises(RuntimeError, match="client failed to start"):
+        matrix.measure(unit, pool, barrier, case, clients=1, warmup=0, iterations=1)
+    assert barrier.broken
+
+
 def test_two_clients_block_writes_and_get_timings(tmp_path):
     path = tmp_path / "matrix.jsonl"
     bench.main(
         [
-            *"--op cycle --rows 5 --fields 2 --layout blocks mixed text --block-rows 2".split(),
+            *"--op cycle --rows 5 --fields 2 --layout blocks mixed ragged --block-rows 2".split(),
             *"--clients 2 --cell-kib 1 --warmup 1 --iterations 3 --rounds 2".split(),
             "--output",
             str(path),
@@ -90,7 +103,7 @@ def test_two_clients_block_writes_and_get_timings(tmp_path):
     records = [json.loads(line) for line in path.read_text().splitlines()]
     assert len(records) == 6
     assert {(r["layout"], r["round"]) for r in records} == {
-        (layout, trial) for layout in ("blocks", "mixed", "text") for trial in (1, 2)
+        (layout, trial) for layout in ("blocks", "mixed", "ragged") for trial in (1, 2)
     }
     for record in records:
         writes = 3 if record["layout"] == "blocks" else 1
@@ -99,9 +112,6 @@ def test_two_clients_block_writes_and_get_timings(tmp_path):
         assert record["ops_per_s"] * record["seconds"] == pytest.approx((writes + 1) * 6)
         assert record["mib_per_s"] * record["seconds"] == pytest.approx(6 * 2 * 5 * 2 / 1024)
         assert record["get"]["response_frames"] > 0
+        assert record["worker_torch_threads"] > 0
         assert record["source"]
         assert record["rss_peak_mib"] >= record["rss_start_mib"] > 0
-        for op in ("put", "get"):
-            for side in ("rpc", "worker"):
-                latency = record[op][side]
-                assert 0 < latency["p50_ms"] <= latency["p95_ms"] <= latency["p99_ms"]

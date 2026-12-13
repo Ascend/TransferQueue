@@ -181,7 +181,9 @@ def main(argv=None):
         print("GET | 1 client | 2 fields | Worker ends at reply enqueue. Client covers the round trip. p50 = median.")
     results = []
     with args.output.open("x") if args.output else nullcontext() as output:
-        for row in run(args):
+        for index, row in enumerate(run(args)):
+            if index == 0:
+                print(f"PyTorch CPU threads | worker {row['worker_torch_threads']} | 1 per client")
             if args.default_tables or (args.output and args.output.suffix == ".json"):
                 results.append(row)
             if output and args.output.suffix == ".jsonl":

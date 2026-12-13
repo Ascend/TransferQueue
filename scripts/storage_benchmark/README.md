@@ -51,8 +51,8 @@ excluding headers, metadata and framing. One KiB is 1024 bytes.
 | --- | --- |
 | `regular` | One regular tensor per field, written in one PUT and read in order. |
 | `reverse` | Same writes as regular, read in reverse order. |
-| `nested` | A PyTorch NestedTensor with equal-length rows. The storage manager selects a list of tensors before PUT. |
-| `ragged` | A NestedTensor with alternating half-width and 1.5× width rows. An odd final row has the mean width. Requires at least two rows. |
+| `nested` | Equal-length rows from a jagged NestedTensor, unbound into a list before PUT. |
+| `ragged` | A jagged NestedTensor with alternating half-width and 1.5× width rows. An odd final row has the mean width. Requires at least two rows. |
 | `blocks` | Successive PUTs of regular tensors, then a single GET for the batch when reading. |
 | `text`, `mixed` | ASCII strings in every field or only the first. `mixed` requires at least two fields and uses regular tensors for the rest. |
 
@@ -97,12 +97,19 @@ The same measurement code drives both default tables and custom runs.
   RPCs across all clients. `mib_per_s` counts logical data in both directions for a cycle.
 - `rss_start_mib` includes stored data and warmup. `rss_peak_mib` samples the storage process
   roughly every 5 ms and can miss short spikes. Linux `process_peak_mib` is the lifetime high-water
-  mark, including setup. Client memory is excluded. Run one condition per fresh invocation to compare
-  memory peaks, since allocators can reuse memory across conditions.
+  mark, including setup. RSS includes the benchmark's sampling buffers and results collected in the
+  storage process. Each worker duration takes eight bytes. Client processes have separate memory.
+  Run one condition per fresh invocation to compare peaks, since allocators can reuse memory across conditions.
 
-The benchmark uses the in-memory SimpleStorage unit over TCP loopback and one PyTorch compute thread
-per process. It starts no Ray cluster. Controller calls, input preparation, manager-side TensorDict
-reassembly and training compute are outside the timed requests.
+The benchmark uses one in-memory SimpleStorage unit over TCP loopback without starting a Ray cluster.
+Controller calls, input preparation, manager-side TensorDict reassembly and training compute are
+outside the timed requests.
+
+Each client uses one PyTorch CPU thread. The storage worker uses the normal `TQ_NUM_THREADS`
+setting (default 8, capped by available cores). This controls parallelism within CPU operations.
+One worker still handles requests sequentially. The console and `worker_torch_threads` report
+the value read in that worker. To compare revisions with one compute thread, run
+`export TQ_NUM_THREADS=1` before starting both commands.
 
 ## Compare revisions with the same benchmark
 
@@ -130,7 +137,8 @@ git archive upstream/main transfer_queue | tar -x -C "$run/base"
 )
 ```
 
-Check the two `source` paths and expect 18 records per file. Record both commit IDs, the command
-and the Python, PyTorch and pyzmq versions. Match records by workload and client count. For each
-case compare the median of the three per-round client p50 values alongside worker p50 and frames.
+Check the two `source` paths, match `worker_torch_threads` and expect 18 records per file. Record
+both commit IDs, the command and the Python, PyTorch and pyzmq versions. Match records by workload
+and client count. Compare the median of the three per-round client p50 values for each case
+alongside worker p50 and frames.
 Keep host load comparable and reverse run order on a repeat to check for drift.

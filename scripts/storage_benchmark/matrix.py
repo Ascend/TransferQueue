@@ -21,6 +21,7 @@ from concurrent.futures import ProcessPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from threading import BrokenBarrierError
 
+import numpy as np
 import psutil
 import torch
 import zmq
@@ -50,17 +51,27 @@ class Workload:
 def measure(unit, pool, barrier, case, clients, warmup, iterations):
     process = psutil.Process()
     peer = unit.get_payload_peer_info()
-    jobs = [pool.submit(run_rank, peer, case, i, warmup, iterations) for i in range(clients)]
     counts = {"GET": int(case.op != "put"), "PUT": case.puts if case.op != "get" else 0}
+
+    def abort_on_failure(job):
+        # Client initialization can fail before run_rank reaches the barrier.
+        if job.cancelled() or job.exception() is not None:
+            barrier.abort()
+
+    jobs = []
     try:
+        for rank in range(clients):
+            job = pool.submit(run_rank, peer, case, rank, warmup, iterations)
+            job.add_done_callback(abort_on_failure)
+            jobs.append(job)
         barrier.wait()
-        for _ in range(clients * (case.puts + 1 + warmup * sum(counts.values()))):
-            unit.samples.get(timeout=5)
+        unit.start_measurement()
         rss_start = rss_peak = process.memory_info().rss
         barrier.wait()
     except BrokenBarrierError:
         for job in jobs:
-            job.result()
+            if not isinstance(job.exception(), BrokenBarrierError):
+                job.result()
         raise
     except BaseException:
         barrier.abort()
@@ -73,17 +84,13 @@ def measure(unit, pool, barrier, case, clients, warmup, iterations):
     results = [job.result() for job in jobs]
     seconds = (max(x[1] for x in results) - min(x[0] for x in results)) / 1e9
     loops = clients * iterations
-    samples = {"GET": [], "PUT": []}
-    for _ in range(loops * sum(counts.values())):
-        elapsed, frames, op = unit.samples.get(timeout=5)
-        samples[op].append((elapsed, frames))
-    with unit._storage_lock:
-        unit.storage_data.clear(list(range(clients * case.rows)))
+    samples = unit.finish_measurement(clients * case.rows)
 
     payload = case.cell_bytes * case.fields * case.rows
     record = dict(
         asdict(case),
         clients=clients,
+        worker_torch_threads=unit.torch_threads,
         iterations=iterations,
         warmup=warmup,
         payload_bytes=payload,
@@ -93,7 +100,7 @@ def measure(unit, pool, barrier, case, clients, warmup, iterations):
         rss_peak_mib=rss_peak / 2**20,
         ops_per_s=loops * sum(counts.values()) / seconds,
         mib_per_s=payload * loops * (2 if case.op == "cycle" else 1) / 2**20 / seconds,
-        cycle=summarize([ns for _, _, _, cycles in results for ns in cycles]),
+        cycle=summarize(np.concatenate([cycles for _, _, _, cycles in results])),
     )
     if platform.system() == "Linux":
         # This high-water mark covers the worker process lifetime. Run a single
@@ -104,19 +111,19 @@ def measure(unit, pool, barrier, case, clients, warmup, iterations):
     for op, per_loop in counts.items():
         if not per_loop:
             continue
-        times = [ns for _, _, elapsed, _ in results for ns in elapsed[op]]
-        worker, frames = zip(*samples[op], strict=True)
-        if len(times) != len(worker) or len(times) != loops * per_loop or len(set(frames)) != 1:
+        times = np.concatenate([elapsed[op] for _, _, elapsed, _ in results])
+        worker, frames = samples[op]
+        if len(times) != len(worker) or len(times) != loops * per_loop or len(frames) != 1:
             raise RuntimeError(f"Inconsistent {op} counts or reply layout")
+        (frame_count,) = frames
         record[op.lower()] = dict(
-            count=len(times), rpc=summarize(times), worker=summarize(worker), response_frames=frames[0]
+            count=len(times), rpc=summarize(times), worker=summarize(worker), response_frames=frame_count
         )
     return record
 
 
 def run(args):
     """Reuse one storage unit and one process per client across all rounds of a workload."""
-    torch.set_num_threads(1)
     ctx = multiprocessing.get_context("spawn")
     unit = TimedStorageUnit()
     try:
