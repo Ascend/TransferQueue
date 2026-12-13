@@ -44,7 +44,6 @@ CUSTOM_TYPE_NESTED_TENSOR = 4  # For nested tensor (strided or jagged)
 CUSTOM_TYPE_NUMPY = 5  # For numpy ndarray with buffer reference
 CUSTOM_TYPE_BATCH_META = 6  # Plain MessagePack metadata in the extension payload
 CUSTOM_TYPE_TENSOR_LIST = 7  # Row shapes and frame references for one column
-_TENSOR_LIST_FRAME_BYTES = 8 * 1024 * 1024
 
 # 0xC1 is permanently reserved (invalid) in msgpack spec — safe to use as pickle fallback sentinel.
 _PICKLE_FALLBACK_SENTINEL = b"\xc1\xfe\xed"
@@ -68,6 +67,7 @@ class PackedTensorList:
     """Internal opt-in for one column. Ordinary lists still use the per-item codec."""
 
     __slots__ = ("flat", "shapes")
+    FRAME_BYTES = 8 * 1024 * 1024
 
     def __init__(self, flat: torch.Tensor, shapes: list[tuple[int, ...]]):
         self.flat = flat
@@ -75,10 +75,10 @@ class PackedTensorList:
 
     def chunks(self):
         """Keep whole rows together while avoiding large receive buffers."""
-        if self.flat.nbytes <= _TENSOR_LIST_FRAME_BYTES:
+        if self.flat.nbytes <= self.FRAME_BYTES:
             yield self.flat, self.shapes
             return
-        limit = _TENSOR_LIST_FRAME_BYTES // self.flat.element_size()
+        limit = self.FRAME_BYTES // self.flat.element_size()
         start = offset = count = 0
         for i, shape in enumerate(self.shapes):
             length = math.prod(shape)

@@ -25,7 +25,6 @@ from msgspec import msgpack
 from tensordict import TensorDict
 
 from transfer_queue.metadata import BatchMeta
-from transfer_queue.utils import serial_utils
 from transfer_queue.utils.serial_utils import (
     _PICKLE_FALLBACK_SENTINEL,
     CUSTOM_TYPE_BATCH_META,
@@ -61,7 +60,7 @@ def test_tensor_list_extension_keeps_row_shapes_and_copies_readonly_input_once()
 
 
 def test_large_tensor_list_splits_on_row_boundaries_without_copying(monkeypatch):
-    monkeypatch.setattr(serial_utils, "_TENSOR_LIST_FRAME_BYTES", 8)
+    monkeypatch.setattr(PackedTensorList, "FRAME_BYTES", 8)
     flat = torch.arange(20, dtype=torch.int16)[2:17]
     shapes = [(2,), (0,), (1, 2), (6,), (), (2, 2)]
     frames = encode(PackedTensorList(flat, shapes))

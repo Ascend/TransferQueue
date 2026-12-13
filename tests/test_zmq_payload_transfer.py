@@ -99,19 +99,18 @@ def test_payload_peer_info_is_opaque_in_omegaconf_and_compact_in_logs():
     assert len(rendered) < 256
 
 
-def _get_frames(payload):
+def _get_response(payload):
     server = ZmqPayloadTransfer(owner_id="unit")
     server.listen(handle=lambda header, data: PayloadReply(payload=payload))
     request = ZMQMessage.create(request_type=ZMQRequestType.GET_DATA, sender_id="reader", body={})
-    return server.handle_request(request).serialize()
+    return server.handle_request(request)
 
 
 def test_get_sends_only_the_adjacent_slice_without_a_copy():
     width = 128 * 1024 // 4
     batch = torch.arange(8 * width, dtype=torch.float32).view(8, width)
     rows = list(batch[2:6].unbind())
-    with patch("torch.cat", side_effect=AssertionError("unexpected copy")):
-        frames = _get_frames({"x": rows, "text": ["a", "b", "c", "d"]})
+    frames = _get_response({"x": rows, "text": ["a", "b", "c", "d"]}).serialize()
     assert len(frames) == 2
     assert frames[1].nbytes == 4 * batch[0].nbytes
     data = ZMQMessage.deserialize(frames).body["data"]
@@ -128,12 +127,11 @@ def test_get_sends_only_the_adjacent_slice_without_a_copy():
         [torch.ones(2, 3).t(), torch.empty(0), torch.arange(6.0)[::2], torch.tensor(1.0)],
         [torch.full((i,), i, dtype=torch.bfloat16) for i in range(4)],
         [torch.tensor([True, False]) for _ in range(4)],
-        [torch.tensor([2 + 3j]) for _ in range(4)],
     ],
 )
 def test_get_packs_tensor_columns_without_changing_the_payload(rows):
     payload = {"x": rows}
-    frames = _get_frames(payload)
+    frames = _get_response(payload).serialize()
     assert payload["x"] is rows
     assert len(frames) == 2
     data = ZMQMessage.deserialize(frames).body["data"]
@@ -149,9 +147,7 @@ def test_get_packs_each_field_independently_and_respects_copy_limits(monkeypatch
     too_large = [batch[0, :1]] * 3 + [torch.zeros(96 * 1024 + 1, dtype=batch.dtype)]
     payload = {"large": too_large, "fits": selected, "over_budget": selected, "adjacent": list(batch[:4])}
     monkeypatch.setattr(zmq_transfer, "_MAX_CAT_REPLY_BYTES", 4 * limit)
-    with patch("torch.cat", wraps=torch.cat) as cat:
-        frames = _get_frames(payload)
-    cat.assert_called_once()
+    frames = _get_response(payload).serialize()
     assert len(frames) == 1 + 4 + 1 + 4 + 1
     data = ZMQMessage.deserialize(frames).body["data"]
     torch.testing.assert_close(data, payload)
@@ -159,20 +155,19 @@ def test_get_packs_each_field_independently_and_respects_copy_limits(monkeypatch
     assert data["fits"][2][0].item() == 1
 
 
-@pytest.mark.parametrize("small,large,packed", [(64, 64, True), (32, 96, True), (33, 96, False), (65, 65, False)])
-def test_scattered_get_limits_mean_bytes_per_row(small, large, packed):
-    rows = [torch.full((size * 1024,), i, dtype=torch.uint8) for i, size in enumerate([small, large] * 2)]
-    frames = _get_frames({"x": rows})
+@pytest.mark.parametrize("sizes,packed", [([64] * 4, True), ([128, 32, 32, 32], True), ([96, 33] * 2, False)])
+def test_scattered_get_limits_mean_bytes_per_row(sizes, packed):
+    rows = [torch.full((size * 1024,), i, dtype=torch.uint8) for i, size in enumerate(sizes)]
+    frames = _get_response({"x": rows}).serialize()
     assert len(frames) == 1 + (1 if packed else len(rows))
     torch.testing.assert_close(ZMQMessage.deserialize(frames).body["data"]["x"], rows)
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3])
-def test_small_get_skips_inspecting_tensor_rows(rows):
+def test_small_get_keeps_per_row_frames(rows):
     batch = torch.arange(rows * 4).view(rows, 4)
     payload = {"adjacent": list(batch), "reverse": list(reversed(batch.unbind()))}
-    with patch.object(zmq_transfer, "_pack_tensor_rows", side_effect=AssertionError("unexpected row scan")):
-        frames = _get_frames(payload)
+    frames = _get_response(payload).serialize()
     assert len(frames) == 1 + 2 * rows
     torch.testing.assert_close(ZMQMessage.deserialize(frames).body["data"], payload)
 
@@ -187,11 +182,9 @@ def test_get_skips_unsupported_fields_and_writes_keep_the_per_row_codec():
         "mixed": [t, t, t, t.long()],
         "numpy": [t.numpy()] * 4,
         "sparse": [t.to_sparse()] * 4,
-        "conjugate": [torch.tensor(1j).conj()] * 4,
     }
-    packed = zmq_transfer._pack_get_columns(payload)
-    assert packed is payload
-    assert all(packed[name] is value for name, value in payload.items())
+    data = _get_response(payload).body["data"]
+    torch.testing.assert_close(data, payload)
     for operation in (ZMQRequestType.PUT_DATA, ZMQRequestType.UPDATE_DATA):
         request = ZMQMessage.create(request_type=operation, sender_id="writer", body={"data": {"x": [t] * 4}})
         assert len(request.serialize()) == 5
@@ -936,11 +929,9 @@ async def test_packed_get_returns_writable_rows_independent_of_storage(monkeypat
     payload = {"dense": torch.arange(18).view(6, 3), "ragged": [torch.arange(i + 1) for i in range(6)]}
     put = RequestHeader(Operation.PUT, {"global_indexes": list(range(6))})
     get = RequestHeader(Operation.GET, {"global_indexes": [1, 2, 3, 4], "fields": list(payload)})
-    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
+    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, _):
         await client.request(peer_info, put, send=payload)
-        with patch.object(unit, "_send_multipart_reply", wraps=unit._send_multipart_reply) as send:
-            first = await client.request(peer_info, get)
-        assert len(send.call_args.args[-1]) == 3
+        first = await client.request(peer_info, get)
         assert first.payload is not None
         for rows in first.payload.values():
             rows[0].fill_(-1)

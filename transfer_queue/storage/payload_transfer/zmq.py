@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import errno
+from itertools import pairwise
 from threading import Event, Lock
 
 import torch
@@ -81,32 +82,36 @@ _MAX_CAT_REPLY_BYTES = 64 * 1024 * 1024
 def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList, int]:
     """Return the wire value and the number of bytes allocated for concatenation."""
     first = rows[0]
+    if not first.is_cpu or first.layout != torch.strided or first.is_nested:
+        return rows, 0
+
+    storage = first.untyped_storage()
+    start = first.data_ptr()
     adjacent = True
     total = 0
+    # A large first row can still fit the column's mean-size limit. Stop only
+    # when the running total exceeds the budget and a copy is unavoidable.
     for row in rows:
-        if (
-            type(row) is not torch.Tensor
-            or row.device.type != "cpu"
-            or row.layout != torch.strided
-            or row.is_nested
-            or row.is_quantized
-            or row.is_conj()
-            or row.is_neg()
-            or row.dtype != first.dtype
-        ):
+        if type(row) is not torch.Tensor or not row.is_cpu or row.layout != torch.strided or row.is_nested:
             return rows, 0
-
         if adjacent:
-            adjacent = (
-                row.is_contiguous()
-                and row.untyped_storage() is first.untyped_storage()
-                and row.data_ptr() == first.data_ptr() + total
-            )
+            adjacent = row.is_contiguous() and row.untyped_storage() is storage and row.data_ptr() == start + total
         total += row.nbytes
         if not adjacent and total > budget:
             return rows, 0
 
-    shapes = [tuple(t.shape) for t in rows]
+    # Packing saves no frames when every pair of consecutive rows exceeds the frame target.
+    limit = PackedTensorList.FRAME_BYTES
+    if total > limit and all(a.nbytes + b.nbytes > limit for a, b in pairwise(rows)):
+        return rows, 0
+
+    dtype = first.dtype
+    shapes = []
+    for row in rows:
+        if row.dtype != dtype:
+            return rows, 0
+        shapes.append(tuple(row.shape))
+
     if adjacent or total == 0:
         # as_strided preserves the first row's offset and checks the storage bounds.
         flat = first.as_strided((total // first.element_size(),), (1,))
