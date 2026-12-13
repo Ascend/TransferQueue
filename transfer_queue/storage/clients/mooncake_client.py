@@ -123,7 +123,7 @@ def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], *, to_buffer:
     if not any(t.nbytes for t in tensors):
         return
 
-    data = torch.empty(0, dtype=torch.uint8)
+    data = torch.empty(0, dtype=torch.uint8, device=tensors[0].device)
     staged = torch.frombuffer(lease.buffer, dtype=torch.uint8)
     try:
         offset = 0
@@ -152,8 +152,6 @@ def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], *, to_buffer:
                 data.copy_(staged.narrow(0, offset, run_bytes))
             offset += run_bytes
     finally:
-        # A traceback can keep this frame alive. Drop the exported view
-        # before the caller returns the buffer to the pool.
         del staged
 
 
