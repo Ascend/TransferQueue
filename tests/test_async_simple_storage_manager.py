@@ -15,7 +15,7 @@
 
 import logging
 from collections import defaultdict
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
 import numpy as np
@@ -34,20 +34,30 @@ from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
 
-@pytest_asyncio.fixture
-async def live_storage_manager(monkeypatch):
-    """Run a controller and storage unit locally, recording replies at the real ZMQ boundary."""
+@contextmanager
+def local_storage_manager(monkeypatch, num_units):
+    """Run the real manager and its ZMQ peers on loopback."""
     monkeypatch.setattr("transfer_queue.controller.get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr("transfer_queue.storage.simple_storage.get_node_ip_address", lambda: "127.0.0.1")
     with ExitStack() as cleanup:
         controller = TransferQueueController.__ray_metadata__.modified_class()
         cleanup.callback(controller.shutdown)
-        unit = SimpleStorageUnit.__ray_metadata__.modified_class({})
-        cleanup.callback(unit.shutdown)
-        manager = AsyncSimpleStorageManager(
-            controller.get_zmq_server_info(), {"zmq_info": {unit.storage_unit_id: unit.get_zmq_server_info()}}
-        )
+        units = []
+        for _ in range(num_units):
+            unit = SimpleStorageUnit.__ray_metadata__.modified_class({})
+            cleanup.callback(unit.shutdown)
+            units.append(unit)
+        infos = {unit.storage_unit_id: unit.get_zmq_server_info() for unit in units}
+        manager = AsyncSimpleStorageManager(controller.get_zmq_server_info(), {"zmq_info": infos})
         cleanup.callback(manager.close)
+        yield controller, manager, units
+
+
+@pytest_asyncio.fixture
+async def live_storage_manager(monkeypatch):
+    """Record connection identities for the single-unit RPC tests."""
+    with local_storage_manager(monkeypatch, 1) as (controller, manager, units):
+        (unit,) = units
         replies = defaultdict(list)
         send_reply = unit._send_multipart_reply
 
@@ -57,6 +67,38 @@ async def live_storage_manager(monkeypatch):
 
         monkeypatch.setattr(unit, "_send_multipart_reply", record_reply)
         yield controller, manager, unit, replies
+
+
+@pytest.mark.asyncio
+async def test_get_reassembles_mixed_fields_and_independent_repeated_rows_across_units(monkeypatch):
+    dense = torch.arange(21).view(7, 3)
+    ragged = [torch.arange(i + 1) for i in range(7)]
+    tags = [f"row-{i}" for i in range(7)]
+    data = TensorDict(
+        {
+            "dense": dense,
+            "seq": torch.nested.as_nested_tensor(ragged, layout=torch.jagged),
+            "tag": NonTensorStack(*tags),
+        },
+        batch_size=7,
+    )
+    # One unit can pack four rows while the other sends three individual rows.
+    order = [6, 1, 4, 3, 4, 5, 0]
+    with local_storage_manager(monkeypatch, 2) as (controller, manager, _):
+        meta = controller.get_metadata(list(data.keys()), "train", mode="insert", batch_size=7)
+        await manager.put_data(data, meta)
+        selection = meta.select_samples(order)
+        first = await manager.get_data(selection)
+        for name in ("dense", "seq"):
+            rows = first[name].unbind()
+            original = rows[4].clone()
+            rows[2].fill_(-1)
+            torch.testing.assert_close(rows[4], original)
+
+        second = await manager.get_data(selection)
+        torch.testing.assert_close(list(second["dense"].unbind()), [dense[i] for i in order])
+        torch.testing.assert_close(list(second["seq"].unbind()), [ragged[i] for i in order])
+        assert list(second["tag"]) == [tags[i] for i in order]
 
 
 @pytest.mark.asyncio
