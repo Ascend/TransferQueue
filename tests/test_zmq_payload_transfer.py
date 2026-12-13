@@ -140,6 +140,50 @@ def test_get_packs_tensor_columns_without_changing_the_payload(rows):
     torch.testing.assert_close(data["x"], rows)
 
 
+@pytest.mark.parametrize("budget", [159, 160])
+def test_get_reuses_spans_and_leaves_the_copy_budget_for_later_fields(monkeypatch, budget):
+    # Two four-row ranges and a repeated two-row tail total 160 bytes.
+    batch = torch.arange(48, dtype=torch.int32).view(12, 4)
+    rows = list(batch[1:5]) + list(batch[7:11]) + list(batch[1:3])
+    small = [torch.tensor(i, dtype=torch.int32) for i in range(len(rows))]
+    monkeypatch.setattr(zmq_transfer, "_MAX_CAT_REPLY_BYTES", budget)
+    monkeypatch.setattr(PackedTensorList, "FRAME_BYTES", 48)
+    payload = {"blocks": rows, "small": small}
+    frames = _get_response(payload).serialize()
+    assert [frame.nbytes for frame in frames[1:]] == [48, 16, 48, 16, 32, 40]
+    result = ZMQMessage.deserialize(frames).body["data"]
+    torch.testing.assert_close(result, payload)
+    assert [row.data_ptr() for row in result["blocks"]] == [row.data_ptr() for row in rows]
+
+
+def test_get_keeps_small_blocks_compact_and_skips_short_interior_runs(monkeypatch):
+    left = torch.arange(4)
+    right = left + 10
+    rows = list(left) + list(right)
+    assert len(_get_response({"x": rows}).serialize()) == 2
+
+    # A short interior run must not turn a shuffled read into many one-row spans.
+    fragmented = list(left) + list(right[:2]) + list(left)
+    monkeypatch.setattr(zmq_transfer, "_MAX_CAT_REPLY_BYTES", 0)
+    frames = _get_response({"x": fragmented}).serialize()
+    assert len(frames) == 1 + len(fragmented)
+    torch.testing.assert_close(ZMQMessage.deserialize(frames).body["data"]["x"], fragmented)
+
+
+def test_get_spans_preserve_ragged_shapes_and_pickle_only_the_selected_rows(monkeypatch):
+    source = torch.arange(1024)
+    rows = list(source[10:20].split([1, 2, 3, 4])) + list(source[90:100].split([4, 3, 2, 1]))
+    monkeypatch.setattr(zmq_transfer, "_MAX_CAT_REPLY_BYTES", 0)
+    frames = _get_response({"x": rows}).serialize()
+    assert len(frames) == 3
+    torch.testing.assert_close(ZMQMessage.deserialize(frames).body["data"]["x"], rows)
+
+    fallback = _get_response({"x": rows, "large": 2**70}).serialize()
+    result = ZMQMessage.deserialize(fallback).body["data"]
+    torch.testing.assert_close(result["x"], rows)
+    assert result["x"][0].untyped_storage().nbytes() == sum(row.nbytes for row in rows)
+
+
 def test_get_packs_each_field_independently_and_respects_copy_limits(monkeypatch):
     limit = 12 * 1024
     batch = torch.zeros((6, limit), dtype=torch.uint8)

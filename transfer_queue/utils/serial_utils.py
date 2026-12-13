@@ -66,34 +66,38 @@ _decoder_aux_buffers: ContextVar[Sequence[bytestr] | None] = ContextVar("decoder
 class PackedTensorList:
     """Internal opt-in for one column. Ordinary lists still use the per-item codec."""
 
-    __slots__ = ("flat", "shapes")
+    __slots__ = ("spans",)
     FRAME_BYTES = 8 * 1024 * 1024
 
     def __init__(self, flat: torch.Tensor, shapes: list[tuple[int, ...]]):
-        self.flat = flat
-        self.shapes = shapes
+        self.spans = [(flat, shapes)]
 
     def chunks(self):
-        """Keep whole rows together while avoiding large receive buffers."""
-        if self.flat.nbytes <= self.FRAME_BYTES:
-            yield self.flat, self.shapes
-            return
-        limit = self.FRAME_BYTES // self.flat.element_size()
-        start = offset = count = 0
-        for i, shape in enumerate(self.shapes):
-            length = math.prod(shape)
-            if count and length and count + length > limit:
-                yield self.flat.narrow(0, offset, count), self.shapes[start:i]
-                start = i
-                offset += count
-                count = 0
-            count += length
-        yield self.flat.narrow(0, offset, count), self.shapes[start:]
+        """Split each storage span independently, keeping whole rows together."""
+        for flat, shapes in self.spans:
+            if flat.nbytes <= self.FRAME_BYTES:
+                yield flat, shapes
+                continue
+            limit = self.FRAME_BYTES // flat.element_size()
+            start = offset = count = 0
+            for i, shape in enumerate(shapes):
+                length = math.prod(shape)
+                if count and length and count + length > limit:
+                    yield flat.narrow(0, offset, count), shapes[start:i]
+                    start = i
+                    offset += count
+                    count = 0
+                count += length
+            yield flat.narrow(0, offset, count), shapes[start:]
 
     def __reduce__(self):
-        # The whole message can fall back to pickle. A slice may share storage
-        # with rows outside this reply, so serialize only the selected elements.
-        return _split_tensor_list, (self.flat.clone(), self.shapes)
+        # The whole message can fall back to pickle. Copy only the selected spans,
+        # since their backing storage can include rows outside this reply.
+        if len(self.spans) == 1:
+            flat, shapes = self.spans[0]
+            return _split_tensor_list, (flat.clone(), shapes)
+        flat = torch.cat([view for view, _ in self.spans])
+        return _split_tensor_list, (flat, [shape for _, shapes in self.spans for shape in shapes])
 
 
 def _split_tensor_list(flat: torch.Tensor, shapes: list[tuple[int, ...]]) -> list[torch.Tensor]:

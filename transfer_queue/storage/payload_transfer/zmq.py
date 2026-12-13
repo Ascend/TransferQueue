@@ -79,6 +79,36 @@ _MAX_MEAN_ROW_BYTES = 64 * 1024
 _MAX_CAT_REPLY_BYTES = 64 * 1024 * 1024
 
 
+def _pack_spans(rows: list, shapes: list[tuple[int, ...]], first_end: int, first_bytes: int) -> PackedTensorList | None:
+    """Extend the known contiguous prefix with runs from subsequent PUTs."""
+    first = rows[0]
+    itemsize = first.element_size()
+    flat = first.as_strided((first_bytes // itemsize,), (1,))
+    packed = PackedTensorList(flat, shapes[:first_end])
+    start = first_end
+    while start < len(rows):
+        head = rows[start]
+        if not head.is_contiguous():
+            return None
+        storage = head.untyped_storage()
+        address = head.data_ptr()
+        size = head.nbytes
+        stop = start + 1
+        while stop < len(rows):
+            row = rows[stop]
+            if row.untyped_storage() is not storage or row.data_ptr() != address + size or not row.is_contiguous():
+                break
+            size += row.nbytes
+            stop += 1
+        # A short final PUT is fine. Short interior runs indicate a fragmented read.
+        if stop < len(rows) and stop - start < _MIN_PACK_ROWS:
+            return None
+        flat = head.as_strided((size // itemsize,), (1,))
+        packed.spans.append((flat, shapes[start:stop]))
+        start = stop
+    return packed
+
+
 def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList, int]:
     """Return the wire value and the number of bytes allocated for concatenation."""
     first = rows[0]
@@ -87,17 +117,18 @@ def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList,
 
     storage = first.untyped_storage()
     start = first.data_ptr()
-    adjacent = True
-    total = 0
-    # A large first row can still fit the column's mean-size limit. Stop only
-    # when the running total exceeds the budget and a copy is unavoidable.
-    for row in rows:
+    first_end = None
+    first_bytes = total = 0
+    for i, row in enumerate(rows):
         if type(row) is not torch.Tensor or not row.is_cpu or row.layout != torch.strided or row.is_nested:
             return rows, 0
-        if adjacent:
-            adjacent = row.is_contiguous() and row.untyped_storage() is storage and row.data_ptr() == start + total
+        if first_end is None and not (
+            row.is_contiguous() and row.untyped_storage() is storage and row.data_ptr() == start + total
+        ):
+            first_end = i
+            first_bytes = total
         total += row.nbytes
-        if not adjacent and total > budget:
+        if total > budget and first_end is not None and first_end < _MIN_PACK_ROWS:
             return rows, 0
 
     # Packing saves no frames when every pair of consecutive rows exceeds the frame target.
@@ -112,10 +143,19 @@ def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList,
             return rows, 0
         shapes.append(tuple(row.shape))
 
-    if adjacent or total == 0:
+    if first_end is None or total == 0:
         # as_strided preserves the first row's offset and checks the storage bounds.
         flat = first.as_strided((total // first.element_size(),), (1,))
         return PackedTensorList(flat, shapes), 0
+
+    # Prefer one compact buffer for small rows. Try spans if a copy would exceed
+    # the available budget or consume the entire reply allowance.
+    if first_end >= _MIN_PACK_ROWS and (total > budget or total == _MAX_CAT_REPLY_BYTES):
+        packed = _pack_spans(rows, shapes, first_end, first_bytes)
+        if packed is not None and any(len(group) > 1 for _, group in packed.chunks()):
+            return packed, 0
+    if total > budget:
+        return rows, 0
 
     flat = torch.cat([t if t.ndim == 1 else t.reshape(-1) for t in rows])
     return PackedTensorList(flat, shapes), total
