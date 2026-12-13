@@ -76,6 +76,13 @@ def test_large_tensor_list_splits_on_row_boundaries_without_copying(monkeypatch)
     with pytest.raises(ValueError, match="frame index"):
         decode(frames[:-1])
 
+    # Trailing empty rows stay attached to an oversized row instead of creating an empty frame.
+    oversized_with_empty = encode(PackedTensorList(flat[:6], [(6,), (0, 3)]))
+    assert [frame.nbytes for frame in oversized_with_empty[1:]] == [12]
+    decoded = decode(oversized_with_empty)
+    assert [row.shape for row in decoded] == [(6,), (0, 3)]
+    torch.testing.assert_close(decoded[0], flat[:6])
+
 
 def test_tensor_list_pickle_fallback_returns_only_selected_rows():
     flat = torch.arange(1000)[10:15]
@@ -104,6 +111,14 @@ def test_tensor_list_rejects_invalid_metadata(meta, reason):
     header = msgpack.encode(msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode([meta])))
     with pytest.raises(ZMQMessageDecodeError, match=reason):
         ZMQMessage.deserialize([header, b"12345678"])
+
+
+def test_tensor_list_accepts_prefixed_torch_dtype_consistently():
+    header = msgpack.encode(msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode([["torch.int32", [[2]], 1]])))
+    expected = torch.tensor([7, 9], dtype=torch.int32)
+    decoded = decode([header, bytes(expected.view(torch.uint8).numpy())])
+    assert len(decoded) == 1
+    torch.testing.assert_close(decoded[0], expected)
 
 
 def test_batch_meta_round_trips_through_native_msgpack():

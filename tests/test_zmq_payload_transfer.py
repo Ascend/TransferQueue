@@ -53,6 +53,7 @@ from transfer_queue.storage.simple_storage import (
 )
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
+from transfer_queue.utils.serial_utils import PackedTensorList
 from transfer_queue.utils.zmq_utils import (
     STORAGE_MANAGER_IDENTITY_PREFIX,
     ZMQMessage,
@@ -170,6 +171,22 @@ def test_small_get_keeps_per_row_frames(rows):
     frames = _get_response(payload).serialize()
     assert len(frames) == 1 + 2 * rows
     torch.testing.assert_close(ZMQMessage.deserialize(frames).body["data"], payload)
+
+
+def test_get_skips_packing_when_no_consecutive_rows_fit_one_frame(monkeypatch):
+    monkeypatch.setattr(PackedTensorList, "FRAME_BYTES", 8)
+    no_savings = list(torch.arange(12, dtype=torch.int16).view(4, 3).unbind())
+    no_savings_reply = _get_response({"x": no_savings})
+    assert no_savings_reply.body["data"]["x"] is no_savings
+    no_savings_frames = no_savings_reply.serialize()
+    assert len(no_savings_frames) == 1 + len(no_savings)
+    torch.testing.assert_close(ZMQMessage.deserialize(no_savings_frames).body["data"]["x"], no_savings)
+
+    flat = torch.arange(10, dtype=torch.int16)
+    merges_first_pair = list(flat.split([3, 1, 3, 3]))
+    merged_frames = _get_response({"x": merges_first_pair}).serialize()
+    assert len(merged_frames) == 1 + 3
+    torch.testing.assert_close(ZMQMessage.deserialize(merged_frames).body["data"]["x"], merges_first_pair)
 
 
 def test_get_skips_unsupported_fields_and_writes_keep_the_per_row_codec():
@@ -929,9 +946,11 @@ async def test_packed_get_returns_writable_rows_independent_of_storage(monkeypat
     payload = {"dense": torch.arange(18).view(6, 3), "ragged": [torch.arange(i + 1) for i in range(6)]}
     put = RequestHeader(Operation.PUT, {"global_indexes": list(range(6))})
     get = RequestHeader(Operation.GET, {"global_indexes": [1, 2, 3, 4], "fields": list(payload)})
-    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, _):
+    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
         await client.request(peer_info, put, send=payload)
-        first = await client.request(peer_info, get)
+        with patch.object(unit, "_send_multipart_reply", wraps=unit._send_multipart_reply) as send:
+            first = await client.request(peer_info, get)
+        assert len(send.call_args.args[-1]) == 3
         assert first.payload is not None
         for rows in first.payload.values():
             rows[0].fill_(-1)

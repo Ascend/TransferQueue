@@ -82,7 +82,7 @@ class PackedTensorList:
         start = offset = count = 0
         for i, shape in enumerate(self.shapes):
             length = math.prod(shape)
-            if count and count + length > limit:
+            if count and length and count + length > limit:
                 yield self.flat.narrow(0, offset, count), self.shapes[start:i]
                 start = i
                 offset += count
@@ -375,11 +375,13 @@ class MsgpackDecoder:
         if not shapes or any(dim < 0 for shape in shapes for dim in shape):
             raise ValueError("Invalid tensor list shapes")
         count = sum(map(math.prod, shapes))
-        expected = count * parse_torch_dtype(dtype, "tensor list").itemsize
+        torch_dtype = parse_torch_dtype(dtype, "tensor list")
+        expected = count * torch_dtype.itemsize
         actual = memoryview(self.aux_buffers[idx]).nbytes
         if actual != expected:
             raise ValueError(f"Tensor list frame {idx} has {actual} bytes, expected {expected}")
-        flat = self._decode_tensor((dtype, (count,), idx), writable=True)
+        canonical_dtype = str(torch_dtype).removeprefix("torch.")
+        flat = self._decode_tensor((canonical_dtype, (count,), idx), writable=True)
         return _split_tensor_list(flat, shapes)
 
     def _decode_nested_tensor(self, nested_meta: dict) -> torch.Tensor:
