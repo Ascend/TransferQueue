@@ -16,6 +16,7 @@
 
 import argparse
 import csv
+import hashlib
 import logging
 import os
 import time
@@ -206,6 +207,36 @@ def create_complex_test_case(
     return prompt_batch, total_size_gb
 
 
+def _row_digests(batch: TensorDict, keys: list[str]) -> tuple[list[str], dict[str, list[bytes]]]:
+    """Hash each logical CPU row so dense and nested representations compare equally."""
+    if batch.batch_size != (len(keys),) or len(set(keys)) != len(keys):
+        raise ValueError("Verification requires exactly one row per key")
+
+    # LIST may return keys in a different order from PUT. Sort keys once and
+    # hash each row's type/shape header with its bytes to locate exact failures.
+    order = sorted(range(len(keys)), key=keys.__getitem__)
+    sorted_keys = [keys[i] for i in order]
+    digests: dict[str, list[bytes]] = {}
+    for field in batch.keys():
+        rows = list(batch[field])
+        field_digests = []
+        for i in order:
+            row = rows[i]
+            if isinstance(row, torch.Tensor):
+                header = (row.dtype, tuple(row.shape))
+                payload = row.detach().contiguous().flatten().view(torch.uint8).numpy()
+            elif isinstance(row, str):
+                payload = row.encode("utf-8")
+                header = ("str", len(payload))
+            else:
+                raise TypeError(f"Unexpected value for {keys[i]!r}, field {field!r}: {type(row).__name__}")
+            digest = hashlib.sha256(repr(header).encode("utf-8"))
+            digest.update(payload)
+            field_digests.append(digest.digest())
+        digests[field] = field_digests
+    return sorted_keys, digests
+
+
 @ray.remote
 class TQClientActor:
     """Ray actor that uses tq.init(config) to initialize."""
@@ -244,9 +275,38 @@ class TQClientActor:
         self.test_keys = [f"test_key_{i}" for i in range(batch_size)]
         return list(self.test_data.keys()), self.total_data_size_gb
 
-    def put(self, partition_id: str) -> None:
+    def create_verify_test_case(self, batch_size: int) -> None:
+        """Mix element sizes and ragged rows around common packing boundaries."""
+        sizes = (1, 3, 7, 15, 31, 63, 64, 65, 127, 128, 129, 255, 256, 257, 4095, 4096, 4097, 65535, 65537)
+        lengths = [sizes[i % len(sizes)] for i in range(batch_size)]
+        offsets = torch.tensor([0, *lengths]).cumsum(0)
+        count = sum(lengths)
+        data = TensorDict(batch_size=(batch_size,))
+        data["dense"] = torch.randn(batch_size, 33, dtype=torch.float32)
+
+        # Keep uint8 at lower addresses so address-ordered PUTs pack it before FP32.
+        # Only the source needs padding to align the FP32 view.
+        fp32_start = (count + 3) // 4
+        storage = torch.empty(fp32_start + count, dtype=torch.float32)
+        u8 = storage.view(torch.uint8)[:count].random_(0, 256)
+        fp32 = storage[fp32_start:].normal_()
+        data["u8"] = torch.nested.nested_tensor_from_jagged(u8, offsets)
+        data["fp32"] = torch.nested.nested_tensor_from_jagged(fp32, offsets)
+        data["bf16"] = torch.nested.nested_tensor_from_jagged(torch.randn(count, dtype=torch.bfloat16), offsets)
+
+        self.test_keys = [f"test_key_{i}" for i in range(batch_size)]
+        data["text"] = NonTensorStack.from_list(
+            [f"{key}-{os.urandom(n).hex()}" for key, n in zip(self.test_keys, lengths, strict=True)]
+        )
+        self.test_data = data
+
+    def put(self, partition_id: str, *, verify: bool = False) -> tuple[list[str], dict[str, list[bytes]]] | None:
         """Put data to storage using kv_batch_put."""
+        expected = _row_digests(self.test_data, self.test_keys) if verify else None
         tq.kv_batch_put(keys=self.test_keys, partition_id=partition_id, fields=self.test_data)
+        if verify:
+            self.test_data = None
+        return expected
 
     def list_keys(self, partition_id: str) -> list[str]:
         """List keys in a partition using kv_list."""
@@ -255,17 +315,22 @@ class TQClientActor:
             return list(partition_info[partition_id].keys())
         return []
 
-    def get_data(self, partition_id: str, keys: list[str] | None = None, move_to_gpu: bool = False) -> None:
+    def get_data(
+        self, partition_id: str, keys: list[str] | None = None, move_to_gpu: bool = False, *, verify: bool = False
+    ) -> tuple[list[str], dict[str, list[bytes]]] | None:
         """Get data from storage using kv_batch_get."""
         if keys is None:
             keys = self.test_keys
         result = tq.kv_batch_get(keys=keys, partition_id=partition_id)
+        if verify:
+            return _row_digests(result, keys)
         if move_to_gpu:
             cpu_tensors = [v for v in result.values() if torch.is_tensor(v) and not v.is_cuda]
             torch.cuda.synchronize()
             for t in cpu_tensors:
                 t.to(self.gdr_device)
             torch.cuda.synchronize()
+        return None
 
     def delete(self, partition_id: str, keys: list[str] | None = None) -> None:
         """Delete data from storage using kv_clear."""
@@ -462,6 +527,44 @@ class TQThroughputTester:
         ray.get(self.writer.initialize.remote())
         ray.get(self.reader.initialize.remote())
 
+    def run_verification(self, *, use_verify_case: bool = True) -> None:
+        """Verify one untimed CPU round trip by comparing per-row SHA-256 digests."""
+        if use_verify_case:
+            ray.get(self.writer.create_verify_test_case.remote(self.global_batch_size))
+        else:
+            ray.get(self.writer.create_test_case.remote(self.global_batch_size, self.seq_len, self.field_num))
+        partition_id = "train_0"
+        expected_keys, expected = ray.get(self.writer.put.remote(partition_id, verify=True))
+        try:
+            keys = ray.get(self.reader.list_keys.remote(partition_id))
+            if sorted(keys) != expected_keys:
+                missing = sorted(set(expected_keys) - set(keys))
+                extra = sorted(set(keys) - set(expected_keys))
+                raise ValueError(
+                    f"Key mismatch (got {len(keys)}, expected {len(expected_keys)}): "
+                    f"missing={missing[:5]} ({len(missing)}), extra={extra[:5]} ({len(extra)})"
+                )
+            actual_keys, actual = ray.get(self.reader.get_data.remote(partition_id, keys, verify=True))
+            missing_fields = sorted(expected.keys() - actual.keys())
+            extra_fields = sorted(actual.keys() - expected.keys())
+            if missing_fields or extra_fields:
+                raise ValueError(f"Field mismatch: missing={missing_fields}, extra={extra_fields}")
+            mismatches = {}
+            for field in sorted(expected):
+                bad = [k for k, exp, act in zip(actual_keys, expected[field], actual[field], strict=True) if exp != act]
+                if bad:
+                    mismatches[field] = f"{len(bad)} rows (first: {bad[:5]})"
+            if mismatches:
+                raise ValueError(f"Row mismatch: {mismatches}")
+        except BaseException:
+            try:
+                ray.get(self.writer.delete.remote(partition_id=partition_id))
+            except Exception:
+                logger.warning("Failed to delete the batch after a verification error", exc_info=True)
+            raise
+        ray.get(self.writer.delete.remote(partition_id=partition_id))
+        logger.info(f"Verification passed for {len(keys)} rows and {len(actual)} fields")
+
     def run_throughput_test(self, skip_dataset_create=False) -> dict[str, Any]:
         """Run the throughput test and print results.
 
@@ -608,20 +711,19 @@ def main() -> None:
     parser.add_argument(
         "--global_batch_size",
         type=int,
-        default=1024,
-        help="Global batch size (default: 1024)",
+        help="Global batch size (default: 301 for the verification case, 1024 for Simple and Complex)",
     )
     parser.add_argument(
         "--field_num",
         type=int,
         default=10,
-        help="Number of fields (default: 10)",
+        help="Number of fields for Simple and Complex (default: 10)",
     )
     parser.add_argument(
         "--seq_len",
         type=int,
         default=8192,
-        help="Sequence length (default: 8192)",
+        help="Sequence length for Simple and Complex (default: 8192)",
     )
     parser.add_argument(
         "--num_test_iterations",
@@ -649,12 +751,22 @@ def main() -> None:
     )
     parser.add_argument(
         "--use_complex_case",
+        action=argparse.BooleanOptionalAction,
+        help="Select Complex or Simple explicitly, overriding the default mixed-dtype case with --verify",
+    )
+    parser.add_argument(
+        "--verify",
         action="store_true",
-        default=False,
-        help="Use complex test case with nested tensors and nontensor fields (default: False, simple case)",
+        help="Run one untimed CPU round trip and verify every row (ignores --num_test_iterations and --output_csv)",
     )
 
     args = parser.parse_args()
+    if args.verify and args.device != "cpu":
+        parser.error(f"--verify requires --device cpu, got {args.device!r}")
+    use_verify_case = args.verify and args.use_complex_case is None
+    if args.global_batch_size is None:
+        # 301 rows let Mooncake's 400-key tensor batches span fields of different dtypes.
+        args.global_batch_size = 301 if use_verify_case else 1024
 
     # Create and run tester
     tester = TQThroughputTester(
@@ -663,33 +775,44 @@ def main() -> None:
         global_batch_size=args.global_batch_size,
         field_num=args.field_num,
         seq_len=args.seq_len,
-        num_test_iterations=args.num_test_iterations,
+        num_test_iterations=1 if args.verify else args.num_test_iterations,
         head_node_ip=args.head_node_ip,
         backend=args.backend,
         controller_backend=args.controller_backend,
         worker_node_ip=args.worker_node_ip,
         output_csv=args.output_csv,
-        use_complex_case=args.use_complex_case,
+        use_complex_case=bool(args.use_complex_case),
     )
 
-    # Run test multiple times for consistent results using a for loop
-    all_results = []
-    for i in range(args.num_test_iterations):
-        logger.info("-" * 60)
-        logger.info(f"Iteration {i + 1}/{args.num_test_iterations}")
-        logger.info("-" * 60)
-        result = tester.run_throughput_test(skip_dataset_create=(i != 0))
-        all_results.append(result)
-        time.sleep(10)
+    try:
+        if args.verify:
+            tester.run_verification(use_verify_case=use_verify_case)
+        else:
+            # Run test multiple times for consistent results using a for loop
+            all_results = []
+            for i in range(args.num_test_iterations):
+                logger.info("-" * 60)
+                logger.info(f"Iteration {i + 1}/{args.num_test_iterations}")
+                logger.info("-" * 60)
+                result = tester.run_throughput_test(skip_dataset_create=(i != 0))
+                all_results.append(result)
+                time.sleep(10)
 
-    # Write to CSV if output path is specified
-    if args.output_csv:
-        write_results_to_csv(all_results, args.output_csv)
+            # Write to CSV if output path is specified
+            if args.output_csv:
+                write_results_to_csv(all_results, args.output_csv)
+    except BaseException:
+        try:
+            tester.close()
+        except Exception:
+            logger.warning("Closing TransferQueue after failure failed", exc_info=True)
+        raise
 
     # Close transfer_queue
     tester.close()
 
-    logger.info("Throughput test completed successfully!")
+    if not args.verify:
+        logger.info("Throughput test completed successfully!")
 
 
 if __name__ == "__main__":

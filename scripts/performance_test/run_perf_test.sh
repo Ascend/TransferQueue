@@ -16,6 +16,7 @@ WORKER_NODE_IP="${WORKER_NODE_IP:-127.0.0.1}"
 CONTROLLER_BACKEND="${CONTROLLER_BACKEND:-rust}"
 DEVICE="${DEVICE:-cpu}"
 NUM_TEST_ITERATIONS="${NUM_TEST_ITERATIONS:-4}"
+VERIFY="${VERIFY:-false}"
 USE_COMPLEX_CASE="${USE_COMPLEX_CASE:-false}"
 DROP_WORST="${DROP_WORST:-1}"
 # Space-separated backends to test (passed via --backend to perftest.py)
@@ -36,6 +37,20 @@ if [[ "${USE_COMPLEX_CASE}" == "true" ]]; then
     COMPLEX_FLAG="--use_complex_case"
 else
     COMPLEX_FLAG=""
+fi
+
+if [[ "${VERIFY}" == "true" ]]; then
+    for backend in "${BACKEND_LIST[@]}"; do
+        echo "=========================================="
+        echo "Verifying backend: ${backend} (mixed dtypes)"
+        echo "=========================================="
+        python "${PERFTEST_PY}" --backend_config="${CONFIG_YAML}" --backend="${backend}" \
+            --controller_backend="${CONTROLLER_BACKEND}" \
+            --device="cpu" \
+            --head_node_ip="${HEAD_NODE_IP}" --worker_node_ip="${WORKER_NODE_IP}" \
+            --verify
+    done
+    exit 0
 fi
 
 # ---- TransferQueue perftest ----
