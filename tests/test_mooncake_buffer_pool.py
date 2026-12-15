@@ -755,6 +755,49 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
     assert pool.active == {} and pool.returned == len(pool.acquired)
 
 
+def test_tightly_packed_variable_length_roundtrip(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=8192, use_put_buffer_pool=True)
+    data = torch.tensor([0.1, 1.0, 2.0, 3.0, 4.0], dtype=torch.float32)
+    keys = ["prefix", "long", "short"]
+
+    # Separate dtype allocations can put FP32 first. Keep the three-byte prefix
+    # before both FP32 rows on each side so packing removes the one-byte gap.
+    def row_views(tensor):
+        return [tensor[:1].view(torch.uint8)[:3], tensor[1:4], tensor[4:]]
+
+    def allocate_rows(dtypes, shapes):
+        dest = torch.empty_like(data)
+        views = row_views(dest)
+        return views, [row.data_ptr() for row in views], [dest.data_ptr()], [dest.nbytes]
+
+    def check_layout(keys, ptrs, sizes):
+        base = pool.arena.data_ptr()
+        assert base % 4 == 0
+        layout = {key: (ptr - base, size) for key, ptr, size in zip(keys, ptrs, sizes, strict=True)}
+        assert layout == {"prefix": (0, 3), "long": (3, 12), "short": (15, 4)}
+
+    rows = row_views(data)
+    client.put(keys, rows)
+    [put_call] = store.put_calls
+    check_layout(*put_call)
+
+    get_into = store.batch_get_into
+
+    def checked_get(keys, ptrs, sizes):
+        check_layout(keys, ptrs, sizes)
+        return get_into(keys, ptrs, sizes)
+
+    monkeypatch.setattr(mcc, "allocate_empty_tensors", allocate_rows)
+    monkeypatch.setattr(store, "batch_get_into", checked_get)
+    pool.arena.zero_()
+    result = client.get(keys, [row.shape for row in rows], [row.dtype for row in rows])
+    for key, got, want in zip(keys, result, rows, strict=True):
+        assert store.objects[key] == want.numpy().tobytes()
+        assert got.dtype == want.dtype and torch.equal(got, want)
+    assert pool.acquired == [19, 19] and pool.returned == 2
+    assert not store.registered
+
+
 def test_merges_adjacent_rows_into_one_copy(store, monkeypatch):
     client, pool = make_client_and_pool(monkeypatch, use_put_buffer_pool=True)
     fields = [torch.arange(12, dtype=torch.float32).reshape(3, 4), torch.arange(6, dtype=torch.int16).reshape(3, 2)]

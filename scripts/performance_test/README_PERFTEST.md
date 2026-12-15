@@ -36,14 +36,15 @@ python perftest.py \
 | `--backend` | Override `storage_backend` in config (`SimpleStorage`, `Yuanrong`, `MooncakeStore`) | None | No |
 | `--controller_backend` | Override `controller.backend` in config (`python` or `rust`) | None | No |
 | `--device` | Device: `cpu`, `npu`, `gpu` | `cpu` | No |
-| `--global_batch_size` | Global batch size | 1024 | No |
-| `--field_num` | Number of fields in the TensorDict | 10 | No |
-| `--seq_len` | Sequence length | 8192 | No |
+| `--global_batch_size` | Global batch size | 301 for Verification, 1024 for Simple and Complex | No |
+| `--field_num` | Number of fields for Simple and Complex | 10 | No |
+| `--seq_len` | Sequence length for Simple and Complex | 8192 | No |
 | `--num_test_iterations` | Number of test iterations | 4 | No |
 | `--head_node_ip` | Head node IP address | - | Yes |
 | `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
-| `--use_complex_case` | Use complex test case with nested tensors and NonTensorStack fields | False | No |
+| `--use_complex_case` / `--no-use_complex_case` | Explicitly select Complex or Simple | Simple for throughput, Verification with `--verify` | No |
+| `--verify` | Verify every row in one untimed CPU round trip | False | No |
 
 ## Backend Configuration
 
@@ -95,9 +96,9 @@ When `--worker_node_ip` is provided for MooncakeStore, writer runs on the head n
 
 ## Test Scenarios
 
-### Simple Test Case (Default)
+### Simple Test Case (Throughput Default)
 
-When `--use_complex_case` is **not** specified (default), the test creates a `TensorDict` with only regular tensors:
+The simple case creates a `TensorDict` with only regular tensors:
 
 - **Regular tensors**: Shape `(batch_size, seq_length)`, float32.
 
@@ -105,13 +106,17 @@ Each regular tensor field size = `batch_size × seq_length × 4` bytes.
 
 ### Complex Test Case
 
-When `--use_complex_case` is specified, the test creates a `TensorDict` with three types of fields to simulate real training batches:
+The complex case creates a `TensorDict` with three types of fields to simulate real training batches:
 
 1. **Regular tensors**: Shape `(batch_size, seq_length)`, float32.
 2. **Nested tensors** (non-NPU devices): Variable-length ragged sequences with lengths forming an arithmetic progression from 1 to `seq_length`. Average length ≈ `seq_length / 2`, so each nested field is roughly half the size of a regular field.
 3. **NonTensorStack strings**: Each string is `seq_length × 4` bytes, matching the memory footprint of one tensor element.
 
-Fields are distributed evenly across the three types (rounded up). For NPU devices, nested tensors fall back to regular tensors of shape `(batch_size, seq_length // 2)`.
+The CLI default of 10 fields gives 4 regular tensors, 4 nested tensors and 2 string fields. The Small case in `run_perf_test.sh` uses 9 fields, 3 of each type. For NPU devices, nested tensors fall back to regular tensors of shape `(batch_size, seq_length // 2)`.
+
+### Verification Test Case
+
+`--verify` defaults to 301 rows with five fields. Each row contains 33 dense FP32 values, three variable-length tensors (FP32, uint8 and BF16), and a variable-length string. Tensor lengths cycle from 1 to 65,537 elements, including odd lengths and values around common packing boundaries. The default row count lets Mooncake's 400-key tensor batches span fields of different dtypes.
 
 ## Test Flow
 
@@ -122,7 +127,11 @@ Each iteration performs a PUT → LIST → GET → DELETE cycle via TransferQueu
 3. **GET** (`kv_batch_get`): Reader fetches data for those keys.
 4. **DELETE** (`kv_clear`): Writer removes the written data.
 
-The test runs `--num_test_iterations` iterations. Data creation only happens in the first iteration; subsequent iterations reuse the same TensorDict to isolate transfer overhead.
+Throughput mode runs `--num_test_iterations` iterations and reuses the first TensorDict to isolate transfer overhead.
+
+With `--verify`, `perftest.py` runs one untimed CPU round trip. Add `--use_complex_case` or `--no-use_complex_case` to verify the Complex or Simple workload with custom `--field_num` and `--seq_len`. Verification ignores `--num_test_iterations` and `--output_csv`.
+
+The writer computes a SHA-256 digest per row before PUT. The reader hashes the GET result in key order, and the driver checks keys, fields and per-row digests. A mismatch raises an error reporting the missing/extra keys or fields, or the first mismatched row keys per field. After a successful PUT, the writer attempts to delete its keys even if LIST, GET or verification fails. Both modes use the `train_0` partition.
 
 ## Running Full Test Suite
 
@@ -144,7 +153,8 @@ Configure via environment variables:
 | `CONTROLLER_BACKEND` | Controller backend (`python` or `rust`) | `rust` |
 | `DEVICE` | Device type (`cpu`, `npu`, `gpu`) | `cpu` |
 | `NUM_TEST_ITERATIONS` | Number of iterations per test | `4` |
-| `USE_COMPLEX_CASE` | Run with complex test case (nested + nontensor fields) | `false` |
+| `USE_COMPLEX_CASE` | Use the complex case for throughput | `false` |
+| `VERIFY` | Run the mixed-dtype verification case once per backend on CPU (ignores `DEVICE` and `USE_COMPLEX_CASE`) and skip the Ray baseline and charts | `false` |
 | `DROP_WORST` | Number of lowest-throughput iterations excluded when plotting | `1` |
 | `BACKENDS` | Space-separated storage backends to benchmark | `SimpleStorage Yuanrong MooncakeStore` |
 
