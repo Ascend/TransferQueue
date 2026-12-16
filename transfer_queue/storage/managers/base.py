@@ -719,16 +719,17 @@ class KVStorageManager(StorageManager):
             TensorDict: Reconstructed tensor dictionary with batch size equal to number of samples.
         """
         num_samples = len(metadata.global_indexes)
-        field_names = sorted(metadata.field_names)
-        num_fields = len(field_names)
+        num_fields = len(metadata.field_names)
         expected_length = num_samples * num_fields
         if len(values) != expected_length:
             raise ValueError(f"Length of values ({len(values)}) does not match expected ({expected_length})")
 
-        if not values:
-            return TensorDict({}, batch_size=num_samples)
-        if packed and len(packed) == num_fields:
+        packed = packed or {}
+        if not values or len(packed) == num_fields:
             return TensorDict(packed, batch_size=num_samples)
+
+        field_names = sorted(metadata.field_names)
+        pending = [i for i, field in enumerate(field_names) if field not in packed]
 
         def process_field(field_idx: int):
             """
@@ -743,8 +744,6 @@ class KVStorageManager(StorageManager):
             note: we use first value and last value to Estimate the situation of the entire chunk.
             """
             field = field_names[field_idx]
-            if packed and field in packed:
-                return field, packed[field]
             chunk = values[field_idx * num_samples : (field_idx + 1) * num_samples]
             if not chunk:
                 return field, None
@@ -755,24 +754,19 @@ class KVStorageManager(StorageManager):
 
             return field, _pack_tensor_values(chunk)
 
-        executor = self._get_executor()
-        use_multi_threads = num_fields > 1 and executor is not None
-        if use_multi_threads:
+        if len(pending) > 1:
             # Prioritize processing fields with larger tensor sizes to improve parallel efficiency
-            field_sizes = []
-            for i in range(num_fields):
-                _first_value = values[i * num_samples]
-                if isinstance(_first_value, torch.Tensor):
-                    size = _first_value.nelement() * _first_value.element_size()
-                else:
-                    size = 0
-                field_sizes.append(size)
-            indexed_tasks = sorted(range(num_fields), key=lambda i: field_sizes[i], reverse=True)
-            results = list(executor.map(process_field, indexed_tasks))
+            def field_size(field_idx: int) -> int:
+                first = values[field_idx * num_samples]
+                return first.nbytes if isinstance(first, torch.Tensor) else 0
+
+            pending.sort(key=field_size, reverse=True)
+            results = list(self._get_executor().map(process_field, pending))
         else:
-            results = [process_field(i) for i in range(num_fields)]
+            results = [process_field(pending[0])]
 
         merged_data = {field: data for field, data in results if data is not None}
+        merged_data.update(packed)
         return TensorDict(merged_data, batch_size=num_samples)
 
     @staticmethod

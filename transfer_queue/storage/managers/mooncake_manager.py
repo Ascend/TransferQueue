@@ -68,7 +68,7 @@ class MooncakeStorageManager(KVStorageManager):
         return self._merge_tensors_to_tensordict(metadata, values, packed=packed)
 
     def _read_pooled_fields(self, metadata: BatchMeta) -> tuple[list[Any], dict[str, Tensor]]:
-        """Preallocate scalar and leading-ragged CPU fields before reading into their row views."""
+        """Preallocate scalar, fixed-size and leading-ragged CPU fields before reading into their row views."""
         field_names = sorted(metadata.field_names)
         size = metadata.size
         keys = self._generate_keys(field_names, metadata.global_indexes)
@@ -81,23 +81,36 @@ class MooncakeStorageManager(KVStorageManager):
             dtype = dtypes[start]
             if dtype is None:
                 continue
+
+            # A contiguous batch gives as_nested_tensor a zero-copy jagged view.
+            # It uses the row length as the step for arange, which must be positive.
+            shape = shapes[start]
+            if shape and shape[0] > 0 and metadata.field_schema[field].get("per_sample_shapes") is None:
+                batch = torch.empty((size, *shape), dtype=dtype, device="cpu")
+                destinations[start : start + size] = batch.unbind()
+                packed[field] = torch.nested.as_nested_tensor(batch, layout=torch.jagged, device="cpu")
+                continue
+
             field_shapes = shapes[start : start + size]
             if all(len(shape) == 0 for shape in field_shapes):
                 packed[field] = torch.empty(size, dtype=dtype, device="cpu")
                 destinations[start : start + size] = packed[field].unbind()
-            elif all(field_shapes):
-                tail = field_shapes[0][1:]
-                if all(shape[1:] == tail for shape in field_shapes):
-                    lengths = [shape[0] for shape in field_shapes]
-                    offsets = list(accumulate(lengths, initial=0))
-                    field_values = torch.empty((offsets[-1], *tail), dtype=dtype, device="cpu")
-                    destinations[start : start + size] = field_values.split(lengths)
-                    packed[field] = torch.nested.nested_tensor_from_jagged(
-                        field_values,
-                        offsets=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
-                        min_seqlen=min(lengths),
-                        max_seqlen=max(lengths),
-                    )
+                continue
+
+            tail = field_shapes[0][1:]
+            if any(not shape or shape[1:] != tail for shape in field_shapes):
+                continue
+
+            lengths = [shape[0] for shape in field_shapes]
+            offsets = list(accumulate(lengths, initial=0))
+            field_values = torch.empty((offsets[-1], *tail), dtype=dtype, device="cpu")
+            destinations[start : start + size] = field_values.split(lengths)
+            packed[field] = torch.nested.nested_tensor_from_jagged(
+                field_values,
+                offsets=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
+                min_seqlen=min(lengths),
+                max_seqlen=max(lengths),
+            )
 
         values = self.storage_client.get(
             keys=keys,
