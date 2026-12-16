@@ -13,10 +13,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from collections.abc import Callable
+from itertools import accumulate
 from typing import Any
 
+import torch
 import zmq
+from tensordict import TensorDict
+from torch import Tensor
 
+from transfer_queue.metadata import BatchMeta
+from transfer_queue.storage.clients.mooncake_client import MooncakeStoreClient
 from transfer_queue.storage.managers.base import KVStorageManager, StorageManagerFactory
 from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
@@ -31,6 +38,8 @@ class MooncakeStorageManager(KVStorageManager):
     pybind bindings.
     """
 
+    storage_client: MooncakeStoreClient
+
     def __init__(
         self,
         controller_info: ZMQServerInfo,
@@ -39,6 +48,65 @@ class MooncakeStorageManager(KVStorageManager):
     ):
         config["client_name"] = "MooncakeStoreClient"
         super().__init__(controller_info, config, zmq_context=zmq_context)
+
+    async def get_data(
+        self,
+        metadata: BatchMeta,
+        data_parser: Callable[[Any, Any], Any] | None = None,
+        parser_args: list | None = None,
+    ) -> TensorDict:
+        """Read pooled CPU tensors directly into their final field storage."""
+        if (
+            data_parser is not None
+            or not metadata.size
+            or not metadata.field_names
+            or not self.storage_client.uses_pooled_cpu_get
+        ):
+            return await super().get_data(metadata, data_parser, parser_args)
+
+        values, packed = await self._run_storage_operation(self._read_pooled_fields, metadata)
+        return self._merge_tensors_to_tensordict(metadata, values, packed=packed)
+
+    def _read_pooled_fields(self, metadata: BatchMeta) -> tuple[list[Any], dict[str, Tensor]]:
+        """Preallocate scalar and leading-ragged CPU fields before reading into their row views."""
+        field_names = sorted(metadata.field_names)
+        size = metadata.size
+        keys = self._generate_keys(field_names, metadata.global_indexes)
+        shapes, dtypes, backend_meta = self._get_shape_type_custom_backend_meta_list(metadata)
+
+        destinations: list[Tensor | None] = [None] * len(keys)
+        packed: dict[str, Tensor] = {}
+        for i, field in enumerate(field_names):
+            start = i * size
+            dtype = dtypes[start]
+            if dtype is None:
+                continue
+            field_shapes = shapes[start : start + size]
+            if all(len(shape) == 0 for shape in field_shapes):
+                packed[field] = torch.empty(size, dtype=dtype, device="cpu")
+                destinations[start : start + size] = packed[field].unbind()
+            elif all(field_shapes):
+                tail = field_shapes[0][1:]
+                if all(shape[1:] == tail for shape in field_shapes):
+                    lengths = [shape[0] for shape in field_shapes]
+                    offsets = list(accumulate(lengths, initial=0))
+                    field_values = torch.empty((offsets[-1], *tail), dtype=dtype, device="cpu")
+                    destinations[start : start + size] = field_values.split(lengths)
+                    packed[field] = torch.nested.nested_tensor_from_jagged(
+                        field_values,
+                        offsets=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
+                        min_seqlen=min(lengths),
+                        max_seqlen=max(lengths),
+                    )
+
+        values = self.storage_client.get(
+            keys=keys,
+            shapes=shapes,
+            dtypes=dtypes,
+            custom_backend_meta=backend_meta,
+            _destinations=destinations if packed else None,
+        )
+        return values, packed
 
     def close(self) -> None:
         """Drain workers and release transfer buffers while keeping shared storage mounted."""

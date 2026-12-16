@@ -17,7 +17,7 @@ import contextlib
 import time
 from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
-from typing import Any
+from typing import Any, cast
 
 import torch
 from torch import Tensor
@@ -528,12 +528,19 @@ class MooncakeStoreClient(StorageKVClient):
         finally:
             _release_encoded_items(batch_items)
 
+    @property
+    def uses_pooled_cpu_get(self) -> bool:
+        """Whether tensor GETs can fill CPU fields through the registered buffer pool."""
+        return self._buffer_pool is not None and self._gdr_staging is None
+
     def get(
         self,
         keys: list[str],
         shapes: list[Any] | None = None,
         dtypes: list[Any] | None = None,
         custom_backend_meta: list[dict | None] | None = None,
+        *,
+        _destinations: list[Tensor | None] | None = None,
     ) -> list[Any]:
         """Get multiple key-value pairs from MooncakeStore.
 
@@ -543,6 +550,8 @@ class MooncakeStoreClient(StorageKVClient):
             dtypes: Expected dtypes; use None for non-tensor data.
             custom_backend_meta: Per-key dicts; non-tensor entries must carry
                 ``{"packed_size": int}`` so the receive buffer can be sized.
+            _destinations: Optional contiguous CPU row views in key order; ``None`` entries
+                are allocated by the worker.
 
         Returns:
             Retrieved values in the same order as input keys.
@@ -601,6 +610,7 @@ class MooncakeStoreClient(StorageKVClient):
                             [shapes[i] for i in indexes],
                             [dtypes[i] for i in indexes],
                             indexes,
+                            [_destinations[i] for i in indexes] if _destinations is not None else None,
                         )
                     )
             for start in range(0, len(non_tensor_indices), BATCH_SIZE_LIMIT):
@@ -622,15 +632,32 @@ class MooncakeStoreClient(StorageKVClient):
         return results
 
     def _get_tensors_thread_worker(
-        self, batch_keys: list[str], batch_shapes: list[tuple], batch_dtypes: list[torch.dtype], indexes: list[int]
+        self,
+        batch_keys: list[str],
+        batch_shapes: list[tuple],
+        batch_dtypes: list[torch.dtype],
+        indexes: list[int],
+        destinations: list[Tensor | None] | None = None,
     ) -> tuple[list[Tensor], list[int]]:
         """Read a batch into caller-owned CPU tensors, leasing from BufferPool when available.
 
         Also reused by ``_get_bytes_thread_worker`` over 1-D ``uint8`` buffers before decoding,
         so returned tensors must stay CPU-resident and independent of pooled memory.
         """
-        batch_nbytes = get_nbytes(batch_dtypes, batch_shapes)
-        batch_buffer_tensors, batch_buffer_ptrs, _, _ = allocate_empty_tensors(batch_dtypes, batch_shapes)
+        if destinations is None:
+            batch_nbytes = get_nbytes(batch_dtypes, batch_shapes)
+            batch_buffer_tensors, batch_buffer_ptrs, _, _ = allocate_empty_tensors(batch_dtypes, batch_shapes)
+        else:
+            missing = [i for i, row in enumerate(destinations) if row is None]
+            if missing:
+                allocated, _, _, _ = allocate_empty_tensors(
+                    [batch_dtypes[i] for i in missing], [batch_shapes[i] for i in missing]
+                )
+                for i, row in zip(missing, allocated, strict=True):
+                    destinations[i] = row
+            batch_buffer_tensors = cast(list[Tensor], destinations)
+            batch_buffer_ptrs = [t.data_ptr() for t in batch_buffer_tensors]
+            batch_nbytes = [t.nbytes for t in batch_buffer_tensors]
 
         if self._buffer_pool is None:
             self._read_into_registered_tensors(batch_keys, batch_buffer_ptrs, batch_nbytes)
