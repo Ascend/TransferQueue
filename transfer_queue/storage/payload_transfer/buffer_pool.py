@@ -25,6 +25,8 @@ Because timed-out or cancelled RDMA operations may still access memory in hardwa
   once retired slots exceed ``max_retired_slots``, the pool trips ``BufferPoolPoisonedError``.
 - ``close()`` unregisters and unmaps the arena only when all slots are idle and none were retired,
   keeping it mapped until process exit otherwise so in-flight DMA cannot fault.
+
+See ``docs/registered_buffer_pool.md`` for usage patterns and lifecycle rules.
 """
 
 from __future__ import annotations
