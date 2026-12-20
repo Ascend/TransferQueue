@@ -82,6 +82,7 @@ def discover_numa_cpus(sys_node_root: Path = Path("/sys/devices/system/node")) -
             except OSError:
                 continue
             if not cpulist:
+                # Skip CPU-less memory nodes (e.g. CXL or HBM-only NUMA domains).
                 continue
             try:
                 cpus = parse_cpu_list(cpulist)
@@ -95,6 +96,8 @@ def discover_numa_cpus(sys_node_root: Path = Path("/sys/devices/system/node")) -
 
 
 def _compute_run_offset(run_id: str | None, local_world_size: int, num_slots: int) -> int:
+    # Spread separate small jobs (e.g. 1 unit/host) across NUMA nodes instead of
+    # pinning every job's rank 0 to NUMA 0.
     if not run_id or num_slots <= 1 or local_world_size >= num_slots:
         return 0
     digest = hashlib.blake2b(run_id.encode("utf-8"), digest_size=4).digest()
@@ -109,11 +112,11 @@ def plan_storage_unit_affinity(
     numa_cpus: Mapping[int, frozenset[int]] | None = None,
     allowed_cpus: frozenset[int] | None = None,
 ) -> LocalAffinityPlan:
-    """Compute a deterministic NUMA node and CPU-set assignment for a StorageUnit.
+    """Assign a StorageUnit to one NUMA node and its allowed CPUs.
 
-    Restricts candidate NUMA nodes to those intersecting the process's allowed CPU set
-    (respecting container ``cpuset`` constraints) and distributes local ranks evenly
-    across eligible NUMA nodes.
+    Only NUMA nodes intersecting the current CPU affinity mask are considered so
+    container ``cpuset`` limits are respected; same-host units are assigned
+    round-robin across eligible NUMA nodes.
     """
     if local_rank < 0:
         raise ValueError(f"local_rank must be non-negative, got {local_rank}")
@@ -134,12 +137,11 @@ def plan_storage_unit_affinity(
 
 
 def apply_numa_affinity(plan: LocalAffinityPlan) -> bool:
-    """Apply CPU affinity to the calling thread on Linux (best-effort).
+    """Bind the calling thread to ``plan.cpu_set`` on Linux; return True if applied.
 
-    Constraining a StorageUnit process to one NUMA node's CPUs before spawning worker
-    threads lets Linux first-touch allocation place pages on that local NUMA node while
-    still spilling gracefully if local memory fills. Non-Linux platforms and restricted
-    containers (``OSError``) degrade safely without failing startup.
+    Running before worker and ZMQ threads start lets them inherit the mask, and Linux
+    first-touch page allocation keeps memory on the local NUMA node while spilling if
+    full. Non-Linux platforms and restricted containers (``OSError``) are skipped safely.
     """
     if sys.platform != "linux" or not plan.cpu_set or not hasattr(os, "sched_setaffinity"):
         return False

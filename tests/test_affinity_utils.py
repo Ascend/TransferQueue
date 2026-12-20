@@ -121,7 +121,6 @@ def test_apply_numa_affinity_linux_guard_and_best_effort(monkeypatch):
     assert apply_numa_affinity(plan) is False
     assert calls == []
 
-    # Linux applies sched_setaffinity.
     monkeypatch.setattr(au.sys, "platform", "linux")
     assert apply_numa_affinity(plan) is True
     assert calls == [(0, {4, 5, 6, 7})]
@@ -217,10 +216,9 @@ def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
     unit = unit_cls.__new__(unit_cls)
     unit.storage_unit_id = "SU_TEST"
 
-    # Disabled by default.
     assert unit._init_affinity({}) is None
 
-    # When enabled but apply_numa_affinity fails (e.g. non-Linux or seccomp), returns None.
+    # Non-Linux or seccomp refusal leaves _affinity_plan unset so thread count is not clamped.
     plan = LocalAffinityPlan(numa_node=0, cpu_set=frozenset({0, 1, 2, 3}))
     monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: plan)
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: False)

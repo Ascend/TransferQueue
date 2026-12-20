@@ -937,8 +937,8 @@ class SimpleStorageUnit:
         """Initialize a SimpleStorageUnit from the SimpleStorage config.
 
         Args:
-            config: The ``backend.SimpleStorage`` configuration. Bootstrap adds one
-                shared internal run ID.
+            config: The ``backend.SimpleStorage`` configuration, plus internal
+                ``_run_id``, ``_local_rank``, and ``_local_world_size`` from bootstrap.
         """
         self.storage_unit_id = f"TQ_STORAGE_UNIT_{uuid4().hex[:8]}"
         self._affinity_plan = self._init_affinity(config)
@@ -1009,7 +1009,7 @@ class SimpleStorageUnit:
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
-        """Apply Linux NUMA CPU affinity before ZMQ or storage worker threads start."""
+        """Bind this unit to one NUMA node's CPUs on Linux before spawning worker or ZMQ threads."""
         if not resolve_affinity_enabled(config.get("affinity")):
             return None
 

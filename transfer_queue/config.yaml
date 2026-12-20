@@ -36,10 +36,9 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
-    # Optional StorageUnit NUMA CPU affinity settings (Linux only; StorageUnit-side).
+    # On Linux, spread same-host StorageUnits across NUMA nodes and bind each unit
+    # to its NUMA node's allowed CPUs for local memory access.
     affinity:
-      # When true, binds each StorageUnit process to one NUMA node's CPUs
-      # (intersected with the container cpuset) round-robin by per-node local_rank.
       enabled: false
 
     # SSD offload stores large field values on local SSD to reduce long-lived host-memory use.
