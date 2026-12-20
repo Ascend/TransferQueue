@@ -166,8 +166,13 @@ class StreamingDataset(IterableDataset):
         storage_backend = self.config.backend.storage_backend
         backend_config = self.config.backend[storage_backend]
 
-        self._tq_client = TransferQueueClient(client_id, controller_info)
-        self._tq_client.initialize_storage_manager(manager_type=storage_backend, config=backend_config)
+        client = TransferQueueClient(client_id, controller_info)
+        try:
+            client.initialize_storage_manager(manager_type=storage_backend, config=backend_config)
+        except BaseException:
+            client.close()
+            raise
+        self._tq_client = client
 
     def __iter__(self) -> Iterator[tuple[TensorDict, BatchMeta]]:
         """Iterate over the dataset, yielding batches of data.
@@ -249,6 +254,14 @@ class StreamingDataset(IterableDataset):
         self.buffer = []
         self.batch_index = 0
         self.partition_id = partition_id
+
+    def close(self) -> None:
+        """Close the dataset-owned TransferQueue client and release buffered batches."""
+        client, self._tq_client = self._tq_client, None
+        self.buffer = []
+        self.batch_index = 0
+        if client is not None:
+            client.close()
 
 
 def default_fetch_batch_fn(tq_client, data_fields, batch_size, partition_id, task_name, sampling_config, batch_index):
