@@ -123,5 +123,4 @@ def test_rank_replay_and_loader_reset_step_preserve_microbatches(tq_system):
         for actual, expected in zip(received_rows, next_rows, strict=True):
             torch.testing.assert_close(actual, expected)
     finally:
-        if dataset._tq_client is not None:
-            dataset._tq_client.close()
+        loader.close()

@@ -160,5 +160,11 @@ class StreamingDataLoader(torch.utils.data.DataLoader):
         return self.dataset.buffer
 
     def close(self) -> None:
-        """Close the underlying dataset's TransferQueue client."""
-        self.dataset.close()
+        """Shut down any persistent worker iterator and close the underlying dataset client."""
+        iterator = getattr(self, "_iterator", None)
+        self._iterator = None
+        try:
+            if iterator is not None and hasattr(iterator, "_shutdown_workers"):
+                iterator._shutdown_workers()
+        finally:
+            self.dataset.close()

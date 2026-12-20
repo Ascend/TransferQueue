@@ -13,16 +13,97 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import gc
-from types import SimpleNamespace
+import pickle
+from threading import Thread
 
+import pytest
 import torch
+import zmq
 from omegaconf import OmegaConf
 from tensordict import TensorDict
 
+from transfer_queue.client import TransferQueueClient
 from transfer_queue.dataloader.streaming_dataloader import StreamingDataLoader
 from transfer_queue.dataloader.streaming_dataset import StreamingDataset, chunk_batch_fn
 from transfer_queue.metadata import BatchMeta, extract_field_schema
+from transfer_queue.utils.enum_utils import Role
+from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
+
+
+class _MinimalController:
+    """In-process ZMQ ROUTER answering HANDSHAKE and GET_CONSUMPTION for real TransferQueueClient tests."""
+
+    def __init__(self, *, consumed: bool = True) -> None:
+        self.controller_id = "ctrl_streaming_test"
+        self.consumed = consumed
+        self.context = zmq.Context()
+        self.socket = self.context.socket(zmq.ROUTER)
+        port = self.socket.bind_to_random_port("tcp://127.0.0.1")
+        self.zmq_server_info = ZMQServerInfo(
+            role=Role.CONTROLLER,
+            id=self.controller_id,
+            ip="127.0.0.1",
+            ports={
+                "request_handle_socket": port,
+                "handshake_socket": port,
+                "data_status_update_socket": port,
+            },
+        )
+        self.running = True
+        self.thread = Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        poller = zmq.Poller()
+        poller.register(self.socket, zmq.POLLIN)
+        while self.running:
+            socks = dict(poller.poll(50))
+            if self.socket not in socks:
+                continue
+            frames = self.socket.recv_multipart(copy=False)
+            identity = frames.pop(0)
+            req = ZMQMessage.deserialize(frames)
+            if req.request_type == ZMQRequestType.HANDSHAKE:
+                resp = ZMQMessage.create(
+                    request_type=ZMQRequestType.HANDSHAKE_ACK,
+                    sender_id=self.controller_id,
+                    receiver_id=req.sender_id,
+                    body={"message": "ok"},
+                )
+            elif req.request_type == ZMQRequestType.GET_CONSUMPTION:
+                resp = ZMQMessage.create(
+                    request_type=ZMQRequestType.CONSUMPTION_RESPONSE,
+                    sender_id=self.controller_id,
+                    receiver_id=req.sender_id,
+                    body={"global_index": [0], "consumption_status": [1 if self.consumed else 0]},
+                )
+            else:
+                continue
+            self.socket.send_multipart([identity, *resp.serialize()])
+
+    def stop(self) -> None:
+        self.running = False
+        self.thread.join(timeout=2.0)
+        self.socket.close(linger=0)
+        self.context.term()
+
+
+def _static_fetch_batch_fn(tq_client, data_fields, batch_size, partition_id, task_name, sampling_config, batch_index):
+    td = TensorDict({"a": torch.arange(batch_size, dtype=torch.float32).unsqueeze(-1)}, batch_size=(batch_size,))
+    meta = BatchMeta(global_indexes=list(range(batch_size)), partition_ids=[partition_id] * batch_size)
+    return td, meta
+
+
+def _make_dataset_config(controller_info: ZMQServerInfo, *, include_zmq_info: bool = True):
+    su_info = ZMQServerInfo(role=Role.STORAGE, id="su_0", ip="127.0.0.1", ports={"put_get_socket": 19999})
+    storage_cfg = {"zmq_info": {"su_0": su_info}} if include_zmq_info else {}
+    return OmegaConf.create(
+        {
+            "controller": {"zmq_info": controller_info},
+            "backend": {"storage_backend": "SimpleStorage", "SimpleStorage": storage_cfg},
+        },
+        flags={"allow_objects": True},
+    )
 
 
 def test_chunk_batch_fn_dense():
@@ -63,101 +144,115 @@ def test_chunk_batch_fn_mixed_dense_and_jagged():
         assert chunk_meta.get_shapes("b") == [(1,)] * len(chunk_meta)
 
 
-def test_streaming_dataset_closes_owned_client_on_close_context_and_gc(monkeypatch):
-    """StreamingDataset reuses its client across passes and closes it on close(), context exit, and GC."""
-    created: list[object] = []
+def test_streaming_dataset_real_client_close_atomic_init_and_pickle_guard(monkeypatch):
+    """Real TransferQueueClient rolls back on init failure, guards pickle while active, and closes cleanly."""
+    controller = _MinimalController(consumed=True)
+    created_clients: list[TransferQueueClient] = []
+    orig_client_cls = TransferQueueClient
 
-    class _FakeTQClient:
-        def __init__(self, client_id, controller_info):
-            self.client_id = client_id
-            self.closed = False
-            self.storage_inited = False
-            created.append(self)
+    def _spy_client(client_id, controller_info):
+        client = orig_client_cls(client_id, controller_info)
+        created_clients.append(client)
+        return client
 
-        def initialize_storage_manager(self, *, manager_type, config):
-            self.storage_inited = True
+    monkeypatch.setattr("transfer_queue.dataloader.streaming_dataset.TransferQueueClient", _spy_client)
 
-        def check_consumption_status(self, task_name, partition_id):
-            return True
+    try:
+        # 1. Partial-init safety: close() works on an uninitialized instance without AttributeError.
+        StreamingDataset.__new__(StreamingDataset).close()
 
-        def close(self):
-            self.closed = True
+        # 2. Failed initialize_storage_manager rolls back and closes the real TransferQueueClient atomically.
+        bad_ds = StreamingDataset(
+            config=_make_dataset_config(controller.zmq_server_info, include_zmq_info=False),
+            batch_size=2,
+            micro_batch_size=1,
+            data_fields=["a"],
+            partition_id="p0",
+            task_name="t0",
+            dp_rank=0,
+            should_check_consumption_status=True,
+        )
+        with pytest.raises(ValueError, match="zmq_info"):
+            list(bad_ds)
+        assert bad_ds._tq_client is None
+        assert len(created_clients) == 1
+        failed_client = created_clients[0]
+        assert failed_client._loop.is_closed()
+        assert not failed_client._thread.is_alive()
+        assert not failed_client._finalizer.alive
 
-    monkeypatch.setattr("transfer_queue.dataloader.streaming_dataset.TransferQueueClient", _FakeTQClient)
+        # Retrying after fixing config creates a fresh client and succeeds.
+        bad_ds.config = _make_dataset_config(controller.zmq_server_info, include_zmq_info=True)
+        loader = StreamingDataLoader(bad_ds, num_workers=0)
+        assert list(loader) == []
+        assert len(created_clients) == 2
+        active_client = created_clients[1]
+        assert bad_ds._tq_client is active_client
+        assert active_client._thread.is_alive()
 
-    cfg = OmegaConf.create(
-        {
-            "controller": {"zmq_info": SimpleNamespace(id="c0")},
-            "backend": {"storage_backend": "SimpleStorage", "SimpleStorage": {}},
-        },
-        flags={"allow_objects": True},
-    )
+        # 3. Re-iterating reuses the same client; pickling with an active client fails fast.
+        assert list(loader) == []
+        assert len(created_clients) == 2
+        with pytest.raises(RuntimeError, match="active TransferQueueClient"):
+            pickle.dumps(bad_ds)
 
-    # 1. Explicit close() and multi-pass client reuse on the same dataset.
+        # Populate buffer to verify close() clears buffered batches and resets batch_index.
+        bad_ds.buffer.append(
+            (
+                TensorDict({"a": torch.zeros(2, 1)}, batch_size=(2,)),
+                BatchMeta(global_indexes=[0, 1], partition_ids=["p0"] * 2),
+            )
+        )
+        bad_ds.batch_index = 1
+
+        # 4. loader.close() shuts down the real client cleanly, clears buffer, is idempotent, and re-enables pickling.
+        loader.close()
+        assert bad_ds._tq_client is None
+        assert bad_ds.buffer == []
+        assert bad_ds.batch_index == 0
+        assert active_client._loop.is_closed()
+        assert not active_client._thread.is_alive()
+        assert not active_client._finalizer.alive
+        loader.close()
+        assert pickle.loads(pickle.dumps(bad_ds))._tq_client is None
+    finally:
+        controller.stop()
+
+
+def test_streaming_dataloader_close_shuts_down_persistent_workers():
+    """StreamingDataLoader.close() shuts down persistent worker processes and clears _iterator."""
+    controller = _MinimalController(consumed=False)
     ds = StreamingDataset(
-        config=cfg,
+        config=_make_dataset_config(controller.zmq_server_info, include_zmq_info=True),
         batch_size=2,
         micro_batch_size=1,
         data_fields=["a"],
         partition_id="p0",
         task_name="t0",
         dp_rank=0,
-        should_check_consumption_status=True,
+        should_check_consumption_status=False,
+        fetch_batch_fn=_static_fetch_batch_fn,
     )
-    assert list(ds) == []
-    assert list(ds) == []
-    assert len(created) == 1 and created[0].storage_inited and not created[0].closed
-    ds.close()
-    assert created[0].closed
-    ds.close()  # idempotent
+    loader = StreamingDataLoader(ds, num_workers=1, persistent_workers=True, prefetch_factor=1)
+    try:
+        it = iter(loader)
+        batch, meta = next(it)
+        assert batch.batch_size == (1,)
+        assert meta.size == 1
+        assert loader._iterator is not None
+        workers = list(loader._iterator._workers)
+        assert len(workers) == 1 and workers[0].is_alive()
 
-    # 2. Context manager exit closes owned client.
-    with StreamingDataset(
-        config=cfg,
-        batch_size=2,
-        micro_batch_size=1,
-        data_fields=["a"],
-        partition_id="p0",
-        task_name="t0",
-        dp_rank=0,
-        should_check_consumption_status=True,
-    ) as ctx_ds:
-        assert list(ctx_ds) == []
-        assert len(created) == 2 and not created[1].closed
-    assert created[1].closed
-
-    # 3. Dropping reference + GC closes owned client automatically, and StreamingDataLoader.close() forwards.
-    ds_gc = StreamingDataset(
-        config=cfg,
-        batch_size=2,
-        micro_batch_size=1,
-        data_fields=["a"],
-        partition_id="p0",
-        task_name="t0",
-        dp_rank=0,
-        should_check_consumption_status=True,
-    )
-    assert list(ds_gc) == []
-    assert len(created) == 3 and not created[2].closed
-    del ds_gc
-    gc.collect()
-    assert created[2].closed
-
-    ds_loader = StreamingDataset(
-        config=cfg,
-        batch_size=2,
-        micro_batch_size=1,
-        data_fields=["a"],
-        partition_id="p0",
-        task_name="t0",
-        dp_rank=0,
-        should_check_consumption_status=True,
-    )
-    loader = StreamingDataLoader(ds_loader, num_workers=0)
-    assert list(loader) == []
-    assert len(created) == 4 and not created[3].closed
-    loader.close()
-    assert created[3].closed
+        loader.close()
+        assert loader._iterator is None
+        for w in workers:
+            w.join(timeout=5.0)
+            assert not w.is_alive()
+        # Idempotent second close.
+        loader.close()
+    finally:
+        loader.close()
+        controller.stop()
 
 
 def test_chunk_batch_fn_strided():
