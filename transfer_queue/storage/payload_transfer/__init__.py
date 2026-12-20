@@ -1,5 +1,5 @@
 # Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-# Copyright 2025 The TransferQueue Team
+# Copyright 2026 The TransferQueue Team
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -15,6 +15,7 @@
 
 """SimpleStorage payload transport contracts and backend implementations."""
 
+from ._mooncake_common import MooncakeTEConfig
 from .base import (
     Operation,
     PayloadPeerInfo,
@@ -34,12 +35,16 @@ from .errors import (
     TransferError,
     TransferTimeout,
 )
+from .factory import create_payload_transfer
+from .mooncake_te import MooncakeTEPayloadTransfer
 from .zmq import ZmqPayloadTransfer
 
 __all__ = [
     "BufferLease",
     "BufferPoolClosedError",
     "BufferPoolPoisonedError",
+    "MooncakeTEConfig",
+    "MooncakeTEPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",
     "PayloadReply",
@@ -51,4 +56,5 @@ __all__ = [
     "TransferError",
     "TransferTimeout",
     "ZmqPayloadTransfer",
+    "create_payload_transfer",
 ]

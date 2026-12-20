@@ -38,7 +38,7 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
-    ZmqPayloadTransfer,
+    create_payload_transfer,
 )
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
@@ -228,8 +228,15 @@ class AsyncSimpleStorageManager(StorageManager):
             raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
 
         self.storage_unit_infos = self._register_servers(server_infos)
-        self._payload_peers = self._resolve_payload_peers(config.get("payload_peers"))
-        self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_manager_id, pool=self.storage_rpc_pool)
+        raw_peers = config.get("payload_peers")
+        self._payload_peers = self._resolve_payload_peers(raw_peers)
+        self.payload_transfer = create_payload_transfer(
+            owner_id=self.storage_manager_id,
+            config=config,
+            pool=self.storage_rpc_pool,
+            peers=self._payload_peers,
+            has_peer_discovery=raw_peers is not None,
+        )
         self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
 
     def _resolve_payload_peers(self, raw_peers: Any) -> dict[str, PayloadPeerInfo]:
@@ -311,7 +318,7 @@ class AsyncSimpleStorageManager(StorageManager):
         return {key: RoutingGroup(gi_lists[key], pos_lists[key]) for key in gi_lists}
 
     def _describe_storage_unit(self, storage_unit_id: str) -> str:
-        """Return ``ip:port`` for a storage unit, for use in diagnostics.
+        """Return ``ip:port`` (and MooncakeTE signaling/segment details when active) for diagnostics.
 
         The unit id is a random uuid4 fragment that carries no location, so a bare id in an
         error message cannot be traced back to a node. Never raises: it is only ever called
@@ -320,7 +327,16 @@ class AsyncSimpleStorageManager(StorageManager):
         info = self.storage_unit_infos.get(storage_unit_id)
         if info is None:
             return "endpoint unknown (unit not registered with this manager)"
-        return f"{info.ip}:{info.ports.get('put_get_socket')}"
+        desc = f"{info.ip}:{info.ports.get('put_get_socket')}"
+        peers = getattr(self, "_payload_peers", None)
+        peer = peers.get(storage_unit_id) if isinstance(peers, Mapping) else None
+        if peer is not None and peer.backend == "mooncake_te" and isinstance(peer.address, Mapping):
+            mc_host = peer.address.get("host")
+            mc_port = peer.address.get("port")
+            mc_proto = peer.address.get("protocol")
+            mc_seg = peer.address.get("segment")
+            desc = f"{desc}, mooncake_te={mc_host}:{mc_port} (protocol={mc_proto}, segment={mc_seg})"
+        return desc
 
     async def _probe_storage_unit(self, target_storage_unit: str) -> dict[str, Any]:
         """Read the unit's counters through the dedicated probe pool.
@@ -359,6 +375,18 @@ class AsyncSimpleStorageManager(StorageManager):
             tcp = "tcp=up"
         except Exception as e:
             tcp = f"tcp=down({type(e).__name__})"
+
+        peers = getattr(self, "_payload_peers", None)
+        peer = peers.get(target_storage_unit) if isinstance(peers, Mapping) else None
+        if peer is not None and peer.backend == "mooncake_te" and isinstance(peer.address, Mapping):
+            mc_host = peer.address.get("host")
+            mc_port = peer.address.get("port")
+            try:
+                _, mc_writer = await asyncio.wait_for(asyncio.open_connection(mc_host, mc_port), timeout=5)
+                mc_writer.close()
+                tcp = f"{tcp} mooncake_sig=up"
+            except Exception as e:
+                tcp = f"{tcp} mooncake_sig=down({type(e).__name__})"
 
         try:
             body = await self._probe_storage_unit(target_storage_unit=target_storage_unit)
@@ -493,19 +521,20 @@ class AsyncSimpleStorageManager(StorageManager):
                 )
             )
 
-        try:
-            await asyncio.gather(*tasks)
-        except Exception as e:
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        first_exc = next((r for r in raw_results if isinstance(r, BaseException)), None)
+        if first_exc is not None:
             # The offending unit is named in the error itself; the full routing list can run to
-            # hundreds of ids, which buries it.
+            # hundreds of ids, which buries it. Waiting via return_exceptions=True lets sibling
+            # RDMA requests finish cleanly instead of being orphaned on loop exit.
             logger.error(
                 f"[{self.storage_manager_id}]: put_data failed. "
                 f"partition_id={metadata.partition_ids[0]}, "
                 f"num_samples={metadata.size}, "
                 f"num_storage_units={len(routing)}, "
-                f"error={type(e).__name__}: {e}"
+                f"error={type(first_exc).__name__}: {first_exc}"
             )
-            raise
+            raise first_exc
 
         partition_id = metadata.partition_ids[0]
         await self.notify_data_update(
@@ -555,17 +584,18 @@ class AsyncSimpleStorageManager(StorageManager):
                 )
             )
 
-        try:
-            described = await asyncio.gather(*tasks)
-        except Exception as e:
+        raw_described = await asyncio.gather(*tasks, return_exceptions=True)
+        first_exc = next((r for r in raw_described if isinstance(r, BaseException)), None)
+        if first_exc is not None:
             logger.error(
                 f"[{self.storage_manager_id}]: update_data failed. "
                 f"partition_id={metadata.partition_ids[0]}, "
                 f"num_samples={metadata.size}, "
                 f"num_storage_units={len(routing)}, "
-                f"error={type(e).__name__}: {e}"
+                f"error={type(first_exc).__name__}: {first_exc}"
             )
-            raise
+            raise first_exc
+        described: list[dict[str, dict[str, Any]]] = raw_described  # type: ignore[assignment]
 
         field_schema = _build_update_field_schema(
             metadata.global_indexes,
@@ -622,9 +652,9 @@ class AsyncSimpleStorageManager(StorageManager):
                 request_error: RuntimeError
                 if isinstance(exc, TransferTimeout):
                     size = f"; serialized_mb={exc.wire_bytes / 2**20:.1f}" if operation != Operation.GET else ""
+                    detail = f"no answer in {TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT}s" if "ZMQ" in str(exc) else str(exc)
                     request_error = StorageUnitTimeout(
-                        f"no answer in {TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT}s during {op_name} "
-                        f"at storage unit {target} ({endpoint}){size}"
+                        f"{detail} during {op_name} at storage unit {target} ({endpoint}){size}"
                     )
                 else:
                     request_error = RuntimeError(
@@ -790,20 +820,22 @@ class AsyncSimpleStorageManager(StorageManager):
                         parser_args=None if parser_args is None else [row.parser_arg for row in unit_rows],
                     )
                 )
-        try:
-            results = await asyncio.gather(*tasks)
-        except Exception as e:
+        raw_results = await asyncio.gather(*tasks, return_exceptions=True)
+        first_exc = next((r for r in raw_results if isinstance(r, BaseException)), None)
+        if first_exc is not None:
             # The offending unit is named in the error itself; the full routing list can run to
-            # hundreds of ids, which buries it.
-            log = logger.debug if isinstance(e, StorageKeyNotFoundError) else logger.error
+            # hundreds of ids, which buries it. Waiting via return_exceptions=True lets sibling
+            # RDMA requests finish cleanly instead of being orphaned on loop exit.
+            log = logger.debug if isinstance(first_exc, StorageKeyNotFoundError) else logger.error
             log(
                 f"[{self.storage_manager_id}]: get_data failed. "
                 f"partition_id={metadata.partition_ids[0]}, "
                 f"num_samples={metadata.size}, "
                 f"num_requests={len(requests)}, "
-                f"error={type(e).__name__}: {e}"
+                f"error={type(first_exc).__name__}: {first_exc}"
             )
-            raise
+            raise first_exc
+        results: list[tuple[tuple[str, ...], dict[str, Any]]] = raw_results  # type: ignore[assignment]
 
         ordered_data: dict[str, list[Any]] = {field: [None] * metadata.size for field in metadata.field_names}
         for (fields, rows), (_, su_data) in zip(requests, results, strict=True):

@@ -28,8 +28,13 @@ from transfer_queue.storage.payload_transfer.base import PayloadPeerInfo
 from transfer_queue.utils import affinity_utils as au
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
+    RdmaDeviceInfo,
     apply_numa_affinity,
     discover_numa_cpus,
+    discover_rdma_devices,
+    get_netdev_ipv4,
+    get_rdma_device_ipv4,
+    normalize_device_filter,
     parse_cpu_list,
     plan_storage_unit_affinity,
     resolve_affinity_enabled,
@@ -135,8 +140,12 @@ def test_apply_numa_affinity_linux_guard_and_best_effort(monkeypatch):
 
 def test_resolve_affinity_enabled():
     assert resolve_affinity_enabled(None) is False
+    assert resolve_affinity_enabled(None, is_rdma_backend=True) is True
     assert resolve_affinity_enabled({}) is False
-    assert resolve_affinity_enabled({"enabled": False}) is False
+    assert resolve_affinity_enabled({}, is_rdma_backend=True) is True
+    assert resolve_affinity_enabled({"enabled": "auto"}) is False
+    assert resolve_affinity_enabled({"enabled": "auto"}, is_rdma_backend=True) is True
+    assert resolve_affinity_enabled({"enabled": False}, is_rdma_backend=True) is False
     assert resolve_affinity_enabled({"enabled": True}) is True
     assert resolve_affinity_enabled({"enabled": "true"}) is True
     assert resolve_affinity_enabled({"enabled": "false"}) is False
@@ -145,6 +154,111 @@ def test_resolve_affinity_enabled():
         resolve_affinity_enabled({"enabled": "maybe"})
     with pytest.raises(ValueError, match="Invalid affinity config"):
         resolve_affinity_enabled("true")  # type: ignore[arg-type]
+
+
+def _make_ib_device(
+    root: Path,
+    name: str,
+    *,
+    numa_node: int = 0,
+    port_state: str = "4: ACTIVE",
+    phys_state: str = "5: LinkUp",
+    link_layer: str = "Ethernet",
+    rate: str = "400 Gb/sec (4X NDR)",
+    netdev: str | None = "eth0",
+    netdev_up: bool = True,
+) -> None:
+    port_dir = root / name / "ports" / "1"
+    port_dir.mkdir(parents=True)
+    (port_dir / "state").write_text(port_state + "\n", encoding="utf-8")
+    (port_dir / "phys_state").write_text(phys_state + "\n", encoding="utf-8")
+    (port_dir / "link_layer").write_text(link_layer + "\n", encoding="utf-8")
+    (port_dir / "rate").write_text(rate + "\n", encoding="utf-8")
+    dev_dir = root / name / "device"
+    dev_dir.mkdir(parents=True)
+    (dev_dir / "numa_node").write_text(f"{numa_node}\n", encoding="utf-8")
+    if netdev is not None:
+        nd = dev_dir / "net" / netdev
+        nd.mkdir(parents=True)
+        (nd / "operstate").write_text("up\n" if netdev_up else "down\n", encoding="utf-8")
+        (nd / "carrier").write_text("1\n" if netdev_up else "0\n", encoding="utf-8")
+
+
+def test_discover_rdma_devices_filters_strips_ports_and_warns_on_empty_whitelist(tmp_path: Path, caplog, monkeypatch):
+    monkeypatch.delenv("TQ_RDMA_DEVICES", raising=False)
+    assert normalize_device_filter(" mlx5_0:1 , mlx5_2:2 , mlx5_0 ") == "mlx5_0,mlx5_2"
+    assert normalize_device_filter(["hns_0:1", "hns_1"]) == "hns_0,hns_1"
+
+    _make_ib_device(tmp_path, "mlx5_0", numa_node=0, rate="400 Gb/sec", netdev="eth1")
+    _make_ib_device(tmp_path, "mlx5_1", numa_node=1, rate="400 Gb/sec", netdev="eth2")
+    # Slow 25G management NIC should be filtered out automatically when 400G HCAs exist.
+    _make_ib_device(tmp_path, "mlx5_mgmt", numa_node=0, rate="25 Gb/sec", netdev="eth0")
+    # Inactive port and down RoCE netdev should be skipped.
+    _make_ib_device(tmp_path, "mlx5_down_port", numa_node=0, port_state="1: DOWN", rate="400 Gb/sec", netdev="eth3")
+    _make_ib_device(tmp_path, "mlx5_down_net", numa_node=1, rate="400 Gb/sec", netdev="eth4", netdev_up=False)
+
+    discovered = discover_rdma_devices(sys_ib_root=tmp_path)
+    assert [(d.name, d.numa_node) for d in discovered] == [("mlx5_0", 0), ("mlx5_1", 1)]
+
+    # Explicit whitelist strips :port suffixes and overrides the slow-NIC heuristic.
+    explicit = discover_rdma_devices(sys_ib_root=tmp_path, allowed_devices="mlx5_mgmt:1,mlx5_1:1")
+    assert [d.name for d in explicit] == ["mlx5_mgmt", "mlx5_1"]
+
+    # Explicit whitelist matching 0 active devices emits a clear warning.
+    with caplog.at_level("WARNING"):
+        empty = discover_rdma_devices(sys_ib_root=tmp_path, allowed_devices="mlx5_99:1")
+    assert empty == []
+    assert "mlx5_99" in caplog.text
+
+
+def test_get_rdma_device_ipv4_is_linux_guarded(tmp_path: Path, monkeypatch):
+    _make_ib_device(tmp_path, "mlx5_0", numa_node=0, netdev="eth1", netdev_up=True)
+
+    monkeypatch.setattr(au.sys, "platform", "darwin")
+    assert get_netdev_ipv4("eth1") is None
+    assert get_rdma_device_ipv4("mlx5_0:1", sys_ib_root=tmp_path) is None
+
+    monkeypatch.setattr(au.sys, "platform", "linux")
+    monkeypatch.setattr(au, "get_netdev_ipv4", lambda nd: "10.0.0.7" if nd == "eth1" else None)
+    assert get_rdma_device_ipv4("mlx5_0:1", sys_ib_root=tmp_path) == "10.0.0.7"
+
+
+def test_plan_storage_unit_affinity_interleaves_rdma_nics_and_respects_cpuset():
+    numa_map = {0: frozenset(range(0, 8)), 1: frozenset(range(8, 16))}
+    nics = [
+        RdmaDeviceInfo(name="mlx5_0", numa_node=0, rate_gbps=400.0),
+        RdmaDeviceInfo(name="mlx5_1", numa_node=0, rate_gbps=400.0),
+        RdmaDeviceInfo(name="mlx5_2", numa_node=1, rate_gbps=400.0),
+        RdmaDeviceInfo(name="mlx5_3", numa_node=1, rate_gbps=400.0),
+    ]
+    plans = [
+        plan_storage_unit_affinity(
+            local_rank=r,
+            local_world_size=4,
+            numa_cpus=numa_map,
+            rdma_devices=nics,
+            allowed_cpus=frozenset(range(0, 16)),
+        )
+        for r in range(4)
+    ]
+    assert [(p.numa_node, p.nic_devices) for p in plans] == [
+        (0, ("mlx5_0",)),
+        (1, ("mlx5_2",)),
+        (0, ("mlx5_1",)),
+        (1, ("mlx5_3",)),
+    ]
+
+    # Container restricted to NUMA 1 CPUs only picks NUMA 1 NICs.
+    restricted = plan_storage_unit_affinity(
+        local_rank=0,
+        local_world_size=2,
+        numa_cpus=numa_map,
+        rdma_devices=nics,
+        allowed_cpus=frozenset({8, 9, 10, 11}),
+    )
+    assert restricted.numa_node == 1
+    assert restricted.nic_devices == ("mlx5_2",)
+    assert restricted.cpu_set == frozenset({8, 9, 10, 11})
 
 
 def test_bootstrap_passes_local_rank_per_node(monkeypatch):
@@ -218,13 +332,20 @@ def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
 
     assert unit._init_affinity({}) is None
 
-    # Non-Linux or seccomp refusal leaves _affinity_plan unset so thread count is not clamped.
+    # Non-Linux or seccomp refusal leaves _affinity_plan unset when no RDMA NICs are assigned,
+    # and preserves RDMA NICs with an empty cpu_set (no thread clamp) when RDMA NICs are assigned.
     plan = LocalAffinityPlan(numa_node=0, cpu_set=frozenset({0, 1, 2, 3}))
     monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: plan)
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: False)
     assert unit._init_affinity({"affinity": {"enabled": True}}) is None
 
+    rdma_plan = LocalAffinityPlan(numa_node=1, cpu_set=frozenset({8, 9, 10, 11}), nic_devices=("mlx5_2",))
+    monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: rdma_plan)
+    preserved = unit._init_affinity({"affinity": {"enabled": True}})
+    assert preserved == LocalAffinityPlan(numa_node=1, cpu_set=frozenset(), nic_devices=("mlx5_2",))
+
     # When enabled and applied, _worker_routine clamps PyTorch threads to the unit's CPU count.
+    monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: plan)
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: True)
     unit._affinity_plan = unit._init_affinity({"affinity": {"enabled": True}})
     assert unit._affinity_plan == plan

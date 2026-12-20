@@ -61,7 +61,9 @@ from transfer_queue.storage.payload_transfer import (
     RequestHeader,
     StorageRejected,
     ZmqPayloadTransfer,
+    create_payload_transfer,
 )
+from transfer_queue.storage.payload_transfer.factory import is_rdma_payload_config
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
@@ -988,14 +990,38 @@ class SimpleStorageUnit:
         self._metrics: TQMetricsExporter | None = None
         self._perf_monitor = IntervalPerfMonitor(caller_name=self.storage_unit_id)
 
-        self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_unit_id)
-        self._init_zmq_socket()
-        self.payload_peer_info = self.payload_transfer.listen(
-            address=self.zmq_server_info,
-            # The finalizer retains the transfer, so its handler must not retain this unit.
-            handle=partial(type(self)._handle_payload, weakref.proxy(self)),
+        unit_ref = weakref.ref(self)
+
+        def _on_payload_fatal(reason: str) -> None:
+            unit = unit_ref()
+            if unit is not None:
+                unit._abort_process(f"payload transfer fatal error: {reason}")
+
+        self.payload_transfer = create_payload_transfer(
+            owner_id=self.storage_unit_id,
+            config=config,
+            affinity_plan=self._affinity_plan,
+            on_fatal=_on_payload_fatal,
         )
-        self._start_process_put_get()
+        self._init_zmq_socket()
+        try:
+            self.payload_peer_info = self.payload_transfer.listen(
+                address=self.zmq_server_info,
+                # The finalizer retains the transfer, so its handler must not retain this unit.
+                handle=partial(type(self)._handle_payload, weakref.proxy(self)),
+            )
+            self._start_process_put_get()
+        except BaseException:
+            self._shutdown_resources(
+                self._shutdown_event,
+                self.worker_thread,
+                self.zmq_context,
+                self.put_get_socket,
+                self._accept_probe,
+                self.storage_data,
+                self.payload_transfer,
+            )
+            raise
 
         # Register finalizer for graceful cleanup when garbage collected
         self._finalizer = weakref.finalize(
@@ -1011,8 +1037,9 @@ class SimpleStorageUnit:
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
-        """Bind this unit to one NUMA node's CPUs on Linux before spawning worker or ZMQ threads."""
-        if not resolve_affinity_enabled(config.get("affinity")):
+        """Bind this unit to one NUMA node's CPUs (and RDMA NIC) before spawning worker/ZMQ/RDMA threads."""
+        is_rdma_backend, device_filter = is_rdma_payload_config(config)
+        if not resolve_affinity_enabled(config.get("affinity"), is_rdma_backend=is_rdma_backend):
             return None
 
         local_rank = int(config.get("_local_rank", 0))
@@ -1022,11 +1049,18 @@ class SimpleStorageUnit:
             local_rank=local_rank,
             local_world_size=local_world_size,
             run_id=str(run_id) if run_id else None,
+            include_rdma_nics=is_rdma_backend,
+            allowed_devices=device_filter,
         )
         if not apply_numa_affinity(plan):
-            return None
+            if not plan.nic_devices:
+                return None
+            # Keep assigned RDMA NIC + NUMA hint for mbind even if sched_setaffinity is unavailable,
+            # while leaving cpu_set empty so _worker_routine does not clamp PyTorch threads.
+            plan = LocalAffinityPlan(numa_node=plan.numa_node, cpu_set=frozenset(), nic_devices=plan.nic_devices)
         logger.info(
-            f"[{self.storage_unit_id}]: applied NUMA affinity (numa={plan.numa_node}, cpus={len(plan.cpu_set)})"
+            f"[{self.storage_unit_id}]: applied affinity plan "
+            f"(numa={plan.numa_node}, cpus={len(plan.cpu_set)}, nics={list(plan.nic_devices)})"
         )
         return plan
 
@@ -1288,15 +1322,17 @@ class SimpleStorageUnit:
         operation = request_msg.request_type
 
         try:
-            is_payload = isinstance(self.payload_transfer, ZmqPayloadTransfer) and self.payload_transfer.can_handle(
-                operation
+            zmq_payload = (
+                self.payload_transfer
+                if isinstance(self.payload_transfer, ZmqPayloadTransfer) and self.payload_transfer.can_handle(operation)
+                else None
             )
-            if not is_payload:
+            if zmq_payload is None:
                 self._record_arrival(operation.name)
             logger.debug(f"[{self.storage_unit_id}]: worker received operation: {operation}")
 
-            if is_payload:
-                response_msg = self.payload_transfer.handle_request(request_msg)
+            if zmq_payload is not None:
+                response_msg = zmq_payload.handle_request(request_msg)
             elif operation in (ZMQRequestType.CLEAR_DATA, ZMQRequestType.DUMP_ROWS, ZMQRequestType.LOAD_ROWS):
                 with monitor.measure(op_type=operation.name):
                     response_msg = self._handle_storage_request(request_msg)

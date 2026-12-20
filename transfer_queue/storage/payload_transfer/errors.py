@@ -33,8 +33,8 @@ class TransferError(RuntimeError):
 class TransferTimeout(TransferError):
     """Transport request timed out."""
 
-    def __init__(self, message: str, *, wire_bytes: int = 0):
-        super().__init__(message, transient=True)
+    def __init__(self, message: str, *, wire_bytes: int = 0, transient: bool = True):
+        super().__init__(message, transient=transient)
         self.wire_bytes = wire_bytes
 
 

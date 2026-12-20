@@ -36,10 +36,35 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
-    # On Linux, spread same-host StorageUnits across NUMA nodes and bind each unit
-    # to its NUMA node's allowed CPUs for local memory access.
+    # Payload transfer backend for SimpleStorage data plane (PUT / UPDATE / GET).
+    # Choose from: zmq (default), mooncake_te (one-sided RDMA/TCP via Mooncake TransferEngine).
+    # See docs/mooncake_te_payload_transfer.md for configuration and deployment notes.
+    payload_transfer:
+      backend: zmq
+      mooncake_te:
+        # Transport protocol: "auto" (use RDMA when active HCAs exist, else warn & fall back to TCP),
+        # "rdma" (require RDMA; fail fast if no active HCA is available), or "tcp".
+        protocol: auto
+        # Metadata coordination mode ("P2PHANDSHAKE" requires no external master/etcd).
+        metadata_server: P2PHANDSHAKE
+        # Optional explicit bind/segment host override (defaults to node IP or RoCE IPv4 on IPv6-only mgmt hosts).
+        local_hostname: null
+        # Optional comma-separated RDMA HCA whitelist (e.g. "mlx5_0,mlx5_1" or "mlx5_0:1").
+        # Defaults to null (auto-discover active high-speed RDMA HCAs; also honors TQ_RDMA_DEVICES).
+        devices: null
+        # Pre-registered client staging buffer pool budget in bytes (default: 512 MiB).
+        client_buffer_pool_bytes: 536870912
+        # Maximum bytes per RDMA window / StorageUnit fixed staging window (default: 64 MiB).
+        max_chunk_bytes: 67108864
+        # Payloads at or below this threshold are sent inline over TCP signaling in 1 RTT (default: 64 KiB).
+        inline_threshold_bytes: 65536
+        # Maximum replacement windows per StorageUnit after unconfirmed client disconnects (default: 8).
+        max_isolated_windows: 8
+
+    # On Linux, spread same-host StorageUnits across NUMA nodes and align CPUs + RDMA NICs.
+    # "auto" (default) disables affinity for ZMQ and enables NUMA + NIC alignment for RDMA backends.
     affinity:
-      enabled: false
+      enabled: auto
 
     # SSD offload stores large field values on local SSD to reduce long-lived host-memory use.
     # See docs/ssd_offload.md for configuration and cleanup details.
