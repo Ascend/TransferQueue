@@ -87,25 +87,10 @@ def get_node_round_robin_scheduling_strategies(
     ]
 
 
-def get_available_cpu_count() -> int:
-    """Return the number of CPU cores available to the calling thread.
-
-    Respects Linux ``sched_getaffinity`` (container cpusets and per-unit NUMA/core pinning)
-    so PyTorch intra-op thread pools do not oversubscribe narrowed affinity masks.
-    """
-    try:
-        affinity_cores = len(os.sched_getaffinity(0))
-        if affinity_cores > 0:
-            return min(CPU_COUNT, affinity_cores)
-    except (AttributeError, OSError):
-        pass
-    return CPU_COUNT
-
-
 def set_pytorch_auto_parallel_threads(target_num_threads: int | None = None, info: str = "") -> int:
     """Configure PyTorch intra-op CPU parallelism once for the calling thread/process."""
     pytorch_current_num_threads = torch.get_num_threads()
-    available_cores = get_available_cpu_count()
+    available_cores = CPU_COUNT
     pid = os.getpid()
     if target_num_threads is None:
         target_num_threads = 16 if available_cores >= 16 else available_cores

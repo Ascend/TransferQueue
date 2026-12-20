@@ -68,7 +68,6 @@ from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     apply_numa_affinity,
     plan_storage_unit_affinity,
-    resolve_affinity_device_whitelist,
     resolve_affinity_enabled,
 )
 from transfer_queue.utils.common import get_env_bool, set_pytorch_auto_parallel_threads
@@ -943,9 +942,6 @@ class SimpleStorageUnit:
         """
         self.storage_unit_id = f"TQ_STORAGE_UNIT_{uuid4().hex[:8]}"
         self._affinity_plan = self._init_affinity(config)
-        # Apply PyTorch OpenMP thread budget BEFORE spawning worker threads so new
-        # threads inherit the affinity-clamped limit instead of host-wide core counts.
-        set_pytorch_auto_parallel_threads(TQ_NUM_THREADS)
         total_storage_size = config.get("total_storage_size")
         num_data_storage_units = int(config.get("num_data_storage_units", 1))
         self.storage_unit_size = (
@@ -1013,11 +1009,8 @@ class SimpleStorageUnit:
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
-        """Apply NUMA/CPU affinity before ZMQ, RDMA, or SSD threads start."""
-        is_rdma_backend = False
-        device_filter = resolve_affinity_device_whitelist(config)
-        affinity_conf = config.get("affinity") or {}
-        if not resolve_affinity_enabled(affinity_conf, is_rdma_backend=is_rdma_backend):
+        """Apply Linux NUMA CPU affinity before ZMQ or storage worker threads start."""
+        if not resolve_affinity_enabled(config.get("affinity")):
             return None
 
         local_rank = int(config.get("_local_rank", 0))
@@ -1027,14 +1020,11 @@ class SimpleStorageUnit:
             local_rank=local_rank,
             local_world_size=local_world_size,
             run_id=str(run_id) if run_id else None,
-            pin_cores=bool(affinity_conf.get("pin_cores", False)),
-            allowed_devices=device_filter,
         )
-        apply_numa_affinity(plan)
+        if not apply_numa_affinity(plan):
+            return None
         logger.info(
-            f"[{self.storage_unit_id}]: applied affinity plan "
-            f"(numa={plan.numa_node}, cpus={len(plan.cpu_set)}, nics={list(plan.nic_devices)}, "
-            f"pin_cores={plan.pinned_cores})"
+            f"[{self.storage_unit_id}]: applied NUMA affinity (numa={plan.numa_node}, cpus={len(plan.cpu_set)})"
         )
         return plan
 
@@ -1092,8 +1082,14 @@ class SimpleStorageUnit:
         """Worker thread for processing requests."""
         logger.info(f"[{self.storage_unit_id}]: worker thread started...")
         try:
+            affinity_plan = getattr(self, "_affinity_plan", None)
+            target_threads = (
+                min(TQ_NUM_THREADS, len(affinity_plan.cpu_set))
+                if affinity_plan is not None and affinity_plan.cpu_set
+                else TQ_NUM_THREADS
+            )
             set_pytorch_auto_parallel_threads(
-                target_num_threads=TQ_NUM_THREADS, info=f"[{self.storage_unit_id}] worker"
+                target_num_threads=target_threads, info=f"[{self.storage_unit_id}] worker"
             )
             self._worker_loop(self._perf_monitor)
         except BaseException:

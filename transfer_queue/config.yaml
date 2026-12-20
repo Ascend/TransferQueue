@@ -36,13 +36,11 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
-    # Optional StorageUnit NUMA/CPU affinity settings (StorageUnit-side only).
+    # Optional StorageUnit NUMA CPU affinity settings (Linux only; StorageUnit-side).
     affinity:
-      # "auto" enables NUMA/NIC soft affinity automatically for RDMA backends,
-      # keeping legacy ZMQ behavior unchanged unless explicitly set to true.
-      enabled: auto
-      # Disjoint CPU core pinning per local unit (recommended only for dedicated storage nodes).
-      pin_cores: false
+      # When true, binds each StorageUnit process to one NUMA node's CPUs
+      # (intersected with the container cpuset) round-robin by per-node local_rank.
+      enabled: false
 
     # SSD offload stores large field values on local SSD to reduce long-lived host-memory use.
     # See docs/ssd_offload.md for configuration and cleanup details.
