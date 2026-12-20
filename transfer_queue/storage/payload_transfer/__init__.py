@@ -23,6 +23,12 @@ from .base import (
     RequestHeader,
     StorageHandler,
 )
+from .buffer_pool import (
+    BufferLease,
+    BufferPoolClosedError,
+    BufferPoolPoisonedError,
+    RegisteredBufferPool,
+)
 from .errors import (
     StorageRejected,
     TransferError,
@@ -31,10 +37,14 @@ from .errors import (
 from .zmq import ZmqPayloadTransfer
 
 __all__ = [
+    "BufferLease",
+    "BufferPoolClosedError",
+    "BufferPoolPoisonedError",
     "Operation",
     "PayloadPeerInfo",
     "PayloadReply",
     "PayloadTransfer",
+    "RegisteredBufferPool",
     "RequestHeader",
     "StorageHandler",
     "StorageRejected",
