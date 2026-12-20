@@ -91,35 +91,33 @@ class MooncakeStorageManager(KVStorageManager):
             if dtype is None:
                 continue
 
-            # A contiguous batch gives as_nested_tensor a zero-copy jagged view.
-            # It uses the row length as the step for arange, which must be positive.
-            shape = shapes[start]
-            if shape and shape[0] > 0 and metadata.field_schema[field].get("per_sample_shapes") is None:
-                batch = torch.empty((size, *shape), dtype=dtype, device="cpu")
-                destinations[start : start + size] = batch.unbind()
+            end = start + size
+            field_shapes = shapes[start:end]
+            first_shape = field_shapes[0]
+            is_uniform = metadata.field_schema[field].get("per_sample_shapes") is None
+
+            if is_uniform and first_shape and first_shape[0] > 0:
+                # A contiguous batch gives as_nested_tensor a zero-copy jagged view;
+                # its internal arange uses the row length as step, which must be positive.
+                batch = torch.empty((size, *first_shape), dtype=dtype, device="cpu")
+                destinations[start:end] = batch.unbind()
                 packed[field] = torch.nested.as_nested_tensor(batch, layout=torch.jagged, device="cpu")
-                continue
-
-            field_shapes = shapes[start : start + size]
-            if all(len(shape) == 0 for shape in field_shapes):
-                packed[field] = torch.empty(size, dtype=dtype, device="cpu")
-                destinations[start : start + size] = packed[field].unbind()
-                continue
-
-            tail = field_shapes[0][1:]
-            if any(not shape or shape[1:] != tail for shape in field_shapes):
-                continue
-
-            lengths = [shape[0] for shape in field_shapes]
-            offsets = list(accumulate(lengths, initial=0))
-            field_values = torch.empty((offsets[-1], *tail), dtype=dtype, device="cpu")
-            destinations[start : start + size] = field_values.split(lengths)
-            packed[field] = torch.nested.nested_tensor_from_jagged(
-                field_values,
-                offsets=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
-                min_seqlen=min(lengths),
-                max_seqlen=max(lengths),
-            )
+            elif all(len(s) == 0 for s in field_shapes):
+                scalars = torch.empty(size, dtype=dtype, device="cpu")
+                destinations[start:end] = scalars.unbind()
+                packed[field] = scalars
+            elif all(s and s[1:] == first_shape[1:] for s in field_shapes):
+                tail = first_shape[1:]
+                lengths = [s[0] for s in field_shapes]
+                offsets = list(accumulate(lengths, initial=0))
+                field_values = torch.empty((offsets[-1], *tail), dtype=dtype, device="cpu")
+                destinations[start:end] = field_values.split(lengths)
+                packed[field] = torch.nested.nested_tensor_from_jagged(
+                    field_values,
+                    offsets=torch.tensor(offsets, dtype=torch.int64, device="cpu"),
+                    min_seqlen=min(lengths),
+                    max_seqlen=max(lengths),
+                )
 
         values = self.storage_client.get(
             keys=keys,
