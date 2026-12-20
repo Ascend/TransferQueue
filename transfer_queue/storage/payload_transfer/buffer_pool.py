@@ -564,7 +564,7 @@ class RegisteredBufferPool:
                 self._pinned_until_exit = True
                 _RETAINED_ARENAS.append((mm, view, self._unregister_fn))
 
-    def _poison_offset(self, _offset: int) -> None:
+    def _poison_offset(self, offset: int) -> None:
         tripped = False
         waiters: list[_AsyncSlotWaiter] = []
         poisoned_now = 0
@@ -586,15 +586,25 @@ class RegisteredBufferPool:
                 self._cond.notify_all()
         if pin_mm is not None:
             self._pin_arena_until_exit(pin_mm, pin_view)
+        slot_ptr = self._base_ptr + offset
         if tripped:
             logger.error(
-                "RegisteredBufferPool poisoned: %d/%d slot(s) poisoned "
-                "(max_poisoned_slots=%s); rejecting further acquires.",
+                "RegisteredBufferPool poisoned: isolated slot at 0x%x (%d/%d slot(s) poisoned, "
+                "max_poisoned_slots=%s); rejecting further acquires.",
+                slot_ptr,
                 poisoned_now,
                 self._num_slots,
                 self._max_poisoned_slots,
             )
             self._wake_waiters(waiters, _WAIT_POISONED)
+        else:
+            logger.warning(
+                "RegisteredBufferPool isolated poisoned slot at 0x%x (%d/%d slot(s) poisoned, max_poisoned_slots=%s).",
+                slot_ptr,
+                poisoned_now,
+                self._num_slots,
+                self._max_poisoned_slots,
+            )
 
     def _reclaim_waiters_locked(self) -> list[_AsyncSlotWaiter]:
         """Drain queued and in-transit async waiters under ``self._cond``, reclaiming unclaimed slots."""

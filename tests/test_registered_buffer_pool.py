@@ -557,11 +557,13 @@ async def test_max_poisoned_slots_poisons_pool_and_wakes_waiters(caplog):
         pool.try_acquire()
     assert pool.close() is False
 
-    # 2. Explicit max_poisoned_slots=1 on a 4-slot pool: 1st poison degrades, 2nd poison trips pool.
+    # 2. Explicit max_poisoned_slots=1 on a 4-slot pool: 1st poison logs warning & degrades, 2nd poison trips pool.
+    caplog.clear()
     pool_n = RegisteredBufferPool(16 * 1024, slot_bytes=4096, max_poisoned_slots=1)
     l1, l2 = pool_n.acquire(timeout=0.0), pool_n.acquire(timeout=0.0)
     l1.poison()
     assert not pool_n.poisoned and pool_n.poisoned_slots == 1
+    assert "isolated poisoned slot" in caplog.text
     l3 = pool_n.try_acquire()
     assert l3 is not None
     l3.release()
