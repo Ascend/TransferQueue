@@ -64,15 +64,24 @@ class MooncakeStorageManager(KVStorageManager):
         ):
             return await super().get_data(metadata, data_parser, parser_args)
 
-        values, packed = await self._run_storage_operation(self._read_pooled_fields, metadata)
+        keys = self._generate_keys(metadata.field_names, metadata.global_indexes)
+        shapes, dtypes, custom_backend_meta = self._get_shape_type_custom_backend_meta_list(metadata)
+        values, packed = await self._run_storage_operation(
+            self._read_pooled_fields, metadata, keys, shapes, dtypes, custom_backend_meta
+        )
         return self._merge_tensors_to_tensordict(metadata, values, packed=packed)
 
-    def _read_pooled_fields(self, metadata: BatchMeta) -> tuple[list[Any], dict[str, Tensor]]:
+    def _read_pooled_fields(
+        self,
+        metadata: BatchMeta,
+        keys: list[str],
+        shapes: list[torch.Size],
+        dtypes: list[torch.dtype],
+        backend_meta: list[Any],
+    ) -> tuple[list[Any], dict[str, Tensor]]:
         """Preallocate scalar, fixed-size and leading-ragged CPU fields before reading into their row views."""
         field_names = sorted(metadata.field_names)
         size = metadata.size
-        keys = self._generate_keys(field_names, metadata.global_indexes)
-        shapes, dtypes, backend_meta = self._get_shape_type_custom_backend_meta_list(metadata)
 
         destinations: list[Tensor | None] = [None] * len(keys)
         packed: dict[str, Tensor] = {}
