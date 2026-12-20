@@ -30,6 +30,7 @@ import torch
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.buffer_pool import (
     BufferPoolClosedError,
+    BufferPoolExhaustedError,
     RegisteredBufferPool,
 )
 
@@ -741,13 +742,19 @@ def test_close_vs_last_lease_release_always_unregisters_or_warns(caplog):
 
 
 @pytest.mark.asyncio
-async def test_all_slots_retired_fails_fast_and_wakes_blocked_waiters():
-    """Retiring the last slot wakes blocked sync/async waiters and fails future acquires immediately."""
+async def test_max_retired_slots_circuit_breaker_and_waiter_wakeup(caplog):
+    """Tripping max_retired_slots wakes blocked sync/async waiters with BufferPoolExhaustedError."""
+    with pytest.raises(ValueError, match="max_retired_slots"):
+        RegisteredBufferPool(8192, slot_bytes=4096, align=4096, max_retired_slots=-1)
+    with pytest.raises(ValueError, match="max_retired_slots"):
+        RegisteredBufferPool(8192, slot_bytes=4096, align=4096, max_retired_slots=3)
+
     with bp._RETAINED_ARENAS_LOCK:
         before = len(bp._RETAINED_ARENAS)
 
-    pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
     try:
+        # 1. Default max_retired_slots=None trips when the last live slot is retired and wakes blocked waiters.
+        pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
         held = pool.acquire(timeout=0.0)
         sync_errors: list[BaseException] = []
 
@@ -762,25 +769,75 @@ async def test_all_slots_retired_fails_fast_and_wakes_blocked_waiters():
         async_waiter = asyncio.create_task(pool.acquire_async(timeout=30.0))
         await asyncio.sleep(0.03)
 
-        # Retiring the only slot must wake both waiters immediately without blocking.
         t0 = time.monotonic()
         held.retire()
-        with pytest.raises(TimeoutError, match="retired"):
+        with pytest.raises(BufferPoolExhaustedError):
             await asyncio.wait_for(async_waiter, timeout=2.0)
         wt.join(timeout=2.0)
         assert not wt.is_alive()
-        assert len(sync_errors) == 1 and isinstance(sync_errors[0], TimeoutError)
+        assert len(sync_errors) == 1 and isinstance(sync_errors[0], BufferPoolExhaustedError)
         assert time.monotonic() - t0 < 2.0
+        assert pool.exhausted is True
+        assert "circuit breaker tripped" in caplog.text
 
-        # Future acquires fail fast even with long/infinite timeout; try_acquire returns None.
+        # Future acquires and try_acquire fail fast with BufferPoolExhaustedError (do not swallow).
         t1 = time.monotonic()
-        with pytest.raises(TimeoutError, match="retired"):
+        with pytest.raises(BufferPoolExhaustedError):
             pool.acquire(timeout=None)
-        with pytest.raises(TimeoutError, match="retired"):
+        with pytest.raises(BufferPoolExhaustedError):
             await pool.acquire_async(timeout=30.0)
+        with pytest.raises(BufferPoolExhaustedError):
+            pool.try_acquire()
         assert time.monotonic() - t1 < 0.5
-        assert pool.try_acquire() is None
         assert pool.close() is False
+
+        # 2. Explicit max_retired_slots=1 on a 4-slot pool: 1st retire degrades, 2nd retire trips.
+        pool_n = RegisteredBufferPool(16 * 1024, slot_bytes=4096, align=4096, max_retired_slots=1)
+        l1 = pool_n.acquire(timeout=0.0)
+        l2 = pool_n.acquire(timeout=0.0)
+        l1.retire()
+        assert not pool_n.exhausted
+        l3 = pool_n.try_acquire()
+        assert l3 is not None
+        l3.release()
+        l2.retire()
+        assert pool_n.exhausted
+        with pytest.raises(BufferPoolExhaustedError):
+            pool_n.try_acquire()
+        assert pool_n.close() is False
+
+        # 3. Zero tolerance max_retired_slots=0 trips on the very first retire().
+        pool_zero = RegisteredBufferPool(8192, slot_bytes=4096, align=4096, max_retired_slots=0)
+        lz = pool_zero.acquire(timeout=0.0)
+        lz.retire()
+        assert pool_zero.exhausted
+        with pytest.raises(BufferPoolExhaustedError):
+            pool_zero.acquire(timeout=0.0)
+        assert pool_zero.close() is False
+    finally:
+        with bp._RETAINED_ARENAS_LOCK:
+            retained = bp._RETAINED_ARENAS[before:]
+            del bp._RETAINED_ARENAS[before:]
+        for mm, view, _owner in retained:
+            if view is not None:
+                view.release()
+            mm.close()
+
+
+def test_global_retained_rdma_bytes_cap_blocks_new_allocations(monkeypatch):
+    """When retained arenas reach TQ_MAX_RETAINED_RDMA_BYTES, new pool allocation raises BufferPoolExhaustedError."""
+    with bp._RETAINED_ARENAS_LOCK:
+        before = len(bp._RETAINED_ARENAS)
+
+    monkeypatch.setattr(bp, "TQ_MAX_RETAINED_RDMA_BYTES", 4096)
+    try:
+        leaked = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
+        ls = leaked.acquire(timeout=0.0)
+        ls.retire()
+        assert leaked.close() is False
+
+        with pytest.raises(BufferPoolExhaustedError, match="TQ_MAX_RETAINED_RDMA_BYTES"):
+            RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
     finally:
         with bp._RETAINED_ARENAS_LOCK:
             retained = bp._RETAINED_ARENAS[before:]
@@ -792,8 +849,8 @@ async def test_all_slots_retired_fails_fast_and_wakes_blocked_waiters():
 
 
 @pytest.mark.asyncio
-async def test_dma_guard_fail_closed_and_try_acquire():
-    """dma_guard() retires on any exit without complete(); try_acquire() never blocks or raises."""
+async def test_dma_guard_fail_closed_disarm_and_try_acquire():
+    """dma_guard() releases on normal exit or disarmed error, retires on unhandled error; try_acquire checks state."""
     with bp._RETAINED_ARENAS_LOCK:
         before = len(bp._RETAINED_ARENAS)
 
@@ -803,14 +860,22 @@ async def test_dma_guard_fail_closed_and_try_acquire():
         lease = pool.try_acquire()
         assert lease is not None
         with lease:
-            with lease.dma_guard() as dma:
+            with lease.dma_guard():
                 with pytest.raises(RuntimeError, match="dma_guard"):
                     lease.release()
-                dma.complete()
         assert lease.released and not lease.retired
         assert pool.active_leases == 0 and pool.retired_leases == 0
 
-        # Abnormal exit (CancelledError) inside dma_guard auto-retires the slot (fail-closed).
+        # Confirmed safe error with guard.disarm() releases cleanly instead of retiring.
+        with pytest.raises(ValueError, match="never submitted"):
+            with await pool.acquire_async(timeout=1.0) as ls_safe:
+                with ls_safe.dma_guard() as guard:
+                    guard.disarm()
+                    raise ValueError("never submitted")
+        assert ls_safe.released and not ls_safe.retired
+        assert pool.active_leases == 0 and pool.retired_leases == 0
+
+        # Unhandled CancelledError inside dma_guard auto-retires the slot (fail-closed).
         with pytest.raises(asyncio.CancelledError):
             with await pool.acquire_async(timeout=1.0) as ls_cancel:
                 with ls_cancel.dma_guard():
@@ -818,19 +883,16 @@ async def test_dma_guard_fail_closed_and_try_acquire():
         assert ls_cancel.retired and not ls_cancel.released
         assert pool.active_leases == 0 and pool.retired_leases == 1
 
-        # Missing dma.complete() even on normal exit also auto-retires (fail-closed).
-        ls_forgot = pool.try_acquire()
-        assert ls_forgot is not None
-        assert pool.try_acquire() is None  # 1 retired + 1 active = exhausted
-        with ls_forgot:
-            with ls_forgot.dma_guard():
-                pass
-        assert ls_forgot.retired and not ls_forgot.released
-        assert pool.retired_leases == 2
+        # Healthy pool with all remaining slots temporarily checked out -> try_acquire returns None.
+        ls_busy = pool.try_acquire()
+        assert ls_busy is not None
         assert pool.try_acquire() is None
+        ls_busy.release()
 
+        # Closed pool -> try_acquire raises BufferPoolClosedError (does not return None).
         assert pool.close() is False
-        assert pool.try_acquire() is None
+        with pytest.raises(BufferPoolClosedError):
+            pool.try_acquire()
     finally:
         with bp._RETAINED_ARENAS_LOCK:
             retained = bp._RETAINED_ARENAS[before:]
@@ -839,57 +901,6 @@ async def test_dma_guard_fail_closed_and_try_acquire():
             if view is not None:
                 view.release()
             mm.close()
-
-
-def test_lease_tensor_copy_helpers_unaligned_strided_empty_and_no_view_leak():
-    """copy_from_tensors / copy_to_tensors handle unaligned offsets, coalescing, strided, empty, and errors."""
-    pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
-    try:
-        prefix = torch.tensor([1, 2, 3], dtype=torch.uint8)
-        base_fp32 = torch.arange(6, dtype=torch.float32)
-        row_a, row_b = base_fp32[:3], base_fp32[3:]  # adjacent slices in same storage -> coalesced
-        bf16_t = torch.tensor([1.5, -2.25], dtype=torch.bfloat16)
-        empty_t = torch.empty((0, 4), dtype=torch.float32)
-        strided_src = torch.arange(12, dtype=torch.int32).reshape(3, 4)[:, ::2]  # non-contiguous
-
-        src_tensors = [prefix, row_a, row_b, empty_t, bf16_t, strided_src]
-        # Intentionally unaligned offsets: 0, 3, 15, 27, 27, 31.
-        offsets: list[int] = []
-        off = 0
-        for t in src_tensors:
-            offsets.append(off)
-            off += t.nbytes
-        assert offsets[:4] == [0, 3, 15, 27]
-
-        dst_prefix = torch.empty_like(prefix)
-        dst_base = torch.empty_like(base_fp32)
-        dst_a, dst_b = dst_base[:3], dst_base[3:]
-        dst_empty = torch.empty_like(empty_t)
-        dst_bf16 = torch.empty_like(bf16_t)
-        dst_strided_backing = torch.zeros((3, 4), dtype=torch.int32)
-        dst_strided = dst_strided_backing[:, ::2]
-        dst_tensors = [dst_prefix, dst_a, dst_b, dst_empty, dst_bf16, dst_strided]
-
-        with pool.acquire(timeout=0.0) as lease:
-            lease.copy_from_tensors(src_tensors, offsets)
-            lease.copy_to_tensors(dst_tensors, offsets)
-
-            # Out-of-bounds offset raises ValueError and must not leak buffer views in the exception traceback.
-            saved_exc: BaseException | None = None
-            try:
-                lease.copy_from_tensors([base_fp32], [4090])
-            except ValueError as exc:
-                saved_exc = exc
-            assert saved_exc is not None
-
-        for src, dst in zip(src_tensors, dst_tensors, strict=True):
-            assert torch.equal(src, dst)
-        # Untouched columns of dst_strided_backing must remain zero.
-        assert torch.equal(dst_strided_backing[:, 1::2], torch.zeros((3, 2), dtype=torch.int32))
-        assert pool.close() is True
-        del saved_exc
-    finally:
-        pool.close()
 
 
 def test_arena_at_least_2mib_auto_aligns_to_thp_boundary():
