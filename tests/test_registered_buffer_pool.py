@@ -187,7 +187,7 @@ def test_pool_close_pins_arena_and_bound_engine_on_active_lease_or_unregister_er
 
     assert pool2.close() is False
     assert engine2.unregistered == [expected_ptr]
-    assert "0 active and 0 retired" not in caplog.text
+    assert "0 active and 0 poisoned" not in caplog.text
 
     del pool2, engine2
     gc.collect()
@@ -470,37 +470,37 @@ def test_close_vs_last_lease_release_race(caplog):
 
 
 @pytest.mark.asyncio
-async def test_lease_context_retire_and_try_acquire():
-    """with lease auto-releases unless retired; retire() isolates the slot and pins arena even without close()."""
+async def test_lease_context_poison_and_try_acquire():
+    """with lease auto-releases unless poisoned; poison() isolates the slot and pins arena even without close()."""
     pool = RegisteredBufferPool(12 * 1024, slot_bytes=4096)
 
     # 1. Pre-DMA exception inside `with lease:` releases the slot back to the pool.
     with pytest.raises(ValueError, match="pre-dma"):
         with pool.acquire(timeout=0.0) as ls_pre:
             raise ValueError("pre-dma")
-    assert ls_pre.released and not ls_pre.retired and pool.active_slots == 0
+    assert ls_pre.released and not ls_pre.poisoned and pool.active_slots == 0
     with pytest.raises(RuntimeError, match="already been released"):
-        ls_pre.retire()
+        ls_pre.poison()
 
-    # 2. Unconfirmed DMA failure calling lease.retire() in except isolates the slot; outer `with` is a no-op.
+    # 2. Unconfirmed DMA failure calling lease.poison() in except isolates the slot; outer `with` is a no-op.
     with pytest.raises(asyncio.CancelledError):
         with await pool.acquire_async(timeout=1.0) as ls_cancel:
             try:
                 raise asyncio.CancelledError()
             except BaseException:
-                ls_cancel.retire()
+                ls_cancel.poison()
                 raise
-    assert ls_cancel.retired and not ls_cancel.released
-    assert pool.num_slots == 3 and pool.free_slots == 2 and pool.active_slots == 0 and pool.retired_slots == 1
-    ls_cancel.retire()  # idempotent
-    with pytest.raises(RuntimeError, match="retired"):
+    assert ls_cancel.poisoned and not ls_cancel.released
+    assert pool.num_slots == 3 and pool.free_slots == 2 and pool.active_slots == 0 and pool.poisoned_slots == 1
+    ls_cancel.poison()  # idempotent
+    with pytest.raises(RuntimeError, match="poisoned"):
         with ls_cancel.view():
             pass
 
     # 3. Healthy pool with all remaining free slots checked out -> try_acquire returns None; closed -> raises.
     ls1, ls2 = pool.try_acquire(), pool.try_acquire()
     assert ls1 is not None and ls2 is not None and pool.try_acquire() is None
-    assert pool.num_slots == pool.free_slots + pool.active_slots + pool.retired_slots
+    assert pool.num_slots == pool.free_slots + pool.active_slots + pool.poisoned_slots
     ls1.release()
     ls2.release()
 
@@ -508,7 +508,7 @@ async def test_lease_context_retire_and_try_acquire():
     with pytest.raises(BufferPoolClosedError):
         pool.try_acquire()
 
-    # 4. retire() pins arena + bound engine immediately even if close() is never called.
+    # 4. poison() pins arena + bound engine immediately even if close() is never called.
     class _Engine:
         def unregister(self, _ptr: int) -> None:
             pass
@@ -518,21 +518,21 @@ async def test_lease_context_retire_and_try_acquire():
     unclosed_pool = RegisteredBufferPool(4096, slot_bytes=4096, unregister_fn=eng.unregister)
     mm_ref = weakref.ref(unclosed_pool._mm)
     ls_unclosed = unclosed_pool.acquire(timeout=0.0)
-    ls_unclosed.retire()
+    ls_unclosed.poison()
     del ls_unclosed, unclosed_pool, eng
     gc.collect()
     assert eng_ref() is not None and mm_ref() is not None
 
 
 @pytest.mark.asyncio
-async def test_max_retired_slots_poisons_pool_and_wakes_waiters(caplog):
-    """Exceeding max_retired_slots poisons the pool and wakes blocked sync/async waiters immediately."""
-    with pytest.raises(ValueError, match="max_retired_slots"):
-        RegisteredBufferPool(8192, slot_bytes=4096, max_retired_slots=-1)
-    with pytest.raises(ValueError, match="max_retired_slots"):
-        RegisteredBufferPool(8192, slot_bytes=4096, max_retired_slots=3)
+async def test_max_poisoned_slots_poisons_pool_and_wakes_waiters(caplog):
+    """Exceeding max_poisoned_slots poisons the pool and wakes blocked sync/async waiters immediately."""
+    with pytest.raises(ValueError, match="max_poisoned_slots"):
+        RegisteredBufferPool(8192, slot_bytes=4096, max_poisoned_slots=-1)
+    with pytest.raises(ValueError, match="max_poisoned_slots"):
+        RegisteredBufferPool(8192, slot_bytes=4096, max_poisoned_slots=3)
 
-    # 1. Default max_retired_slots=None poisons when the last live slot is retired and wakes blocked waiters.
+    # 1. Default max_poisoned_slots=None poisons when the last live slot is poisoned and wakes blocked waiters.
     pool = RegisteredBufferPool(4096, slot_bytes=4096)
     held = pool.acquire(timeout=0.0)
     sync_errors: list[Exception] = []
@@ -541,7 +541,7 @@ async def test_max_retired_slots_poisons_pool_and_wakes_waiters(caplog):
     async_waiter = asyncio.create_task(pool.acquire_async(timeout=30.0))
     await asyncio.sleep(0.03)
 
-    held.retire()
+    held.poison()
     with pytest.raises(BufferPoolPoisonedError):
         await asyncio.wait_for(async_waiter, timeout=2.0)
     wt.join(timeout=2.0)
@@ -557,23 +557,23 @@ async def test_max_retired_slots_poisons_pool_and_wakes_waiters(caplog):
         pool.try_acquire()
     assert pool.close() is False
 
-    # 2. Explicit max_retired_slots=1 on a 4-slot pool: 1st retire degrades, 2nd retire poisons.
-    pool_n = RegisteredBufferPool(16 * 1024, slot_bytes=4096, max_retired_slots=1)
+    # 2. Explicit max_poisoned_slots=1 on a 4-slot pool: 1st poison degrades, 2nd poison trips pool.
+    pool_n = RegisteredBufferPool(16 * 1024, slot_bytes=4096, max_poisoned_slots=1)
     l1, l2 = pool_n.acquire(timeout=0.0), pool_n.acquire(timeout=0.0)
-    l1.retire()
-    assert not pool_n.poisoned and pool_n.retired_slots == 1
+    l1.poison()
+    assert not pool_n.poisoned and pool_n.poisoned_slots == 1
     l3 = pool_n.try_acquire()
     assert l3 is not None
     l3.release()
-    l2.retire()
-    assert pool_n.poisoned and pool_n.retired_slots == 2
+    l2.poison()
+    assert pool_n.poisoned and pool_n.poisoned_slots == 2
     with pytest.raises(BufferPoolPoisonedError):
         pool_n.try_acquire()
     assert pool_n.close() is False
 
-    # 3. Zero tolerance max_retired_slots=0 poisons on the very first retire().
-    pool_zero = RegisteredBufferPool(8192, slot_bytes=4096, max_retired_slots=0)
-    pool_zero.acquire(timeout=0.0).retire()
+    # 3. Zero tolerance max_poisoned_slots=0 poisons on the very first poison().
+    pool_zero = RegisteredBufferPool(8192, slot_bytes=4096, max_poisoned_slots=0)
+    pool_zero.acquire(timeout=0.0).poison()
     assert pool_zero.poisoned
     assert pool_zero.close() is False
 
