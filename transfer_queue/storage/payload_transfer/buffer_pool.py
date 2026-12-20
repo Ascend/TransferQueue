@@ -15,15 +15,18 @@
 
 """Fixed-slot pre-registered staging buffer pool for RDMA PayloadTransfer backends.
 
-Allocates one anonymous ``mmap`` arena upfront, applies stdlib ``madvise`` hints
-(``MADV_HUGEPAGE`` / ``MADV_DONTFORK``) and optional Linux NUMA ``mbind(MPOL_PREFERRED)``,
-registers the arena once with the transport engine, and hands out equal-sized aligned slots via
-an O(1) free queue (sync ``acquire`` and async ``acquire_async`` with direct FIFO handoff).
+Allocates one anonymous ``mmap`` arena upfront (over-allocating when ``align > PAGESIZE`` so
+``base_ptr`` and every ``lease.ptr`` are strictly ``align``-byte aligned), applies stdlib
+``madvise`` hints (``MADV_HUGEPAGE`` / ``MADV_DONTFORK``) and optional Linux NUMA
+``mbind(MPOL_PREFERRED)``, registers the arena once with the transport engine, and hands out
+equal-sized aligned slots via an O(1) free queue (sync ``acquire`` and async ``acquire_async``
+with direct FIFO handoff).
 
 Safety invariant:
-- Unreturned leases are never reallocated on a timer. If ``close(retain_owner=engine)`` runs
-  while any lease is still active (or if ``unregister_fn`` fails), the pool skips ``munmap`` and
-  pins both the arena and ``retain_owner`` in process memory until exit so in-flight RDMA DMA
+- Unreturned or explicitly retired leases are never reallocated on a timer. If
+  ``close(retain_owner=engine)`` runs while any lease remains active or retired (or if
+  ``unregister_fn`` fails or escaped buffer views prevent ``munmap``), the pool skips ``munmap``
+  and pins both the arena and ``retain_owner`` in process memory until exit so in-flight RDMA DMA
   cannot fault or corrupt reused memory.
 """
 
@@ -61,9 +64,9 @@ _MBIND_INITIALIZED = False
 _MBIND_SYSCALL_FN: Any = None
 _MBIND_EPERM_WARNED = False
 
-# Arenas with unreturned leases or failed deregistration are pinned here until process exit.
+# Arenas with active/retired leases, failed deregistration, or escaped views stay pinned until exit.
 _RETAINED_ARENAS_LOCK = threading.Lock()
-_RETAINED_ARENAS: list[tuple[mmap.mmap, memoryview, Any]] = []
+_RETAINED_ARENAS: list[tuple[mmap.mmap, memoryview | None, Any]] = []
 
 
 def _get_linux_mbind_fn() -> Any:
@@ -76,15 +79,17 @@ def _get_linux_mbind_fn() -> Any:
             return _MBIND_SYSCALL_FN
         try:
             libc = ctypes.CDLL(None, use_errno=True)
+            # Use full machine-word types for all 7 variadic syscall(long nr, ...) arguments so
+            # register/stack slots (especially arg 7 on x86_64) never leave dirty upper bits.
             _MBIND_SYSCALL_FN = ctypes.CFUNCTYPE(
                 ctypes.c_long,
                 ctypes.c_long,
                 ctypes.c_void_p,
                 ctypes.c_ulong,
-                ctypes.c_int,
+                ctypes.c_ulong,
                 ctypes.c_void_p,
                 ctypes.c_ulong,
-                ctypes.c_uint,
+                ctypes.c_ulong,
                 use_errno=True,
             )(("syscall", libc))
         except (OSError, AttributeError):
@@ -164,9 +169,23 @@ def _align_up(value: int, align: int) -> int:
 
 
 class BufferLease:
-    """Exclusive lease over one fixed-size registered staging slot."""
+    """Exclusive lease over one fixed-size registered staging slot.
 
-    __slots__ = ("_pool", "_offset", "_size", "_capacity", "_ptr", "_lock", "_released", "_active_views")
+    Supports ``with lease:`` so normal/pre-DMA exceptions deterministically return the slot,
+    while ``lease.retire()`` permanently isolates a slot whose RDMA DMA state is unknown.
+    """
+
+    __slots__ = (
+        "_pool",
+        "_offset",
+        "_size",
+        "_capacity",
+        "_ptr",
+        "_lock",
+        "_released",
+        "_retired",
+        "_active_views",
+    )
 
     def __init__(
         self,
@@ -183,6 +202,7 @@ class BufferLease:
         self._ptr = ptr
         self._lock = threading.Lock()
         self._released = False
+        self._retired = False
         self._active_views = 0
 
     @property
@@ -205,12 +225,25 @@ class BufferLease:
         """Whether this lease has already been returned to the pool."""
         return self._released
 
+    @property
+    def retired(self) -> bool:
+        """Whether this lease was permanently retired (isolated from reuse)."""
+        return self._retired
+
+    def __enter__(self) -> BufferLease:
+        """Return this lease for use in a ``with`` block."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        """Release the lease on block exit unless it was already released or retired."""
+        self.release()
+
     @contextmanager
     def view(self) -> Iterator[memoryview]:
         """Yield a writable ``memoryview`` of length ``self.size`` over this slot."""
         with self._lock:
-            if self._released:
-                raise RuntimeError("Cannot access view() of a released BufferLease")
+            if self._released or self._retired:
+                raise RuntimeError("Cannot access view() of a released or retired BufferLease")
             mv = self._pool._slice_view(self._offset, self._size)
             self._active_views += 1
         try:
@@ -226,14 +259,28 @@ class BufferLease:
                 self._pool._release_offset(self._offset)
 
     def release(self) -> None:
-        """Return this slot to the pool once any active ``view()`` exits (idempotent)."""
+        """Return this slot to the pool once any active ``view()`` exits (no-op if already released or retired)."""
         with self._lock:
-            if self._released:
+            if self._released or self._retired:
                 return
             self._released = True
             release_now = self._active_views == 0
         if release_now:
             self._pool._release_offset(self._offset)
+
+    def retire(self) -> None:
+        """Permanently isolate this slot without returning it to the free queue (idempotent).
+
+        Use when an RDMA operation timed out or was cancelled and hardware DMA may still access
+        the buffer. Keeps the pool's arena pinned until process exit.
+        """
+        with self._lock:
+            if self._released:
+                raise RuntimeError("Cannot retire a BufferLease that has already been released")
+            if self._retired:
+                return
+            self._retired = True
+        self._pool._retire_offset(self._offset)
 
 
 class RegisteredBufferPool:
@@ -262,18 +309,25 @@ class RegisteredBufferPool:
         num_slots = max(1, capacity_bytes // slot_stride)
         arena_bytes = num_slots * slot_stride
 
+        # Over-allocate when align exceeds OS page size so base_ptr and every slot are strictly aligned.
+        extra_align = max(0, align - mmap.PAGESIZE)
+        mmap_bytes = arena_bytes + extra_align
+
         self._slot_bytes = eff_slot
         self._slot_stride = slot_stride
         self._num_slots = num_slots
         self._capacity = arena_bytes
         self._unregister_fn = unregister_fn
 
-        self._mm: mmap.mmap | None = mmap.mmap(-1, arena_bytes)
+        self._mm: mmap.mmap | None = mmap.mmap(-1, mmap_bytes)
         self._base_view: memoryview | None = None
         try:
             probe = (ctypes.c_char * 1).from_buffer(self._mm)
-            self._base_ptr = ctypes.addressof(probe)
+            raw_ptr = ctypes.addressof(probe)
             del probe
+            aligned_ptr = _align_up(raw_ptr, align)
+            self._base_offset = aligned_ptr - raw_ptr
+            self._base_ptr = aligned_ptr
             _advise_rdma_arena(self._mm)
             _mbind_preferred(self._base_ptr, arena_bytes, numa_node)
             self._base_view = memoryview(self._mm)
@@ -292,10 +346,13 @@ class RegisteredBufferPool:
         self._close_lock = threading.Lock()
         self._free_slots: collections.deque[int] = collections.deque(i * slot_stride for i in range(num_slots))
         self._async_waiters: collections.deque[_AsyncSlotWaiter] = collections.deque()
+        self._in_transit_waiters: set[_AsyncSlotWaiter] = set()
         self._active_leases = 0
+        self._retired_leases = 0
         self._aborted = False
         self._closed = False
         self._unregistered = False
+        self._unmapped = False
 
     @property
     def base_ptr(self) -> int:
@@ -319,9 +376,15 @@ class RegisteredBufferPool:
 
     @property
     def active_leases(self) -> int:
-        """Return the number of currently checked-out leases."""
+        """Return the number of currently checked-out active leases (excluding retired slots)."""
         with self._cond:
             return self._active_leases
+
+    @property
+    def retired_leases(self) -> int:
+        """Return the number of slots permanently retired via ``BufferLease.retire()``."""
+        with self._cond:
+            return self._retired_leases
 
     @property
     def closed(self) -> bool:
@@ -332,7 +395,8 @@ class RegisteredBufferPool:
         base_view = self._base_view
         if base_view is None:
             raise BufferPoolClosedError("RegisteredBufferPool memory has been unmapped")
-        return base_view[offset : offset + size]
+        start = self._base_offset + offset
+        return base_view[start : start + size]
 
     def _make_lease(self, offset: int) -> BufferLease:
         return BufferLease(self, offset, self._slot_bytes, self._slot_stride, self._base_ptr + offset)
@@ -353,7 +417,7 @@ class RegisteredBufferPool:
                     if rem <= 0:
                         raise TimeoutError(
                             f"Timed out waiting for a {self._slot_bytes} B staging slot "
-                            f"({self._active_leases}/{self._num_slots} active)"
+                            f"({self._active_leases}/{self._num_slots} active, {self._retired_leases} retired)"
                         )
                     self._cond.wait(timeout=rem)
                 else:
@@ -371,7 +435,8 @@ class RegisteredBufferPool:
                 return self._make_lease(offset)
             if timeout is not None and timeout <= 0:
                 raise TimeoutError(
-                    f"No free {self._slot_bytes} B staging slot ({self._active_leases}/{self._num_slots} active)"
+                    f"No free {self._slot_bytes} B staging slot "
+                    f"({self._active_leases}/{self._num_slots} active, {self._retired_leases} retired)"
                 )
             fut: asyncio.Future[int | None] = loop.create_future()
             waiter = _AsyncSlotWaiter(loop, fut)
@@ -382,6 +447,7 @@ class RegisteredBufferPool:
         except BaseException as exc:
             returned: int | None = None
             with self._cond:
+                self._in_transit_waiters.discard(waiter)
                 if waiter.slot_offset is not None:
                     claimed = waiter.slot_offset
                     waiter.slot_offset = None
@@ -393,24 +459,27 @@ class RegisteredBufferPool:
                         self._async_waiters.remove(waiter)
                     except ValueError:
                         pass
+                active_now = self._active_leases
+                retired_now = self._retired_leases
             if returned is not None:
                 self._release_offset(returned)
             if isinstance(exc, asyncio.TimeoutError):
                 raise TimeoutError(
                     f"Timed out waiting for a {self._slot_bytes} B staging slot "
-                    f"({self._active_leases}/{self._num_slots} active)"
+                    f"({active_now}/{self._num_slots} active, {retired_now} retired)"
                 ) from exc
             raise
 
         with self._cond:
+            self._in_transit_waiters.discard(waiter)
             claimed_offset = waiter.slot_offset
             waiter.slot_offset = None
             closed_now = self._closed or self._aborted
-        if granted is None or closed_now:
+        if granted is None or closed_now or claimed_offset is None:
             if claimed_offset is not None:
                 self._release_offset(claimed_offset)
             raise BufferPoolClosedError("RegisteredBufferPool is closed")
-        return self._make_lease(granted)
+        return self._make_lease(claimed_offset)
 
     def _handoff_or_free_locked(self, offset: int) -> _AsyncSlotWaiter | None:
         if not self._closed and not self._aborted:
@@ -419,6 +488,7 @@ class RegisteredBufferPool:
                 if nxt.loop.is_closed():
                     continue
                 nxt.slot_offset = offset
+                self._in_transit_waiters.add(nxt)
                 return nxt
         self._active_leases -= 1
         self._free_slots.append(offset)
@@ -434,82 +504,129 @@ class RegisteredBufferPool:
                 return
             except RuntimeError:
                 with self._cond:
+                    self._in_transit_waiters.discard(waiter)
                     if waiter.slot_offset is None:
                         return
                     waiter.slot_offset = None
                     waiter = self._handoff_or_free_locked(offset)
 
+    def _retire_offset(self, _offset: int) -> None:
+        with self._cond:
+            self._active_leases -= 1
+            self._retired_leases += 1
+
+    def _reclaim_waiters_locked(self) -> list[_AsyncSlotWaiter]:
+        """Drain queued and in-transit async waiters under ``self._cond``, reclaiming unclaimed slots."""
+        waiters = list(self._async_waiters)
+        self._async_waiters.clear()
+        for w in list(self._in_transit_waiters):
+            if w.slot_offset is not None:
+                self._free_slots.append(w.slot_offset)
+                self._active_leases -= 1
+                w.slot_offset = None
+            waiters.append(w)
+        self._in_transit_waiters.clear()
+        return waiters
+
+    @staticmethod
+    def _wake_aborted_waiters(waiters: list[_AsyncSlotWaiter]) -> None:
+        for w in waiters:
+            try:
+                w.loop.call_soon_threadsafe(_resolve_waiter_future, w.future, None)
+            except RuntimeError:
+                pass
+
     def abort_waiters(self) -> None:
         """Reject all waiting and future acquires immediately without unmapping active leases."""
         with self._cond:
             self._aborted = True
-            waiters = list(self._async_waiters)
-            self._async_waiters.clear()
+            waiters = self._reclaim_waiters_locked()
             self._cond.notify_all()
-        for w in waiters:
-            try:
-                w.loop.call_soon_threadsafe(_resolve_waiter_future, w.future, None)
-            except RuntimeError:
-                pass
+        self._wake_aborted_waiters(waiters)
 
     def close(self, *, retain_owner: Any = None) -> bool:
-        """Close the pool, unregistering and unmapping only when zero leases remain active."""
+        """Close the pool, unregistering and unmapping only when zero active or retired leases remain."""
         with self._cond:
             self._closed = True
             self._aborted = True
-            waiters = list(self._async_waiters)
-            self._async_waiters.clear()
+            waiters = self._reclaim_waiters_locked()
             self._cond.notify_all()
-
-        for w in waiters:
-            try:
-                w.loop.call_soon_threadsafe(_resolve_waiter_future, w.future, None)
-            except RuntimeError:
-                pass
+        self._wake_aborted_waiters(waiters)
 
         with self._close_lock:
-            with self._cond:
-                if self._mm is None:
-                    return self._unregistered
-                should_unreg = self._active_leases == 0 and not self._unregistered
-                if should_unreg:
-                    self._unregistered = True
-
             unreg_failed = False
-            if should_unreg and self._unregister_fn is not None:
-                try:
-                    self._unregister_fn(self._base_ptr)
-                except Exception as exc:
-                    unreg_failed = True
-                    with self._cond:
-                        self._unregistered = False
-                    logger.warning(
-                        "RegisteredBufferPool unregister_fn failed (%s); pinning arena in process memory until exit.",
-                        exc,
-                    )
+            while True:
+                with self._cond:
+                    if self._mm is None:
+                        return self._unmapped
+                    no_leases = self._active_leases == 0 and self._retired_leases == 0
+                    if no_leases and not self._unregistered and not unreg_failed:
+                        self._unregistered = True
+                        if self._unregister_fn is not None:
+                            run_unreg = True
+                        else:
+                            can_unmap = True
+                            remaining_active = 0
+                            remaining_retired = 0
+                            mm = self._mm
+                            view = self._base_view
+                            self._mm = None
+                            self._base_view = None
+                            break
+                    else:
+                        can_unmap = no_leases and not unreg_failed and self._unregistered
+                        remaining_active = self._active_leases
+                        remaining_retired = self._retired_leases
+                        mm = self._mm
+                        view = self._base_view
+                        self._mm = None
+                        if can_unmap:
+                            self._base_view = None
+                        break
 
-            with self._cond:
-                if self._mm is None:
-                    return self._unregistered
-                can_unmap = self._active_leases == 0 and not unreg_failed and self._unregistered
-                mm = self._mm
-                view = self._base_view
-                self._mm = None
-                if can_unmap:
-                    self._base_view = None
+                if run_unreg and self._unregister_fn is not None:
+                    try:
+                        self._unregister_fn(self._base_ptr)
+                    except Exception as exc:
+                        unreg_failed = True
+                        with self._cond:
+                            self._unregistered = False
+                        logger.warning(
+                            "RegisteredBufferPool unregister_fn failed (%s); "
+                            "pinning arena in process memory until exit.",
+                            exc,
+                        )
+
+            if can_unmap:
+                try:
                     if view is not None:
                         view.release()
                     mm.close()
-                    return True
-
-                if self._active_leases > 0:
+                except BufferError as exc:
                     logger.warning(
-                        "Closing RegisteredBufferPool with %d unreturned lease(s) (%d B); "
-                        "pinning registered arena in process memory until exit to protect in-flight DMA.",
-                        self._active_leases,
-                        self._active_leases * self._slot_stride,
+                        "RegisteredBufferPool mmap still has exported buffer views (%s); "
+                        "pinning arena in process memory until exit.",
+                        exc,
                     )
-                assert view is not None
-                with _RETAINED_ARENAS_LOCK:
-                    _RETAINED_ARENAS.append((mm, view, retain_owner))
-                return False
+                    with _RETAINED_ARENAS_LOCK:
+                        _RETAINED_ARENAS.append((mm, None, retain_owner))
+                    with self._cond:
+                        self._unmapped = False
+                    return False
+                with self._cond:
+                    self._unmapped = True
+                return True
+
+            if remaining_active > 0 or remaining_retired > 0:
+                logger.warning(
+                    "Closing RegisteredBufferPool with %d active and %d retired lease(s) (%d B); "
+                    "pinning registered arena in process memory until exit to protect in-flight DMA.",
+                    remaining_active,
+                    remaining_retired,
+                    (remaining_active + remaining_retired) * self._slot_stride,
+                )
+            with _RETAINED_ARENAS_LOCK:
+                _RETAINED_ARENAS.append((mm, view, retain_owner))
+            with self._cond:
+                self._unmapped = False
+            return False

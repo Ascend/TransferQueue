@@ -512,3 +512,229 @@ def test_mbind_preferred_linux_guard_and_best_effort(monkeypatch):
             slot.release()
     finally:
         assert pool.close() is True
+
+
+def test_close_reclaims_in_transit_async_handoff_without_leaking():
+    """Closing while an async direct handoff is still in transit must reclaim the slot and unmap cleanly."""
+    unregistered: list[int] = []
+    pool = RegisteredBufferPool(
+        4096,
+        slot_bytes=4096,
+        align=4096,
+        register_fn=lambda _p, _s: None,
+        unregister_fn=unregistered.append,
+    )
+    lease = pool.acquire(timeout=0.0)
+
+    loop = asyncio.new_event_loop()
+    waiter_started = threading.Event()
+    handoff_posted = threading.Event()
+    close_done = threading.Event()
+    waiter_outcome: list[object] = []
+
+    orig_call_soon = loop.call_soon_threadsafe
+
+    def paused_call_soon(*args: Any, **kwargs: Any) -> Any:
+        handoff_posted.set()
+        assert close_done.wait(timeout=3.0)
+        return orig_call_soon(*args, **kwargs)
+
+    loop.call_soon_threadsafe = paused_call_soon  # type: ignore[method-assign]
+
+    def run_waiter() -> None:
+        asyncio.set_event_loop(loop)
+
+        async def _run() -> None:
+            task = asyncio.create_task(pool.acquire_async(timeout=5.0))
+            await asyncio.sleep(0.02)
+            waiter_started.set()
+            try:
+                await task
+            except BaseException as exc:
+                waiter_outcome.append(exc)
+
+        loop.run_until_complete(_run())
+        loop.close()
+
+    wt = threading.Thread(target=run_waiter)
+    wt.start()
+    assert waiter_started.wait(timeout=3.0)
+
+    # Release starts direct handoff; pause before event loop wakes waiter.
+    rel_thread = threading.Thread(target=lease.release)
+    rel_thread.start()
+    assert handoff_posted.wait(timeout=3.0)
+
+    # Restore call_soon_threadsafe so close() can wake the waiter cleanly.
+    loop.call_soon_threadsafe = orig_call_soon  # type: ignore[method-assign]
+    assert pool.close() is True
+    assert unregistered == [pool.base_ptr]
+    assert pool.active_leases == 0
+    close_done.set()
+
+    rel_thread.join(timeout=3.0)
+    wt.join(timeout=3.0)
+    assert len(waiter_outcome) == 1 and isinstance(waiter_outcome[0], BufferPoolClosedError)
+
+
+def test_close_retains_arena_instead_of_raising_buffer_error_on_escaped_view(caplog):
+    """Escaped child memoryview must not crash close() with BufferError."""
+    with bp._RETAINED_ARENAS_LOCK:
+        before = len(bp._RETAINED_ARENAS)
+
+    pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
+    escaped_view: memoryview | None = None
+    try:
+        with pool.acquire(timeout=0.0) as lease:
+            with lease.view() as mv:
+                mv[:4] = b"TEST"
+                escaped_view = mv[:4]
+        assert pool.active_leases == 0
+        assert pool.close() is False
+        assert pool.close() is False
+        assert "exported buffer views" in caplog.text
+        assert bytes(escaped_view) == b"TEST"
+    finally:
+        if escaped_view is not None:
+            escaped_view.release()
+        with bp._RETAINED_ARENAS_LOCK:
+            retained = bp._RETAINED_ARENAS[before:]
+            del bp._RETAINED_ARENAS[before:]
+        for mm, view, _owner in retained:
+            if view is not None:
+                view.release()
+            mm.close()
+
+
+def test_pool_align_greater_than_page_size_aligns_base_and_slot_ptrs():
+    """align > OS page size must strictly align base_ptr and every lease.ptr to align."""
+    for align in (64 * 1024, 2 * 1024 * 1024):
+        registered: list[tuple[int, int]] = []
+        pool = RegisteredBufferPool(
+            2 * align,
+            slot_bytes=align,
+            align=align,
+            register_fn=lambda ptr, sz, r=registered: r.append((ptr, sz)),
+        )
+        try:
+            assert pool.base_ptr % align == 0
+            assert registered == [(pool.base_ptr, 2 * align)]
+            l1 = pool.acquire(timeout=0.0)
+            l2 = pool.acquire(timeout=0.0)
+            assert l1.ptr % align == 0
+            assert l2.ptr % align == 0
+            assert l2.ptr - l1.ptr == align
+            with l2.view() as mv:
+                mv[0] = 0x77
+                mv[-1] = 0x88
+                assert mv[0] == 0x77 and mv[-1] == 0x88
+            l1.release()
+            l2.release()
+        finally:
+            assert pool.close() is True
+
+
+def test_lease_context_manager_and_retire_semantics():
+    """with lease: auto-releases on normal/error exit; retire() permanently isolates the slot."""
+    unregistered: list[int] = []
+    with bp._RETAINED_ARENAS_LOCK:
+        before = len(bp._RETAINED_ARENAS)
+
+    pool = RegisteredBufferPool(
+        8192,
+        slot_bytes=4096,
+        align=4096,
+        register_fn=lambda _p, _s: None,
+        unregister_fn=unregistered.append,
+    )
+    try:
+        with pool.acquire(timeout=0.0) as ls_ok:
+            assert pool.active_leases == 1
+            assert not ls_ok.released and not ls_ok.retired
+        assert ls_ok.released and pool.active_leases == 0
+
+        with pytest.raises(ValueError, match="pre-dma"):
+            with pool.acquire(timeout=0.0) as ls_err:
+                raise ValueError("pre-dma")
+        assert ls_err.released and pool.active_leases == 0
+
+        with pytest.raises(RuntimeError, match="already been released"):
+            ls_err.retire()
+
+        with pool.acquire(timeout=0.0) as ls_ret:
+            ls_ret.retire()
+            ls_ret.retire()
+        assert ls_ret.retired and not ls_ret.released
+        assert pool.active_leases == 0
+        assert pool.retired_leases == 1
+
+        with pytest.raises(RuntimeError, match="retired"):
+            with ls_ret.view():
+                pass
+
+        other = pool.acquire(timeout=0.0)
+        assert other.ptr != ls_ret.ptr
+        with pytest.raises(TimeoutError):
+            pool.acquire(timeout=0.0)
+        other.release()
+
+        assert pool.close() is False
+        assert unregistered == []
+    finally:
+        with bp._RETAINED_ARENAS_LOCK:
+            retained = bp._RETAINED_ARENAS[before:]
+            del bp._RETAINED_ARENAS[before:]
+        for mm, view, _owner in retained:
+            if view is not None:
+                view.release()
+            mm.close()
+
+
+def test_close_vs_last_lease_release_always_unregisters_or_warns(caplog):
+    """Concurrent close() + last release must never silently leak without unregistering or warning."""
+    for _ in range(30):
+        caplog.clear()
+        unregistered: list[int] = []
+        with bp._RETAINED_ARENAS_LOCK:
+            before = len(bp._RETAINED_ARENAS)
+        pool = RegisteredBufferPool(
+            4096,
+            slot_bytes=4096,
+            align=4096,
+            register_fn=lambda _p, _s: None,
+            unregister_fn=unregistered.append,
+        )
+        lease = pool.acquire(timeout=0.0)
+        barrier = threading.Barrier(2)
+        results: list[bool] = []
+
+        def do_release(b: threading.Barrier = barrier, ls: Any = lease) -> None:
+            b.wait()
+            ls.release()
+
+        def do_close(b: threading.Barrier = barrier, p: RegisteredBufferPool = pool, out: list[bool] = results) -> None:
+            b.wait()
+            out.append(p.close())
+
+        t1 = threading.Thread(target=do_release)
+        t2 = threading.Thread(target=do_close)
+        t1.start()
+        t2.start()
+        t1.join(timeout=2.0)
+        t2.join(timeout=2.0)
+
+        if results[0]:
+            assert unregistered == [pool.base_ptr]
+            with bp._RETAINED_ARENAS_LOCK:
+                assert len(bp._RETAINED_ARENAS) == before
+        else:
+            assert unregistered == []
+            assert "Closing RegisteredBufferPool with 1 active" in caplog.text
+            with bp._RETAINED_ARENAS_LOCK:
+                retained = bp._RETAINED_ARENAS[before:]
+                del bp._RETAINED_ARENAS[before:]
+            assert len(retained) == 1
+            for mm, view, _owner in retained:
+                if view is not None:
+                    view.release()
+                mm.close()
