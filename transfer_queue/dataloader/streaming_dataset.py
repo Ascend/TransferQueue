@@ -255,23 +255,11 @@ class StreamingDataset(IterableDataset):
         self.batch_index = 0
         self.partition_id = partition_id
 
-    def __getstate__(self) -> dict[str, Any]:
-        """Prevent pickling a dataset that already holds a live TransferQueue client."""
-        if getattr(self, "_tq_client", None) is not None:
-            raise RuntimeError(
-                "Cannot pickle StreamingDataset with an active TransferQueueClient. "
-                "Call close() first or pass an uniterated StreamingDataset to DataLoader workers."
-            )
-        return self.__dict__
-
     def close(self) -> None:
         """Close the dataset-owned TransferQueue client and release buffered batches."""
-        client = getattr(self, "_tq_client", None)
-        self._tq_client = None
-        if hasattr(self, "buffer"):
-            self.buffer = []
-        if hasattr(self, "batch_index"):
-            self.batch_index = 0
+        client, self._tq_client = self._tq_client, None
+        self.buffer = []
+        self.batch_index = 0
         if client is not None:
             client.close()
 

@@ -124,3 +124,34 @@ def test_rank_replay_and_loader_reset_step_preserve_microbatches(tq_system):
             torch.testing.assert_close(actual, expected)
     finally:
         loader.close()
+
+
+def test_streaming_dataloader_close_shuts_down_persistent_workers(tq_system):
+    """StreamingDataLoader.close() shuts down persistent worker subprocesses."""
+    client = tq.get_client()
+    client.put(TensorDict({"tokens": torch.arange(4, dtype=torch.int64).unsqueeze(-1)}, [4]), partition_id="close_p")
+    dataset = StreamingDataset(
+        config=tq_system,
+        batch_size=4,
+        micro_batch_size=2,
+        data_fields=["tokens"],
+        partition_id="close_p",
+        task_name="actor_close",
+        dp_rank=0,
+    )
+    loader = StreamingDataLoader(dataset, num_workers=1, persistent_workers=True, prefetch_factor=1)
+    try:
+        batch, meta = next(iter(loader))
+        assert batch.batch_size == (2,) and meta.size == 2
+        assert loader._iterator is not None
+        workers = list(loader._iterator._workers)
+        assert len(workers) == 1 and workers[0].is_alive()
+
+        loader.close()
+        assert loader._iterator is None
+        for worker in workers:
+            worker.join(timeout=5.0)
+            assert not worker.is_alive()
+        loader.close()
+    finally:
+        loader.close()
