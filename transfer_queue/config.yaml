@@ -36,6 +36,11 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
+    # On Linux, spread same-host StorageUnits across NUMA nodes and bind each unit
+    # to its NUMA node's allowed CPUs for local memory access.
+    affinity:
+      enabled: false
+
     # SSD offload stores large field values on local SSD to reduce long-lived host-memory use.
     # See docs/ssd_offload.md for configuration and cleanup details.
     ssd_offload:

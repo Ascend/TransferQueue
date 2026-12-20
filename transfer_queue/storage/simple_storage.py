@@ -64,6 +64,12 @@ from transfer_queue.storage.payload_transfer import (
 )
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
+from transfer_queue.utils.affinity_utils import (
+    LocalAffinityPlan,
+    apply_numa_affinity,
+    plan_storage_unit_affinity,
+    resolve_affinity_enabled,
+)
 from transfer_queue.utils.common import get_env_bool, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
@@ -931,10 +937,13 @@ class SimpleStorageUnit:
         """Initialize a SimpleStorageUnit from the SimpleStorage config.
 
         Args:
-            config: The ``backend.SimpleStorage`` configuration. Bootstrap adds one
-                shared internal run ID.
+            config: The ``backend.SimpleStorage`` configuration, plus internal
+                ``_run_id``, ``_local_rank``, and ``_local_world_size`` from bootstrap.
         """
         self.storage_unit_id = f"TQ_STORAGE_UNIT_{uuid4().hex[:8]}"
+        # Must run before creating ZMQ, payload transfer, or worker threads:
+        # sched_setaffinity(0, ...) only applies to the calling thread and threads spawned after it.
+        self._affinity_plan = self._init_affinity(config)
         total_storage_size = config.get("total_storage_size")
         num_data_storage_units = int(config.get("num_data_storage_units", 1))
         self.storage_unit_size = (
@@ -1001,6 +1010,26 @@ class SimpleStorageUnit:
             self.payload_transfer,
         )
 
+    def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
+        """Bind this unit to one NUMA node's CPUs on Linux before spawning worker or ZMQ threads."""
+        if not resolve_affinity_enabled(config.get("affinity")):
+            return None
+
+        local_rank = int(config.get("_local_rank", 0))
+        local_world_size = int(config.get("_local_world_size", 1))
+        run_id = config.get("_run_id")
+        plan = plan_storage_unit_affinity(
+            local_rank=local_rank,
+            local_world_size=local_world_size,
+            run_id=str(run_id) if run_id else None,
+        )
+        if not apply_numa_affinity(plan):
+            return None
+        logger.info(
+            f"[{self.storage_unit_id}]: applied NUMA affinity (numa={plan.numa_node}, cpus={len(plan.cpu_set)})"
+        )
+        return plan
+
     def shutdown(self) -> None:
         """Stop request processing and release this storage unit's resources."""
         if self._finalizer.alive:
@@ -1055,8 +1084,14 @@ class SimpleStorageUnit:
         """Worker thread for processing requests."""
         logger.info(f"[{self.storage_unit_id}]: worker thread started...")
         try:
+            affinity_plan = getattr(self, "_affinity_plan", None)
+            target_threads = (
+                min(TQ_NUM_THREADS, len(affinity_plan.cpu_set))
+                if affinity_plan is not None and affinity_plan.cpu_set
+                else TQ_NUM_THREADS
+            )
             set_pytorch_auto_parallel_threads(
-                target_num_threads=TQ_NUM_THREADS, info=f"[{self.storage_unit_id}] worker"
+                target_num_threads=target_threads, info=f"[{self.storage_unit_id}] worker"
             )
             self._worker_loop(self._perf_monitor)
         except BaseException:
