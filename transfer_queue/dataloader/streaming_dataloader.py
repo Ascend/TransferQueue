@@ -158,3 +158,7 @@ class StreamingDataLoader(torch.utils.data.DataLoader):
             list: Buffer containing pre-fetched (TensorDict, BatchMeta) tuples.
         """
         return self.dataset.buffer
+
+    def close(self) -> None:
+        """Close the underlying dataset's TransferQueue client."""
+        self.dataset.close()

@@ -135,6 +135,7 @@ class StreamingDataset(IterableDataset):
         }
 
         self._tq_client = None
+        self._tq_client_pid: int | None = None
         # Buffer for caching fetched batches (list of tuples (TensorDict, BatchMeta)).
         # Purpose:
         # 1) Cache full training batches retrieved from TransferQueue / storage to
@@ -167,6 +168,7 @@ class StreamingDataset(IterableDataset):
         backend_config = self.config.backend[storage_backend]
 
         self._tq_client = TransferQueueClient(client_id, controller_info)
+        self._tq_client_pid = os.getpid()
         self._tq_client.initialize_storage_manager(manager_type=storage_backend, config=backend_config)
 
     def __iter__(self) -> Iterator[tuple[TensorDict, BatchMeta]]:
@@ -191,7 +193,7 @@ class StreamingDataset(IterableDataset):
                 - TensorDict: Batch of data with the requested fields.
                 - BatchMeta: Corresponding metadata to interact with TransferQueue.
         """
-        if self._tq_client is None:
+        if self._tq_client is None or self._tq_client_pid != os.getpid():
             self._create_client()
 
         assert self._tq_client is not None, "Failed to create TransferQueue client"
@@ -249,6 +251,30 @@ class StreamingDataset(IterableDataset):
         self.buffer = []
         self.batch_index = 0
         self.partition_id = partition_id
+
+    def close(self) -> None:
+        """Close the dataset-owned TransferQueue client and release its resources."""
+        client = self._tq_client
+        pid = self._tq_client_pid
+        self._tq_client = None
+        self._tq_client_pid = None
+        if client is not None and pid == os.getpid():
+            client.close()
+
+    def __enter__(self) -> "StreamingDataset":
+        """Enter context manager and return this dataset."""
+        return self
+
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+        """Close the dataset-owned client when exiting a ``with`` block."""
+        self.close()
+
+    def __del__(self) -> None:
+        """Best-effort cleanup of the dataset-owned client on garbage collection."""
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 def default_fetch_batch_fn(tq_client, data_fields, batch_size, partition_id, task_name, sampling_config, batch_index):
