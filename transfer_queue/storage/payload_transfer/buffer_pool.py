@@ -15,19 +15,22 @@
 
 """Fixed-slot pre-registered staging buffer pool for RDMA PayloadTransfer backends.
 
-Allocates one anonymous ``mmap`` arena upfront (over-allocating when ``align > PAGESIZE`` so
-``base_ptr`` and every ``lease.ptr`` are strictly ``align``-byte aligned), applies stdlib
-``madvise`` hints (``MADV_HUGEPAGE`` / ``MADV_DONTFORK``) and optional Linux NUMA
-``mbind(MPOL_PREFERRED)``, registers the arena once with the transport engine, and hands out
-equal-sized aligned slots via an O(1) free queue (sync ``acquire`` and async ``acquire_async``
-with direct FIFO handoff).
+Allocates one anonymous ``mmap`` arena upfront (aligning ``base_ptr`` to ``align`` and to 2 MiB
+THP boundaries whenever the arena is at least 2 MiB), applies stdlib ``madvise`` hints
+(``MADV_HUGEPAGE`` / ``MADV_DONTFORK``) and optional Linux NUMA ``mbind(MPOL_PREFERRED)``,
+registers the arena once with the transport engine, and hands out equal-sized aligned slots via
+an O(1) free queue (``try_acquire``, sync ``acquire``, and async ``acquire_async`` with direct
+FIFO handoff).
 
-Safety invariant:
-- Unreturned or explicitly retired leases are never reallocated on a timer. If
-  ``close(retain_owner=engine)`` runs while any lease remains active or retired (or if
-  ``unregister_fn`` fails or escaped buffer views prevent ``munmap``), the pool skips ``munmap``
-  and pins both the arena and ``retain_owner`` in process memory until exit so in-flight RDMA DMA
-  cannot fault or corrupt reused memory.
+Safety invariants:
+- ``BufferLease`` supports ``with lease:`` for automatic pre-DMA cleanup and fail-closed
+  ``with lease.dma_guard() as dma:`` so any abnormal exit before ``dma.complete()`` permanently
+  retires the slot instead of returning a buffer with in-flight DMA to the free queue.
+- Unreturned or retired leases are never reallocated on a timer. If ``close(retain_owner=engine)``
+  runs while any lease remains active or retired (or if ``unregister_fn`` fails or escaped buffer
+  views prevent ``munmap``), the pool skips ``munmap`` and pins both the arena and
+  ``retain_owner`` in process memory until exit so in-flight RDMA DMA cannot fault or corrupt
+  reused memory.
 """
 
 from __future__ import annotations
@@ -42,7 +45,7 @@ import platform
 import sys
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -51,6 +54,8 @@ from transfer_queue.utils.logging_utils import get_logger
 logger = get_logger(__name__)
 
 DEFAULT_POOL_ALIGN = 4096
+_THP_ALIGN = 2 * 1024 * 1024
+_WAIT_EXHAUSTED = -1
 
 # Linux-only mbind(MPOL_PREFERRED) syscall numbers (strictly guarded by sys.platform == "linux").
 _MPOL_PREFERRED = 1
@@ -168,11 +173,33 @@ def _align_up(value: int, align: int) -> int:
     return ((value + align - 1) // align) * align
 
 
+class _DmaGuard:
+    """Fail-closed context manager guarding an in-flight RDMA DMA operation on a ``BufferLease``."""
+
+    __slots__ = ("_lease", "_completed")
+
+    def __init__(self, lease: BufferLease) -> None:
+        self._lease = lease
+        self._completed = False
+
+    def complete(self) -> None:
+        """Confirm that RDMA DMA has reached a terminal state so the lease may be released safely."""
+        self._completed = True
+
+    def __enter__(self) -> _DmaGuard:
+        self._lease._enter_dma_guard()
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self._lease._exit_dma_guard(completed=self._completed)
+
+
 class BufferLease:
     """Exclusive lease over one fixed-size registered staging slot.
 
     Supports ``with lease:`` so normal/pre-DMA exceptions deterministically return the slot,
-    while ``lease.retire()`` permanently isolates a slot whose RDMA DMA state is unknown.
+    and ``with lease.dma_guard() as dma:`` so any exit before ``dma.complete()`` automatically
+    retires (isolates) the slot instead of returning an in-flight DMA buffer to the free queue.
     """
 
     __slots__ = (
@@ -185,6 +212,7 @@ class BufferLease:
         "_released",
         "_retired",
         "_active_views",
+        "_dma_armed",
     )
 
     def __init__(
@@ -204,6 +232,7 @@ class BufferLease:
         self._released = False
         self._retired = False
         self._active_views = 0
+        self._dma_armed = 0
 
     @property
     def ptr(self) -> int:
@@ -238,6 +267,22 @@ class BufferLease:
         """Release the lease on block exit unless it was already released or retired."""
         self.release()
 
+    def dma_guard(self) -> _DmaGuard:
+        """Return a fail-closed guard that retires this slot unless ``complete()`` is called."""
+        return _DmaGuard(self)
+
+    def _enter_dma_guard(self) -> None:
+        with self._lock:
+            if self._released or self._retired:
+                raise RuntimeError("Cannot enter dma_guard() on a released or retired BufferLease")
+            self._dma_armed += 1
+
+    def _exit_dma_guard(self, *, completed: bool) -> None:
+        with self._lock:
+            self._dma_armed -= 1
+        if not completed:
+            self.retire()
+
     @contextmanager
     def view(self) -> Iterator[memoryview]:
         """Yield a writable ``memoryview`` of length ``self.size`` over this slot."""
@@ -258,11 +303,94 @@ class BufferLease:
             if release_now:
                 self._pool._release_offset(self._offset)
 
+    def _copy_tensors(self, tensors: Sequence[Any], offsets: Sequence[int], *, to_buffer: bool) -> None:
+        if len(tensors) != len(offsets):
+            raise ValueError(f"tensors ({len(tensors)}) and offsets ({len(offsets)}) must have the same length")
+        if not tensors:
+            return
+
+        import torch
+
+        for t, off in zip(tensors, offsets, strict=True):
+            nbytes = t.nbytes
+            if off < 0 or off + nbytes > self._size:
+                raise ValueError(f"Tensor slice [{off}, {off + nbytes}) exceeds slot size {self._size}")
+
+        with self.view() as mv:
+            staged = torch.frombuffer(mv, dtype=torch.uint8, count=self._size)
+            byte_view: torch.Tensor | None = None
+            try:
+                idx, count = 0, len(tensors)
+                while idx < count:
+                    t = tensors[idx]
+                    off = offsets[idx]
+                    idx += 1
+                    nbytes = t.nbytes
+                    if nbytes == 0:
+                        continue
+
+                    if t.is_contiguous():
+                        base_ptr = t.data_ptr()
+                        storage = t.untyped_storage()
+                        storage_ptr = storage.data_ptr()
+                        run_bytes = nbytes
+                        while idx < count:
+                            nxt = tensors[idx]
+                            nxt_off = offsets[idx]
+                            nxt_bytes = nxt.nbytes
+                            if nxt_bytes == 0:
+                                idx += 1
+                                continue
+                            if (
+                                nxt.is_contiguous()
+                                and nxt.device == t.device
+                                and nxt.untyped_storage().data_ptr() == storage_ptr
+                                and nxt.data_ptr() == base_ptr + run_bytes
+                                and nxt_off == off + run_bytes
+                            ):
+                                run_bytes += nxt_bytes
+                                idx += 1
+                            else:
+                                break
+                        byte_view = torch.empty(0, dtype=torch.uint8, device=t.device)
+                        byte_view.set_(storage, base_ptr - storage_ptr, (run_bytes,))
+                        if to_buffer:
+                            staged.narrow(0, off, run_bytes).copy_(byte_view)
+                        else:
+                            byte_view.copy_(staged.narrow(0, off, run_bytes))
+                    elif to_buffer:
+                        src = t.contiguous()
+                        storage = src.untyped_storage()
+                        byte_view = torch.empty(0, dtype=torch.uint8, device=src.device)
+                        byte_view.set_(storage, src.data_ptr() - storage.data_ptr(), (nbytes,))
+                        staged.narrow(0, off, nbytes).copy_(byte_view)
+                    else:
+                        tmp = torch.empty(t.shape, dtype=t.dtype, device="cpu")
+                        storage = tmp.untyped_storage()
+                        byte_view = torch.empty(0, dtype=torch.uint8, device="cpu")
+                        byte_view.set_(storage, tmp.data_ptr() - storage.data_ptr(), (nbytes,))
+                        byte_view.copy_(staged.narrow(0, off, nbytes))
+                        t.copy_(tmp)
+            finally:
+                # Drop views before unwinding so exception tracebacks cannot retain buffer pointers.
+                del byte_view
+                del staged
+
+    def copy_from_tensors(self, tensors: Sequence[Any], offsets: Sequence[int]) -> None:
+        """Copy tensors into this slot at byte ``offsets`` using a single reusable base view."""
+        self._copy_tensors(tensors, offsets, to_buffer=True)
+
+    def copy_to_tensors(self, tensors: Sequence[Any], offsets: Sequence[int]) -> None:
+        """Copy bytes from this slot at byte ``offsets`` into caller-owned ``tensors``."""
+        self._copy_tensors(tensors, offsets, to_buffer=False)
+
     def release(self) -> None:
         """Return this slot to the pool once any active ``view()`` exits (no-op if already released or retired)."""
         with self._lock:
             if self._released or self._retired:
                 return
+            if self._dma_armed > 0:
+                raise RuntimeError("Cannot release BufferLease while dma_guard() is active")
             self._released = True
             release_now = self._active_views == 0
         if release_now:
@@ -309,8 +437,10 @@ class RegisteredBufferPool:
         num_slots = max(1, capacity_bytes // slot_stride)
         arena_bytes = num_slots * slot_stride
 
-        # Over-allocate when align exceeds OS page size so base_ptr and every slot are strictly aligned.
-        extra_align = max(0, align - mmap.PAGESIZE)
+        # Over-allocate virtual address slack when needed so base_ptr satisfies both ``align`` and
+        # 2 MiB THP alignment (for arenas >= 2 MiB); untouched slack pages consume no physical RAM.
+        map_align = max(align, _THP_ALIGN) if arena_bytes >= _THP_ALIGN else align
+        extra_align = max(0, map_align - mmap.PAGESIZE)
         mmap_bytes = arena_bytes + extra_align
 
         self._slot_bytes = eff_slot
@@ -325,7 +455,7 @@ class RegisteredBufferPool:
             probe = (ctypes.c_char * 1).from_buffer(self._mm)
             raw_ptr = ctypes.addressof(probe)
             del probe
-            aligned_ptr = _align_up(raw_ptr, align)
+            aligned_ptr = _align_up(raw_ptr, map_align)
             self._base_offset = aligned_ptr - raw_ptr
             self._base_ptr = aligned_ptr
             _advise_rdma_arena(self._mm)
@@ -401,6 +531,15 @@ class RegisteredBufferPool:
     def _make_lease(self, offset: int) -> BufferLease:
         return BufferLease(self, offset, self._slot_bytes, self._slot_stride, self._base_ptr + offset)
 
+    def try_acquire(self) -> BufferLease | None:
+        """Acquire one free slot without blocking, returning ``None`` if closed or no slot is free."""
+        with self._cond:
+            if self._closed or self._aborted or not self._free_slots:
+                return None
+            offset = self._free_slots.popleft()
+            self._active_leases += 1
+            return self._make_lease(offset)
+
     def acquire(self, timeout: float | None = None) -> BufferLease:
         """Acquire one fixed slot synchronously, raising ``TimeoutError`` on exhaustion."""
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -412,6 +551,10 @@ class RegisteredBufferPool:
                     offset = self._free_slots.popleft()
                     self._active_leases += 1
                     return self._make_lease(offset)
+                if self._retired_leases >= self._num_slots:
+                    raise TimeoutError(
+                        f"All {self._num_slots} staging slot(s) in RegisteredBufferPool have been retired"
+                    )
                 if deadline is not None:
                     rem = deadline - time.monotonic()
                     if rem <= 0:
@@ -433,6 +576,8 @@ class RegisteredBufferPool:
                 offset = self._free_slots.popleft()
                 self._active_leases += 1
                 return self._make_lease(offset)
+            if self._retired_leases >= self._num_slots:
+                raise TimeoutError(f"All {self._num_slots} staging slot(s) in RegisteredBufferPool have been retired")
             if timeout is not None and timeout <= 0:
                 raise TimeoutError(
                     f"No free {self._slot_bytes} B staging slot "
@@ -475,6 +620,9 @@ class RegisteredBufferPool:
             claimed_offset = waiter.slot_offset
             waiter.slot_offset = None
             closed_now = self._closed or self._aborted
+            all_retired = self._retired_leases >= self._num_slots
+        if granted == _WAIT_EXHAUSTED or (all_retired and claimed_offset is None and not closed_now):
+            raise TimeoutError(f"All {self._num_slots} staging slot(s) in RegisteredBufferPool have been retired")
         if granted is None or closed_now or claimed_offset is None:
             if claimed_offset is not None:
                 self._release_offset(claimed_offset)
@@ -511,9 +659,16 @@ class RegisteredBufferPool:
                     waiter = self._handoff_or_free_locked(offset)
 
     def _retire_offset(self, _offset: int) -> None:
+        exhausted_waiters: list[_AsyncSlotWaiter] = []
         with self._cond:
             self._active_leases -= 1
             self._retired_leases += 1
+            if self._retired_leases >= self._num_slots:
+                exhausted_waiters = list(self._async_waiters)
+                self._async_waiters.clear()
+                self._cond.notify_all()
+        if exhausted_waiters:
+            self._wake_waiters(exhausted_waiters, _WAIT_EXHAUSTED)
 
     def _reclaim_waiters_locked(self) -> list[_AsyncSlotWaiter]:
         """Drain queued and in-transit async waiters under ``self._cond``, reclaiming unclaimed slots."""
@@ -529,10 +684,10 @@ class RegisteredBufferPool:
         return waiters
 
     @staticmethod
-    def _wake_aborted_waiters(waiters: list[_AsyncSlotWaiter]) -> None:
+    def _wake_waiters(waiters: list[_AsyncSlotWaiter], value: int | None) -> None:
         for w in waiters:
             try:
-                w.loop.call_soon_threadsafe(_resolve_waiter_future, w.future, None)
+                w.loop.call_soon_threadsafe(_resolve_waiter_future, w.future, value)
             except RuntimeError:
                 pass
 
@@ -542,7 +697,7 @@ class RegisteredBufferPool:
             self._aborted = True
             waiters = self._reclaim_waiters_locked()
             self._cond.notify_all()
-        self._wake_aborted_waiters(waiters)
+        self._wake_waiters(waiters, None)
 
     def close(self, *, retain_owner: Any = None) -> bool:
         """Close the pool, unregistering and unmapping only when zero active or retired leases remain."""
@@ -551,11 +706,12 @@ class RegisteredBufferPool:
             self._aborted = True
             waiters = self._reclaim_waiters_locked()
             self._cond.notify_all()
-        self._wake_aborted_waiters(waiters)
+        self._wake_waiters(waiters, None)
 
         with self._close_lock:
             unreg_failed = False
             while True:
+                run_unreg = False
                 with self._cond:
                     if self._mm is None:
                         return self._unmapped

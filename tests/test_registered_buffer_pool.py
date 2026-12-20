@@ -738,3 +738,172 @@ def test_close_vs_last_lease_release_always_unregisters_or_warns(caplog):
                 if view is not None:
                     view.release()
                 mm.close()
+
+
+@pytest.mark.asyncio
+async def test_all_slots_retired_fails_fast_and_wakes_blocked_waiters():
+    """Retiring the last slot wakes blocked sync/async waiters and fails future acquires immediately."""
+    with bp._RETAINED_ARENAS_LOCK:
+        before = len(bp._RETAINED_ARENAS)
+
+    pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
+    try:
+        held = pool.acquire(timeout=0.0)
+        sync_errors: list[BaseException] = []
+
+        def sync_waiter() -> None:
+            try:
+                pool.acquire(timeout=None)
+            except BaseException as exc:
+                sync_errors.append(exc)
+
+        wt = threading.Thread(target=sync_waiter)
+        wt.start()
+        async_waiter = asyncio.create_task(pool.acquire_async(timeout=30.0))
+        await asyncio.sleep(0.03)
+
+        # Retiring the only slot must wake both waiters immediately without blocking.
+        t0 = time.monotonic()
+        held.retire()
+        with pytest.raises(TimeoutError, match="retired"):
+            await asyncio.wait_for(async_waiter, timeout=2.0)
+        wt.join(timeout=2.0)
+        assert not wt.is_alive()
+        assert len(sync_errors) == 1 and isinstance(sync_errors[0], TimeoutError)
+        assert time.monotonic() - t0 < 2.0
+
+        # Future acquires fail fast even with long/infinite timeout; try_acquire returns None.
+        t1 = time.monotonic()
+        with pytest.raises(TimeoutError, match="retired"):
+            pool.acquire(timeout=None)
+        with pytest.raises(TimeoutError, match="retired"):
+            await pool.acquire_async(timeout=30.0)
+        assert time.monotonic() - t1 < 0.5
+        assert pool.try_acquire() is None
+        assert pool.close() is False
+    finally:
+        with bp._RETAINED_ARENAS_LOCK:
+            retained = bp._RETAINED_ARENAS[before:]
+            del bp._RETAINED_ARENAS[before:]
+        for mm, view, _owner in retained:
+            if view is not None:
+                view.release()
+            mm.close()
+
+
+@pytest.mark.asyncio
+async def test_dma_guard_fail_closed_and_try_acquire():
+    """dma_guard() retires on any exit without complete(); try_acquire() never blocks or raises."""
+    with bp._RETAINED_ARENAS_LOCK:
+        before = len(bp._RETAINED_ARENAS)
+
+    pool = RegisteredBufferPool(8192, slot_bytes=4096, align=4096)
+    try:
+        # Normal completion inside dma_guard releases cleanly via outer with-block.
+        lease = pool.try_acquire()
+        assert lease is not None
+        with lease:
+            with lease.dma_guard() as dma:
+                with pytest.raises(RuntimeError, match="dma_guard"):
+                    lease.release()
+                dma.complete()
+        assert lease.released and not lease.retired
+        assert pool.active_leases == 0 and pool.retired_leases == 0
+
+        # Abnormal exit (CancelledError) inside dma_guard auto-retires the slot (fail-closed).
+        with pytest.raises(asyncio.CancelledError):
+            with await pool.acquire_async(timeout=1.0) as ls_cancel:
+                with ls_cancel.dma_guard():
+                    raise asyncio.CancelledError()
+        assert ls_cancel.retired and not ls_cancel.released
+        assert pool.active_leases == 0 and pool.retired_leases == 1
+
+        # Missing dma.complete() even on normal exit also auto-retires (fail-closed).
+        ls_forgot = pool.try_acquire()
+        assert ls_forgot is not None
+        assert pool.try_acquire() is None  # 1 retired + 1 active = exhausted
+        with ls_forgot:
+            with ls_forgot.dma_guard():
+                pass
+        assert ls_forgot.retired and not ls_forgot.released
+        assert pool.retired_leases == 2
+        assert pool.try_acquire() is None
+
+        assert pool.close() is False
+        assert pool.try_acquire() is None
+    finally:
+        with bp._RETAINED_ARENAS_LOCK:
+            retained = bp._RETAINED_ARENAS[before:]
+            del bp._RETAINED_ARENAS[before:]
+        for mm, view, _owner in retained:
+            if view is not None:
+                view.release()
+            mm.close()
+
+
+def test_lease_tensor_copy_helpers_unaligned_strided_empty_and_no_view_leak():
+    """copy_from_tensors / copy_to_tensors handle unaligned offsets, coalescing, strided, empty, and errors."""
+    pool = RegisteredBufferPool(4096, slot_bytes=4096, align=4096)
+    try:
+        prefix = torch.tensor([1, 2, 3], dtype=torch.uint8)
+        base_fp32 = torch.arange(6, dtype=torch.float32)
+        row_a, row_b = base_fp32[:3], base_fp32[3:]  # adjacent slices in same storage -> coalesced
+        bf16_t = torch.tensor([1.5, -2.25], dtype=torch.bfloat16)
+        empty_t = torch.empty((0, 4), dtype=torch.float32)
+        strided_src = torch.arange(12, dtype=torch.int32).reshape(3, 4)[:, ::2]  # non-contiguous
+
+        src_tensors = [prefix, row_a, row_b, empty_t, bf16_t, strided_src]
+        # Intentionally unaligned offsets: 0, 3, 15, 27, 27, 31.
+        offsets: list[int] = []
+        off = 0
+        for t in src_tensors:
+            offsets.append(off)
+            off += t.nbytes
+        assert offsets[:4] == [0, 3, 15, 27]
+
+        dst_prefix = torch.empty_like(prefix)
+        dst_base = torch.empty_like(base_fp32)
+        dst_a, dst_b = dst_base[:3], dst_base[3:]
+        dst_empty = torch.empty_like(empty_t)
+        dst_bf16 = torch.empty_like(bf16_t)
+        dst_strided_backing = torch.zeros((3, 4), dtype=torch.int32)
+        dst_strided = dst_strided_backing[:, ::2]
+        dst_tensors = [dst_prefix, dst_a, dst_b, dst_empty, dst_bf16, dst_strided]
+
+        with pool.acquire(timeout=0.0) as lease:
+            lease.copy_from_tensors(src_tensors, offsets)
+            lease.copy_to_tensors(dst_tensors, offsets)
+
+            # Out-of-bounds offset raises ValueError and must not leak buffer views in the exception traceback.
+            saved_exc: BaseException | None = None
+            try:
+                lease.copy_from_tensors([base_fp32], [4090])
+            except ValueError as exc:
+                saved_exc = exc
+            assert saved_exc is not None
+
+        for src, dst in zip(src_tensors, dst_tensors, strict=True):
+            assert torch.equal(src, dst)
+        # Untouched columns of dst_strided_backing must remain zero.
+        assert torch.equal(dst_strided_backing[:, 1::2], torch.zeros((3, 2), dtype=torch.int32))
+        assert pool.close() is True
+        del saved_exc
+    finally:
+        pool.close()
+
+
+def test_arena_at_least_2mib_auto_aligns_to_thp_boundary():
+    """Default align=4096 with arena_bytes >= 2 MiB auto-aligns base_ptr to 2 MiB for THP."""
+    thp = 2 * 1024 * 1024
+    registered: list[tuple[int, int]] = []
+    pool = RegisteredBufferPool(
+        thp,
+        slot_bytes=thp,
+        align=4096,
+        register_fn=lambda ptr, sz: registered.append((ptr, sz)),
+    )
+    try:
+        assert pool.base_ptr % thp == 0
+        assert registered == [(pool.base_ptr, thp)]
+    finally:
+        assert pool.close() is True
