@@ -941,6 +941,8 @@ class SimpleStorageUnit:
                 ``_run_id``, ``_local_rank``, and ``_local_world_size`` from bootstrap.
         """
         self.storage_unit_id = f"TQ_STORAGE_UNIT_{uuid4().hex[:8]}"
+        # Must run before creating ZMQ, payload transfer, or worker threads:
+        # sched_setaffinity(0, ...) only applies to the calling thread and threads spawned after it.
         self._affinity_plan = self._init_affinity(config)
         total_storage_size = config.get("total_storage_size")
         num_data_storage_units = int(config.get("num_data_storage_units", 1))
