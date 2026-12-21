@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
+import subprocess
 import sys
 from unittest import mock
 
@@ -240,3 +242,34 @@ class TestYuanrongStorageE2E:
         empty_meta = [""]
         # No exception, no warning — only debug log
         client.clear(["k1"], empty_meta)
+
+
+def test_importing_storage_does_not_eagerly_import_yr_datasystem(tmp_path):
+    """Importing transfer_queue.storage must detect yr.datasystem without executing its __init__.py."""
+    ds_pkg = tmp_path / "yr" / "datasystem"
+    ds_pkg.mkdir(parents=True)
+    (ds_pkg / "__init__.py").write_text('raise RuntimeError("yr.datasystem must not be imported eagerly")\n')
+
+    env = dict(os.environ)
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), repo_root, env.get("PYTHONPATH", "")])
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, transfer_queue.storage; "
+                "from transfer_queue.storage.clients import yuanrong_client as yc; "
+                "assert yc.YUANRONG_DATASYSTEM_IMPORTED is True; "
+                "assert yc.datasystem is None; "
+                "assert 'yr.datasystem' not in sys.modules"
+            ),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"Unexpected eager yr.datasystem import:\n{proc.stderr}"

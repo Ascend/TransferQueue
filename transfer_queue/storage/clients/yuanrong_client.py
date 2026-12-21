@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib.util
 from abc import ABC, abstractmethod
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Optional
@@ -28,12 +29,33 @@ from transfer_queue.utils.yuanrong_utils import find_reachable_host
 logger = get_logger(__name__)
 
 
-YUANRONG_DATASYSTEM_IMPORTED: bool = True
+def _has_yuanrong_datasystem() -> bool:
+    """Return whether ``yr.datasystem`` is importable without executing its ``__init__.py``."""
+    try:
+        return importlib.util.find_spec("yr") is not None and importlib.util.find_spec("yr.datasystem") is not None
+    except (ImportError, ValueError):
+        return False
 
-try:
-    from yr import datasystem
-except ImportError:
-    YUANRONG_DATASYSTEM_IMPORTED = False
+
+# Defer ``from yr import datasystem`` until YuanrongStorageClient is actually instantiated:
+# openyuanrong-datasystem preloads bundled libglog/libprotobuf/libabsl with RTLD_GLOBAL on import,
+# which causes C++ ABI collisions (SIGSEGV) with other backends such as mooncake-transfer-engine.
+datasystem: Any = None
+YUANRONG_DATASYSTEM_IMPORTED: bool = _has_yuanrong_datasystem()
+
+
+def _get_datasystem() -> Any:
+    """Lazily import and cache ``yr.datasystem`` on first Yuanrong client use."""
+    global datasystem, YUANRONG_DATASYSTEM_IMPORTED
+    if datasystem is None:
+        try:
+            from yr import datasystem as yr_datasystem
+        except ImportError as exc:
+            YUANRONG_DATASYSTEM_IMPORTED = False
+            raise ImportError("YuanRong DataSystem not installed.") from exc
+        datasystem = yr_datasystem
+        YUANRONG_DATASYSTEM_IMPORTED = True
+    return datasystem
 
 
 class StorageStrategy(ABC):
@@ -98,7 +120,7 @@ class NPUTensorKVClientAdapter(StorageStrategy):
         self.device_id = torch.npu.current_device()
         torch.npu.set_device(self.device_id)
 
-        self._ds_client = datasystem.DsTensorClient(host, port, self.device_id)
+        self._ds_client = _get_datasystem().DsTensorClient(host, port, self.device_id)
         self._ds_client.init()
         logger.info("YuanrongStorageClient: Create DsTensorClient to connect with yuanrong-datasystem backend!")
 
@@ -219,7 +241,7 @@ class GeneralKVClientAdapter(StorageStrategy):
             )
         logger.info(f"Using auto-detected host: {host}")
 
-        self._ds_client = datasystem.KVClient(host, port)
+        self._ds_client = _get_datasystem().KVClient(host, port)
         self._ds_client.init()
         logger.info("YuanrongStorageClient: Create KVClient to connect with yuanrong-datasystem backend!")
 
