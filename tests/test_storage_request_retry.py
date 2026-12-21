@@ -350,6 +350,18 @@ def test_log_heavy_operation_thresholds(caplog, elapsed, payload_bytes, should_l
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("wire_bytes, level", [(64, logging.WARNING), (512 * 2**20, logging.ERROR)])
+async def test_successful_requests_skip_diagnostics_when_not_logged(caplog, wire_bytes, level):
+    transfer = MagicMock(request=AsyncMock(return_value=PayloadReply(wire_bytes=wire_bytes)))
+    manager = _manager(transfer=transfer)
+    with caplog.at_level(level, logger=common.logger.name), patch.object(manager, "_describe_storage_unit") as describe:
+        await manager._request_payload("unit_a", Operation.PUT, {"global_indexes": [0]}, data={"value": [1]})
+        await manager._request_payload("unit_a", Operation.GET, {"global_indexes": [0], "fields": ["value"]})
+
+    describe.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_request_payload_logs_heavy_put_and_get_on_client(caplog):
     large_bytes = 512 * 2**20
     transfer = MagicMock(
@@ -368,7 +380,7 @@ async def test_request_payload_logs_heavy_put_and_get_on_client(caplog):
         await manager.put_data(data, metadata)
         await manager.get_data(metadata)
 
-    messages = [r.message for r in caplog.records]
+    messages = [r.message for r in caplog.records if "samples=1 fields=['input_ids']" in r.message]
     assert any("heavy put to unit_a at 10.0.0.7:5555" in m and "serialized_mb=512.0" in m for m in messages)
     assert any("heavy get from unit_a at 10.0.0.7:5555" in m and "serialized_mb=512.0" in m for m in messages)
 

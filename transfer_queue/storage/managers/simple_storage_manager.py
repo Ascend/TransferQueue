@@ -98,6 +98,11 @@ class StorageUnitTimeout(RuntimeError):
     """
 
 
+def _request_context(params: dict[str, Any], data: dict[str, Any] | None) -> str:
+    fields = list(data) if data is not None else list(params.get("fields", ()))
+    return f"samples={len(params['global_indexes'])} fields={fields}"
+
+
 def _describe_unit_state(body: dict[str, Any]) -> str:
     """Summarize a successful probe: the unit is serving again, plus its own counters.
 
@@ -325,8 +330,7 @@ class AsyncSimpleStorageManager(StorageManager):
         """Return ``ip:port`` (plus optional transport peer details) for diagnostics.
 
         The unit id is a random uuid4 fragment that carries no location, so a bare id in an
-        error message cannot be traced back to a node. Never raises: it is only ever called
-        while reporting another failure, and must not mask it.
+        error message cannot be traced back to a node. Diagnostics must not mask a failure.
         """
         info = self.storage_unit_infos.get(storage_unit_id)
         if info is None:
@@ -617,6 +621,10 @@ class AsyncSimpleStorageManager(StorageManager):
             )
         return field_schema
 
+    def _describe_payload_request(self, target: str, header: RequestHeader, data: dict[str, Any] | None) -> str:
+        direction = "from" if header.operation == Operation.GET else "to"
+        return f"{direction} {target} at {self._describe_storage_unit(target)} {_request_context(header.params, data)}"
+
     async def _request_payload(
         self,
         target: str,
@@ -628,9 +636,6 @@ class AsyncSimpleStorageManager(StorageManager):
     ) -> PayloadReply:
         """Send one payload request to ``target``, retrying transient transport errors up to ``max_attempts``."""
         op_name = operation.value.lower()
-        endpoint = self._describe_storage_unit(target)
-        fields = list(data) if data is not None else list(params.get("fields", ()))
-        request_context = f"samples={len(params['global_indexes'])} fields={fields}"
         header = RequestHeader(operation, params)
         # Floored at one: a nonpositive count would skip the request and report success, which for
         # put would publish metadata for data that was never sent.
@@ -643,9 +648,12 @@ class AsyncSimpleStorageManager(StorageManager):
                 reply = await self.payload_transfer.request(peer, header, send=data)
                 break
             except StorageRejected as exc:
+                endpoint = self._describe_storage_unit(target)
                 error_type = StorageKeyNotFoundError if operation == Operation.GET and exc.missing_key else RuntimeError
                 raise error_type(f"Failed to {op_name} data on storage unit {target} ({endpoint}): {exc}") from exc
             except TransferError as exc:
+                endpoint = self._describe_storage_unit(target)
+                request_context = _request_context(params, data)
                 request_error: RuntimeError
                 if isinstance(exc, TransferTimeout):
                     size = f"; serialized_mb={exc.wire_bytes / 2**20:.1f}" if operation != Operation.GET else ""
@@ -676,17 +684,20 @@ class AsyncSimpleStorageManager(StorageManager):
                     )
                 raise request_error from exc
             except Exception as exc:
+                endpoint = self._describe_storage_unit(target)
                 raise RuntimeError(
                     f"Failed to {op_name} data on storage unit {target} ({endpoint}): {type(exc).__name__}: {exc}"
                 ) from exc
 
-        direction = "from" if operation == Operation.GET else "to"
         log_heavy_operation(
             self.storage_manager_id,
             op_name,
             time.perf_counter() - started,
             reply.wire_bytes,
-            f"{direction} {target} at {endpoint} {request_context}",
+            self._describe_payload_request,
+            target,
+            header,
+            data,
         )
         return reply
 
