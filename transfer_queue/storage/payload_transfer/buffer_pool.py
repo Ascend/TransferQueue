@@ -21,9 +21,9 @@ allocates and registers one ``mmap`` arena upfront and leases equal-sized slots 
 Because timed-out or cancelled RDMA operations may still access memory in hardware:
 - Use ``with lease:`` so normal completion and pre-DMA errors return the slot to the pool.
 - If an in-flight RDMA operation times out or is cancelled and hardware completion cannot be
-  confirmed, call ``lease.poison()`` in the ``except`` block to permanently isolate that slot;
-  once poisoned slots exceed ``max_poisoned_slots``, the pool trips ``BufferPoolPoisonedError``.
-- ``close()`` unregisters and unmaps the arena only when all slots are idle and none were poisoned,
+  confirmed, call ``lease.isolate()`` in the ``except`` block to permanently isolate that slot;
+  once isolated slots exceed ``max_isolated_slots``, the pool trips ``BufferPoolIsolatedError``.
+- ``close()`` unregisters and unmaps the arena only when all slots are idle and none were isolated,
   keeping it mapped until process exit otherwise so in-flight DMA cannot fault.
 
 See ``docs/storage_backends/simple_storage/registered_buffer_pool.md`` for usage patterns and lifecycle rules.
@@ -51,7 +51,7 @@ logger = get_logger(__name__)
 
 _SLOT_ALIGN = 4096
 _THP_ALIGN = 2 * 1024 * 1024
-_WAIT_POISONED = -1
+_WAIT_ISOLATED = -1
 
 # Linux-only mbind(MPOL_PREFERRED) syscall numbers (strictly guarded by sys.platform == "linux").
 _MPOL_PREFERRED = 1
@@ -65,7 +65,7 @@ _MBIND_INITIALIZED = False
 _MBIND_SYSCALL_FN: Any = None
 _MBIND_EPERM_WARNED = False
 
-# Arenas with active/poisoned slots, failed deregistration, or escaped views stay pinned until
+# Arenas with active/isolated slots, failed deregistration, or escaped views stay pinned until
 # process exit so dirty shutdown never crashes with C++ RDMA teardown or munmap faults.
 _RETAINED_ARENAS_LOCK = threading.Lock()
 _RETAINED_ARENAS: list[tuple[mmap.mmap, memoryview | None, Any]] = []
@@ -153,8 +153,8 @@ class BufferPoolClosedError(RuntimeError):
     """Operation attempted against a closed buffer pool."""
 
 
-class BufferPoolPoisonedError(RuntimeError):
-    """Buffer pool disabled because poisoned DMA slots exceeded ``max_poisoned_slots``."""
+class BufferPoolIsolatedError(RuntimeError):
+    """Buffer pool disabled because isolated DMA slots exceeded ``max_isolated_slots``."""
 
 
 class _AsyncSlotWaiter:
@@ -181,7 +181,7 @@ class BufferLease:
     """Exclusive lease over one fixed-size registered staging slot.
 
     Use ``with lease:`` so normal completion and pre-DMA failures return the slot automatically;
-    call ``lease.poison()`` when an unconfirmed RDMA failure contaminates the slot.
+    call ``lease.isolate()`` when an unconfirmed RDMA failure may still touch the slot.
     """
 
     __slots__ = (
@@ -191,7 +191,7 @@ class BufferLease:
         "_ptr",
         "_lock",
         "_released",
-        "_poisoned",
+        "_isolated",
         "_active_views",
     )
 
@@ -208,7 +208,7 @@ class BufferLease:
         self._ptr = ptr
         self._lock = threading.Lock()
         self._released = False
-        self._poisoned = False
+        self._isolated = False
         self._active_views = 0
 
     @property
@@ -227,24 +227,24 @@ class BufferLease:
         return self._released
 
     @property
-    def poisoned(self) -> bool:
-        """Whether this lease was permanently poisoned (isolated from reuse)."""
-        return self._poisoned
+    def isolated(self) -> bool:
+        """Whether this lease was permanently isolated from reuse."""
+        return self._isolated
 
     def __enter__(self) -> BufferLease:
         """Return this lease for use in a ``with`` block."""
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        """Release the lease on block exit unless it was already released or poisoned."""
+        """Release the lease on block exit unless it was already released or isolated."""
         self.release()
 
     @contextmanager
     def view(self) -> Iterator[memoryview]:
         """Yield a writable ``memoryview`` of length ``self.size`` over this slot."""
         with self._lock:
-            if self._released or self._poisoned:
-                raise RuntimeError("Cannot access view() of a released or poisoned BufferLease")
+            if self._released or self._isolated:
+                raise RuntimeError("Cannot access view() of a released or isolated BufferLease")
             mv = self._pool._slice_view(self._offset, self._size)
             self._active_views += 1
         try:
@@ -255,16 +255,16 @@ class BufferLease:
                 self._active_views -= 1
 
     def release(self) -> None:
-        """Return this slot to the pool (no-op if already released or poisoned)."""
+        """Return this slot to the pool (no-op if already released or isolated)."""
         with self._lock:
-            if self._released or self._poisoned:
+            if self._released or self._isolated:
                 return
             if self._active_views > 0:
                 raise RuntimeError("Cannot release BufferLease while view() is active")
             self._released = True
         self._pool._release_offset(self._offset)
 
-    def poison(self) -> None:
+    def isolate(self) -> None:
         """Permanently isolate this slot without returning it to the free queue (idempotent).
 
         Call when an RDMA operation timed out or was cancelled and hardware DMA may still access
@@ -272,11 +272,11 @@ class BufferLease:
         """
         with self._lock:
             if self._released:
-                raise RuntimeError("Cannot poison a BufferLease that has already been released")
-            if self._poisoned:
+                raise RuntimeError("Cannot isolate a BufferLease that has already been released")
+            if self._isolated:
                 return
-            self._poisoned = True
-        self._pool._poison_offset(self._offset)
+            self._isolated = True
+        self._pool._isolate_offset(self._offset)
 
 
 class RegisteredBufferPool:
@@ -290,7 +290,7 @@ class RegisteredBufferPool:
         register_fn: Callable[[int, int], None] | None = None,
         unregister_fn: Callable[[int], None] | None = None,
         numa_node: int | None = None,
-        max_poisoned_slots: int | None = None,
+        max_isolated_slots: int | None = None,
     ) -> None:
         if capacity_bytes <= 0:
             raise ValueError(f"capacity_bytes must be > 0, got {capacity_bytes}")
@@ -303,8 +303,8 @@ class RegisteredBufferPool:
         num_slots = max(1, capacity_bytes // slot_stride)
         arena_bytes = num_slots * slot_stride
 
-        if max_poisoned_slots is not None and (max_poisoned_slots < 0 or max_poisoned_slots > num_slots):
-            raise ValueError(f"max_poisoned_slots must be in [0, {num_slots}], got {max_poisoned_slots}")
+        if max_isolated_slots is not None and (max_isolated_slots < 0 or max_isolated_slots > num_slots):
+            raise ValueError(f"max_isolated_slots must be in [0, {num_slots}], got {max_isolated_slots}")
 
         # Align arenas >= 2 MiB to a 2 MiB THP boundary; untouched virtual slack pages use no RAM.
         map_align = _THP_ALIGN if arena_bytes >= _THP_ALIGN else _SLOT_ALIGN
@@ -316,7 +316,7 @@ class RegisteredBufferPool:
         self._num_slots = num_slots
         self._capacity = arena_bytes
         self._unregister_fn = unregister_fn
-        self._max_poisoned_slots = max_poisoned_slots
+        self._max_isolated_slots = max_isolated_slots
 
         self._mm: mmap.mmap | None = mmap.mmap(-1, mmap_bytes)
         self._base_view: memoryview | None = None
@@ -347,8 +347,8 @@ class RegisteredBufferPool:
         self._async_waiters: collections.deque[_AsyncSlotWaiter] = collections.deque()
         self._in_transit_waiters: set[_AsyncSlotWaiter] = set()
         self._active_slots = 0
-        self._poisoned_slots = 0
-        self._poisoned = False
+        self._isolated_slots = 0
+        self._isolated = False
         self._closed = False
         self._unmapped = False
         self._pinned_until_exit = False
@@ -370,7 +370,7 @@ class RegisteredBufferPool:
 
     @property
     def num_slots(self) -> int:
-        """Return total fixed slots allocated in this pool (``free + active + poisoned``)."""
+        """Return total fixed slots allocated in this pool (``free + active + isolated``)."""
         return self._num_slots
 
     @property
@@ -386,32 +386,32 @@ class RegisteredBufferPool:
             return self._active_slots
 
     @property
-    def poisoned_slots(self) -> int:
-        """Return the number of slots permanently isolated via ``BufferLease.poison()``."""
+    def isolated_slots(self) -> int:
+        """Return the number of slots permanently isolated via ``BufferLease.isolate()``."""
         with self._cond:
-            return self._poisoned_slots
+            return self._isolated_slots
 
     @property
-    def poisoned(self) -> bool:
-        """Whether ``poisoned_slots`` tripped ``max_poisoned_slots`` and disabled this pool."""
-        return self._poisoned
+    def isolated(self) -> bool:
+        """Whether ``isolated_slots`` tripped ``max_isolated_slots`` and disabled this pool."""
+        return self._isolated
 
     @property
     def closed(self) -> bool:
         """Whether ``close()`` has been invoked on this pool."""
         return self._closed
 
-    def _poisoned_error_locked(self) -> BufferPoolPoisonedError:
-        return BufferPoolPoisonedError(
-            f"RegisteredBufferPool poisoned: {self._poisoned_slots}/{self._num_slots} slot(s) poisoned "
-            f"(max_poisoned_slots={self._max_poisoned_slots})"
+    def _isolated_error_locked(self) -> BufferPoolIsolatedError:
+        return BufferPoolIsolatedError(
+            f"RegisteredBufferPool isolated: {self._isolated_slots}/{self._num_slots} slot(s) isolated "
+            f"(max_isolated_slots={self._max_isolated_slots})"
         )
 
     def _check_open_locked(self) -> None:
         if self._closed:
             raise BufferPoolClosedError("RegisteredBufferPool is closed")
-        if self._poisoned:
-            raise self._poisoned_error_locked()
+        if self._isolated:
+            raise self._isolated_error_locked()
 
     def _slice_view(self, offset: int, size: int) -> memoryview:
         base_view = self._base_view
@@ -426,8 +426,8 @@ class RegisteredBufferPool:
     def try_acquire(self) -> BufferLease | None:
         """Acquire one free slot without blocking, returning ``None`` if healthy but full.
 
-        Raises ``BufferPoolClosedError`` when closed or ``BufferPoolPoisonedError``
-        when the poisoned-slot limit has tripped.
+        Raises ``BufferPoolClosedError`` when closed or ``BufferPoolIsolatedError``
+        when the isolated-slot limit has tripped.
         """
         with self._cond:
             self._check_open_locked()
@@ -452,7 +452,7 @@ class RegisteredBufferPool:
                     if rem <= 0:
                         raise TimeoutError(
                             f"Timed out waiting for a {self._slot_bytes} B staging slot "
-                            f"({self._active_slots}/{self._num_slots} active, {self._poisoned_slots} poisoned)"
+                            f"({self._active_slots}/{self._num_slots} active, {self._isolated_slots} isolated)"
                         )
                     self._cond.wait(timeout=rem)
                 else:
@@ -470,7 +470,7 @@ class RegisteredBufferPool:
             if timeout is not None and timeout <= 0:
                 raise TimeoutError(
                     f"No free {self._slot_bytes} B staging slot "
-                    f"({self._active_slots}/{self._num_slots} active, {self._poisoned_slots} poisoned)"
+                    f"({self._active_slots}/{self._num_slots} active, {self._isolated_slots} isolated)"
                 )
             fut: asyncio.Future[int | None] = loop.create_future()
             waiter = _AsyncSlotWaiter(loop, fut)
@@ -485,7 +485,7 @@ class RegisteredBufferPool:
                 if waiter.slot_offset is not None:
                     claimed = waiter.slot_offset
                     waiter.slot_offset = None
-                    if isinstance(exc, asyncio.TimeoutError) and not self._closed and not self._poisoned:
+                    if isinstance(exc, asyncio.TimeoutError) and not self._closed and not self._isolated:
                         return self._make_lease(claimed)
                     returned = claimed
                 else:
@@ -494,13 +494,13 @@ class RegisteredBufferPool:
                     except ValueError:
                         pass
                 active_now = self._active_slots
-                poisoned_now = self._poisoned_slots
+                isolated_now = self._isolated_slots
             if returned is not None:
                 self._release_offset(returned)
             if isinstance(exc, asyncio.TimeoutError):
                 raise TimeoutError(
                     f"Timed out waiting for a {self._slot_bytes} B staging slot "
-                    f"({active_now}/{self._num_slots} active, {poisoned_now} poisoned)"
+                    f"({active_now}/{self._num_slots} active, {isolated_now} isolated)"
                 ) from exc
             raise
 
@@ -509,26 +509,26 @@ class RegisteredBufferPool:
             claimed_offset = waiter.slot_offset
             waiter.slot_offset = None
             closed_now = self._closed
-            poisoned_err = self._poisoned_error_locked() if self._poisoned else None
+            isolated_err = self._isolated_error_locked() if self._isolated else None
 
         if (
             closed_now
-            or poisoned_err is not None
+            or isolated_err is not None
             or granted is None
-            or granted == _WAIT_POISONED
+            or granted == _WAIT_ISOLATED
             or claimed_offset is None
         ):
             if claimed_offset is not None:
                 self._release_offset(claimed_offset)
-            if poisoned_err is not None and not closed_now:
-                raise poisoned_err
-            if granted == _WAIT_POISONED and not closed_now:
-                raise BufferPoolPoisonedError("RegisteredBufferPool poisoned")
+            if isolated_err is not None and not closed_now:
+                raise isolated_err
+            if granted == _WAIT_ISOLATED and not closed_now:
+                raise BufferPoolIsolatedError("RegisteredBufferPool isolated")
             raise BufferPoolClosedError("RegisteredBufferPool is closed")
         return self._make_lease(claimed_offset)
 
     def _handoff_or_free_locked(self, offset: int) -> _AsyncSlotWaiter | None:
-        if not self._closed and not self._poisoned:
+        if not self._closed and not self._isolated:
             while self._async_waiters:
                 nxt = self._async_waiters.popleft()
                 if nxt.loop.is_closed():
@@ -564,23 +564,23 @@ class RegisteredBufferPool:
                 self._pinned_until_exit = True
                 _RETAINED_ARENAS.append((mm, view, self._unregister_fn))
 
-    def _poison_offset(self, offset: int) -> None:
+    def _isolate_offset(self, offset: int) -> None:
         tripped = False
         waiters: list[_AsyncSlotWaiter] = []
-        poisoned_now = 0
+        isolated_now = 0
         pin_mm: mmap.mmap | None = None
         pin_view: memoryview | None = None
         with self._cond:
             self._active_slots -= 1
-            self._poisoned_slots += 1
-            poisoned_now = self._poisoned_slots
-            if poisoned_now == 1:
+            self._isolated_slots += 1
+            isolated_now = self._isolated_slots
+            if isolated_now == 1:
                 pin_mm, pin_view = self._mm, self._base_view
-            exceeded = self._poisoned_slots >= self._num_slots or (
-                self._max_poisoned_slots is not None and self._poisoned_slots > self._max_poisoned_slots
+            exceeded = self._isolated_slots >= self._num_slots or (
+                self._max_isolated_slots is not None and self._isolated_slots > self._max_isolated_slots
             )
-            if exceeded and not self._poisoned:
-                self._poisoned = True
+            if exceeded and not self._isolated:
+                self._isolated = True
                 tripped = True
                 waiters = self._reclaim_waiters_locked()
                 self._cond.notify_all()
@@ -589,21 +589,21 @@ class RegisteredBufferPool:
         slot_ptr = self._base_ptr + offset
         if tripped:
             logger.error(
-                "RegisteredBufferPool poisoned: isolated slot at 0x%x (%d/%d slot(s) poisoned, "
-                "max_poisoned_slots=%s); rejecting further acquires.",
+                "RegisteredBufferPool isolated: isolated slot at 0x%x (%d/%d slot(s) isolated, "
+                "max_isolated_slots=%s); rejecting further acquires.",
                 slot_ptr,
-                poisoned_now,
+                isolated_now,
                 self._num_slots,
-                self._max_poisoned_slots,
+                self._max_isolated_slots,
             )
-            self._wake_waiters(waiters, _WAIT_POISONED)
+            self._wake_waiters(waiters, _WAIT_ISOLATED)
         else:
             logger.warning(
-                "RegisteredBufferPool isolated poisoned slot at 0x%x (%d/%d slot(s) poisoned, max_poisoned_slots=%s).",
+                "RegisteredBufferPool isolated slot at 0x%x (%d/%d slot(s) isolated, max_isolated_slots=%s).",
                 slot_ptr,
-                poisoned_now,
+                isolated_now,
                 self._num_slots,
-                self._max_poisoned_slots,
+                self._max_isolated_slots,
             )
 
     def _reclaim_waiters_locked(self) -> list[_AsyncSlotWaiter]:
@@ -628,7 +628,7 @@ class RegisteredBufferPool:
                 pass
 
     def close(self) -> bool:
-        """Close the pool, unregistering and unmapping only when zero active or poisoned slots remain."""
+        """Close the pool, unregistering and unmapping only when zero active or isolated slots remain."""
         with self._cond:
             self._closed = True
             waiters = self._reclaim_waiters_locked()
@@ -640,8 +640,8 @@ class RegisteredBufferPool:
                 if self._mm is None:
                     return self._unmapped
                 remaining_active = self._active_slots
-                remaining_poisoned = self._poisoned_slots
-                if remaining_active > 0 or remaining_poisoned > 0:
+                remaining_isolated = self._isolated_slots
+                if remaining_active > 0 or remaining_isolated > 0:
                     mm, view = self._mm, self._base_view
                     self._mm = None
                     self._unmapped = False
@@ -649,18 +649,18 @@ class RegisteredBufferPool:
                     mm = None
                     view = None
 
-            if remaining_active > 0 or remaining_poisoned > 0:
+            if remaining_active > 0 or remaining_isolated > 0:
                 logger.warning(
-                    "Closing RegisteredBufferPool with %d active and %d poisoned slot(s) (%d B); "
+                    "Closing RegisteredBufferPool with %d active and %d isolated slot(s) (%d B); "
                     "pinning registered arena in process memory until exit to protect in-flight DMA.",
                     remaining_active,
-                    remaining_poisoned,
-                    (remaining_active + remaining_poisoned) * self._slot_stride,
+                    remaining_isolated,
+                    (remaining_active + remaining_isolated) * self._slot_stride,
                 )
                 self._pin_arena_until_exit(mm, view)
                 return False
 
-            # _closed is True and both active and poisoned counts are 0, so no leases can exist anymore.
+            # _closed is True and both active and isolated counts are 0, so no leases can exist anymore.
             if self._unregister_fn is not None:
                 try:
                     self._unregister_fn(self._base_ptr)

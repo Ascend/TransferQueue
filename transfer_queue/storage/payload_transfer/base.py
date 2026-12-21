@@ -22,6 +22,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
+from transfer_queue.utils.affinity_utils import (
+    LocalAffinityPlan,
+    plan_storage_unit_affinity,
+    resolve_affinity_enabled,
+)
 from transfer_queue.utils.enum_utils import ExplicitEnum
 
 
@@ -164,9 +169,18 @@ class PayloadTransfer(ABC):
     # ==================== Optional Hooks (Discovery / Affinity / Diagnostics) ====================
 
     @classmethod
-    def uses_rdma(cls, config: Mapping[str, Any] | None) -> tuple[bool, str | None]:
-        """Return ``(uses_rdma, device_filter)`` for StorageUnit NUMA/NIC affinity planning."""
-        return False, None
+    def plan_server_affinity(cls, config: Mapping[str, Any] | None) -> LocalAffinityPlan | None:
+        """Plan StorageUnit NUMA CPU (and optional RDMA NIC) affinity before backend threads start."""
+        if not isinstance(config, Mapping):
+            return None
+        if not resolve_affinity_enabled(config.get("affinity"), is_rdma_backend=False):
+            return None
+        run_id = config.get("_run_id")
+        return plan_storage_unit_affinity(
+            local_rank=int(config.get("_local_rank", 0)),
+            local_world_size=int(config.get("_local_world_size", 1)),
+            run_id=str(run_id) if run_id else None,
+        )
 
     @classmethod
     def from_server_config(
@@ -248,13 +262,13 @@ class PayloadTransferFactory:
         return backend_cls
 
     @classmethod
-    def resolve_rdma_affinity(cls, config: Mapping[str, Any] | None) -> tuple[bool, str | None]:
-        """Query the configured backend for ``(uses_rdma, device_filter)`` without hardcoding backend names."""
+    def plan_server_affinity(cls, config: Mapping[str, Any] | None) -> LocalAffinityPlan | None:
+        """Plan StorageUnit affinity using the configured backend without hardcoding backend names."""
         backend = cls._configured_backend(config) or "zmq"
         backend_cls = cls._registry.get(backend)
         if backend_cls is None:
-            return False, None
-        return backend_cls.uses_rdma(config)
+            return PayloadTransfer.plan_server_affinity(config)
+        return backend_cls.plan_server_affinity(config)
 
     @classmethod
     def create_server(

@@ -13,15 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Linux NUMA CPU affinity and RDMA NIC discovery utilities for SimpleStorage."""
+"""Linux NUMA CPU and RDMA NIC affinity planning utilities for SimpleStorageUnit."""
 
 from __future__ import annotations
 
 import hashlib
 import os
 import re
-import socket
-import struct
 import sys
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -30,22 +28,14 @@ from pathlib import Path
 from typing import Any
 
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.rdma_utils import RdmaDeviceInfo, discover_rdma_devices
 
 logger = get_logger(__name__)
-
-_SIOCGIFADDR = 0x8915
-_RATE_PATTERN = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*Gb/sec", re.IGNORECASE)
 _NATURAL_PART_PATTERN = re.compile(r"(\d+)")
 
 
-@dataclass(frozen=True)
-class RdmaDeviceInfo:
-    """Discovered active RDMA device and its NUMA and link attributes."""
-
-    name: str
-    numa_node: int
-    rate_gbps: float = 0.0
-    netdev: str | None = None
+def _natural_sort_key(text: str) -> tuple[Any, ...]:
+    return tuple(int(part) if part.isdigit() else part for part in _NATURAL_PART_PATTERN.split(text))
 
 
 @dataclass(frozen=True)
@@ -57,64 +47,10 @@ class LocalAffinityPlan:
     nic_devices: tuple[str, ...] = ()
 
 
-def _natural_sort_key(text: str) -> tuple[Any, ...]:
-    parts = _NATURAL_PART_PATTERN.split(text)
-    return tuple(int(part) if part.isdigit() else part for part in parts)
-
-
-def _read_text(path: Path) -> str | None:
-    try:
-        return path.read_text(encoding="utf-8").strip()
-    except OSError:
-        return None
-
-
-def _strip_optional_port(name: str) -> str:
-    """Strip an optional UCX/ibverbs ``:port`` suffix such as ``'mlx5_0:1'`` -> ``'mlx5_0'``."""
-    base, sep, port = name.rpartition(":")
-    if sep and base and port.isdigit():
-        return base.strip()
-    return name
-
-
-def _split_device_names(
-    devices: Sequence[str] | str | None,
-    *,
-    env_fallback: bool = False,
-) -> list[str] | None:
-    raw_items: list[str]
-    if devices is None:
-        if not env_fallback:
-            return None
-        env_val = os.environ.get("TQ_RDMA_DEVICES", "").strip()
-        if not env_val:
-            return None
-        raw_items = env_val.split(",")
-    elif isinstance(devices, str):
-        raw_items = devices.split(",")
-    else:
-        raw_items = [str(item) for item in devices]
-
-    seen: set[str] = set()
-    result: list[str] = []
-    for raw in raw_items:
-        token = _strip_optional_port(raw.strip())
-        if token and token not in seen:
-            seen.add(token)
-            result.append(token)
-    return result or None
-
-
-def normalize_device_filter(devices: Sequence[str] | str | None) -> str | None:
-    """Normalize an RDMA device whitelist into a comma-separated string (stripping ``:port`` suffixes)."""
-    items = _split_device_names(devices, env_fallback=False)
-    return ",".join(items) if items else None
-
-
 def parse_cpu_list(spec: str) -> frozenset[int]:
-    """Parse a Linux cpulist string such as ``'0-3,8,10-11'`` into CPU IDs."""
+    """Parse a Linux sysfs CPU list specification such as ``'0-3,8,10-11'``."""
     cpus: set[int] = set()
-    for part in spec.strip().split(","):
+    for part in spec.split(","):
         token = part.strip()
         if not token:
             continue
@@ -122,7 +58,7 @@ def parse_cpu_list(spec: str) -> frozenset[int]:
             start_s, end_s = token.split("-", 1)
             start, end = int(start_s), int(end_s)
             if end < start:
-                raise ValueError(f"Invalid CPU range in cpulist: {token!r}")
+                raise ValueError(f"Invalid CPU range {token!r} in {spec!r}")
             cpus.update(range(start, end + 1))
         else:
             cpus.add(int(token))
@@ -130,27 +66,31 @@ def parse_cpu_list(spec: str) -> frozenset[int]:
 
 
 def get_process_cpu_affinity() -> frozenset[int]:
-    """Return the CPU IDs currently allowed for the calling thread."""
-    if sys.platform == "linux" and hasattr(os, "sched_getaffinity"):
+    """Return the CPU IDs currently permitted for this process."""
+    if hasattr(os, "sched_getaffinity"):
         try:
-            return frozenset(os.sched_getaffinity(0))
+            cpus = os.sched_getaffinity(0)
+            if cpus:
+                return frozenset(cpus)
         except OSError:
             pass
-    count = os.cpu_count() or 1
-    return frozenset(range(count))
+    return frozenset(range(os.cpu_count() or 1))
 
 
 def discover_numa_cpus(sys_node_root: Path = Path("/sys/devices/system/node")) -> dict[int, frozenset[int]]:
-    """Discover ``{numa_node_id: cpu_set}`` from Linux sysfs."""
+    """Map each NUMA node ID with CPUs to its CPU set via Linux sysfs."""
     numa_map: dict[int, frozenset[int]] = {}
     if sys_node_root.is_dir():
-        for entry in sys_node_root.iterdir():
+        for entry in sorted(sys_node_root.iterdir(), key=lambda p: p.name):
             if not entry.name.startswith("node"):
                 continue
             suffix = entry.name[4:]
             if not suffix.isdigit():
                 continue
-            cpulist = _read_text(entry / "cpulist")
+            try:
+                cpulist = (entry / "cpulist").read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
             if not cpulist:
                 # Skip CPU-less memory nodes (e.g. CXL or HBM-only NUMA domains).
                 continue
@@ -163,169 +103,6 @@ def discover_numa_cpus(sys_node_root: Path = Path("/sys/devices/system/node")) -
     if not numa_map:
         return {0: get_process_cpu_affinity()}
     return dict(sorted(numa_map.items()))
-
-
-def _read_device_numa(device_dir: Path) -> int | None:
-    raw = _read_text(device_dir / "numa_node")
-    if raw is None:
-        return None
-    try:
-        numa = int(raw)
-    except ValueError:
-        return None
-    # Virtualized or single-NUMA Linux kernels report -1; normalize to NUMA 0.
-    return numa if numa >= 0 else 0
-
-
-def _inspect_roce_netdev(device_dir: Path) -> tuple[str | None, bool]:
-    """Return ``(netdev_name, is_up)`` for an RDMA device's associated netdev, if any."""
-    net_dir = device_dir / "net"
-    if not net_dir.is_dir():
-        return None, False
-    netdevs = sorted(net_dir.iterdir(), key=lambda p: _natural_sort_key(p.name))
-    if not netdevs:
-        return None, False
-    for nd in netdevs:
-        operstate = (_read_text(nd / "operstate") or "").lower()
-        carrier = _read_text(nd / "carrier")
-        if operstate == "up" or carrier == "1":
-            return nd.name, True
-    return netdevs[0].name, False
-
-
-def get_netdev_ipv4(netdev: str) -> str | None:
-    """Return the IPv4 address bound to Linux interface ``netdev``, or ``None`` if unavailable."""
-    if sys.platform != "linux" or not netdev:
-        return None
-    import fcntl
-
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
-            ifreq = struct.pack("256s", netdev.encode("utf-8")[:15])
-            res = fcntl.ioctl(sock.fileno(), _SIOCGIFADDR, ifreq)
-            return socket.inet_ntoa(res[20:24])
-    except OSError:
-        return None
-
-
-def get_rdma_device_ipv4(
-    device_name: str | Sequence[str] | None,
-    *,
-    sys_ib_root: Path = Path("/sys/class/infiniband"),
-) -> str | None:
-    """Resolve an active IPv4 address for the RoCE/IPoIB netdev backing ``device_name`` on Linux."""
-    if sys.platform != "linux":
-        return None
-    names = _split_device_names(device_name, env_fallback=False)
-    if not names:
-        return None
-    for name in names:
-        netdev, is_up = _inspect_roce_netdev(sys_ib_root / name / "device")
-        if netdev and is_up:
-            ip = get_netdev_ipv4(netdev)
-            if ip:
-                return ip
-    return None
-
-
-def discover_rdma_devices(
-    sys_ib_root: Path = Path("/sys/class/infiniband"),
-    *,
-    allowed_devices: Sequence[str] | str | None = None,
-    require_routable: bool = True,
-) -> list[RdmaDeviceInfo]:
-    """Discover active, routable RDMA HCAs and their NUMA locality from Linux sysfs.
-
-    Accepts optional ``allowed_devices`` (falling back to ``TQ_RDMA_DEVICES``) and strips
-    optional UCX-style ``:port`` suffixes (for example ``'mlx5_0:1'``). Filters out inactive
-    ports, down RoCE netdevs (when ``require_routable=True``), and slower management NICs when
-    high-speed fabric HCAs (>= 100 Gb/s) are present without an explicit whitelist.
-    """
-    explicit_allow = _split_device_names(allowed_devices, env_fallback=True)
-    allow_set = set(explicit_allow) if explicit_allow is not None else None
-
-    if not sys_ib_root.is_dir():
-        if explicit_allow is not None:
-            logger.warning(
-                "Configured RDMA device filter %r matched no devices (%s does not exist).",
-                ",".join(explicit_allow),
-                sys_ib_root,
-            )
-        return []
-
-    discovered: list[RdmaDeviceInfo] = []
-    for dev_dir in sorted(sys_ib_root.iterdir(), key=lambda p: _natural_sort_key(p.name)):
-        name = dev_dir.name
-        if allow_set is not None and name not in allow_set:
-            continue
-        ports_dir = dev_dir / "ports"
-        if not ports_dir.is_dir():
-            continue
-
-        active_rate = -1.0
-        has_active_port = False
-        has_ib_port = False
-        has_eth_port = False
-
-        for port_dir in sorted(ports_dir.iterdir(), key=lambda p: _natural_sort_key(p.name)):
-            state = (_read_text(port_dir / "state") or "").upper()
-            if "ACTIVE" not in state:
-                continue
-            phys_state = _read_text(port_dir / "phys_state")
-            if phys_state is not None and "LINKUP" not in phys_state.upper():
-                continue
-
-            has_active_port = True
-            link_layer = (_read_text(port_dir / "link_layer") or "").lower()
-            if "infiniband" in link_layer:
-                has_ib_port = True
-            elif "ethernet" in link_layer:
-                has_eth_port = True
-
-            rate_text = _read_text(port_dir / "rate") or ""
-            match = _RATE_PATTERN.search(rate_text)
-            if match:
-                active_rate = max(active_rate, float(match.group(1)))
-
-        if not has_active_port:
-            continue
-
-        device_link = dev_dir / "device"
-        netdev_name, netdev_up = _inspect_roce_netdev(device_link)
-        if require_routable and has_eth_port and not has_ib_port and netdev_name is not None and not netdev_up:
-            continue
-
-        numa_raw = _read_device_numa(device_link)
-        numa_node = 0 if numa_raw is None else numa_raw
-        discovered.append(
-            RdmaDeviceInfo(
-                name=name,
-                numa_node=numa_node,
-                rate_gbps=max(active_rate, 0.0),
-                netdev=netdev_name,
-            )
-        )
-
-    # Without an explicit whitelist, exclude low-speed management NICs (e.g. 25 Gb/s)
-    # when high-speed RDMA fabric NICs (>= 100 Gb/s) are present on the same host.
-    if allow_set is None and len(discovered) > 1:
-        known_rates = [d.rate_gbps for d in discovered if d.rate_gbps > 0.0]
-        if known_rates:
-            max_rate = max(known_rates)
-            if max_rate >= 100.0:
-                filtered = [d for d in discovered if d.rate_gbps == 0.0 or d.rate_gbps >= max_rate * 0.5]
-                if filtered:
-                    discovered = filtered
-
-    if explicit_allow is not None and not discovered:
-        logger.warning(
-            "Configured RDMA device filter %r matched no active RDMA devices under %s.",
-            ",".join(explicit_allow),
-            sys_ib_root,
-        )
-
-    discovered.sort(key=lambda d: (d.numa_node, _natural_sort_key(d.name)))
-    return discovered
 
 
 def _interleave_devices_by_numa(devices: Sequence[RdmaDeviceInfo]) -> list[tuple[int, str]]:
@@ -370,12 +147,18 @@ def plan_storage_unit_affinity(
     rdma_devices: Sequence[RdmaDeviceInfo] | None = None,
     allowed_cpus: frozenset[int] | None = None,
 ) -> LocalAffinityPlan:
-    """Assign a StorageUnit to one NUMA node, its allowed CPUs, and optionally one local RDMA NIC.
+    """Assign a StorageUnit to its NUMA node, allowed CPUs, and optional RDMA NICs.
 
     Only NUMA nodes intersecting the current CPU affinity mask are considered so container
     ``cpuset`` limits are respected. When ``include_rdma_nics=True`` (or ``rdma_devices`` is
-    provided), same-host units are interleaved across active ``(numa_node, nic)`` slots so each
-    unit aligns its memory, CPUs, and RDMA NIC on the same socket.
+    provided), NIC assignment scales with ``local_world_size``:
+
+    - ``local_world_size == 1``: expose all eligible high-speed NICs without locking the lone
+      unit to a single NUMA socket or single NIC.
+    - ``1 < local_world_size < len(nics)``: bind each unit to one NUMA node and partition that
+      node's local NICs disjointly among the units placed on it.
+    - ``local_world_size >= len(nics)``: interleave units across ``(numa_node, nic)`` slots so
+      each unit aligns its memory, CPUs, and one local RDMA NIC on the same socket.
     """
     if local_rank < 0:
         raise ValueError(f"local_rank must be non-negative, got {local_rank}")
@@ -397,19 +180,43 @@ def plan_storage_unit_affinity(
     if devices:
         local_devices = [d for d in devices if d.numa_node in accessible_numas] if accessible_numas else devices
         candidate_devices = local_devices or devices
+        by_numa: dict[int, list[str]] = defaultdict(list)
+        for dev in sorted(candidate_devices, key=lambda d: (d.numa_node, _natural_sort_key(d.name))):
+            by_numa[dev.numa_node].append(dev.name)
+
+        if local_world_size == 1:
+            all_nics = tuple(d.name for d in sorted(candidate_devices, key=lambda d: _natural_sort_key(d.name)))
+            if len(by_numa) == 1:
+                only_numa = next(iter(by_numa))
+                target_cpus = (numa_map.get(only_numa, frozenset()) & cpu_pool) or cpu_pool
+                return LocalAffinityPlan(numa_node=only_numa, cpu_set=target_cpus, nic_devices=all_nics)
+            return LocalAffinityPlan(numa_node=None, cpu_set=cpu_pool, nic_devices=all_nics)
+
         slots = _interleave_devices_by_numa(candidate_devices)
         offset = _compute_run_offset(run_id, local_world_size, len(slots))
-        target_numa, target_nic = slots[(local_rank + offset) % len(slots)]
+        if local_world_size < len(slots):
+            eff_rank = local_rank % local_world_size
+            rank_numas = [slots[(r + offset) % len(slots)][0] for r in range(local_world_size)]
+            target_numa = rank_numas[eff_rank]
+            numa_ranks = [r for r, nid in enumerate(rank_numas) if nid == target_numa]
+            rank_in_numa = numa_ranks.index(eff_rank)
+            numa_nics = by_numa[target_numa]
+            start = (rank_in_numa * len(numa_nics)) // len(numa_ranks)
+            end = ((rank_in_numa + 1) * len(numa_nics)) // len(numa_ranks)
+            assigned_nics = tuple(numa_nics[start:end])
+        else:
+            target_numa, target_nic = slots[(local_rank + offset) % len(slots)]
+            assigned_nics = (target_nic,)
+
         target_cpus = (numa_map.get(target_numa, frozenset()) & cpu_pool) or cpu_pool
-        return LocalAffinityPlan(numa_node=target_numa, cpu_set=target_cpus, nic_devices=(target_nic,))
+        return LocalAffinityPlan(numa_node=target_numa, cpu_set=target_cpus, nic_devices=assigned_nics)
 
     if not eligible_numas:
         return LocalAffinityPlan(numa_node=None, cpu_set=cpu_pool)
 
     offset = _compute_run_offset(run_id, local_world_size, len(eligible_numas))
     target_numa = eligible_numas[(local_rank + offset) % len(eligible_numas)]
-    target_cpus = numa_map[target_numa] & cpu_pool
-    return LocalAffinityPlan(numa_node=target_numa, cpu_set=target_cpus)
+    return LocalAffinityPlan(numa_node=target_numa, cpu_set=numa_map[target_numa] & cpu_pool)
 
 
 def apply_numa_affinity(plan: LocalAffinityPlan) -> bool:
@@ -422,10 +229,10 @@ def apply_numa_affinity(plan: LocalAffinityPlan) -> bool:
     if sys.platform != "linux" or not plan.cpu_set or not hasattr(os, "sched_setaffinity"):
         return False
     try:
-        os.sched_setaffinity(0, set(plan.cpu_set))
+        os.sched_setaffinity(0, plan.cpu_set)
         return True
     except OSError as exc:
-        logger.warning("Failed to apply NUMA CPU affinity (%d cores): %s", len(plan.cpu_set), exc)
+        logger.debug("Skipping NUMA CPU affinity (%s): %s", plan, exc)
         return False
 
 

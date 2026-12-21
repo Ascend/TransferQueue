@@ -72,7 +72,7 @@ All options live under `backend.SimpleStorage.payload_transfer.mooncake_te`:
 | `inline_threshold_bytes` | `65536` (64 KiB) | Payloads at or below this size are sent inline over the persistent TCP signaling channel in 1 RTT without RDMA staging. |
 | `max_isolated_windows` | `8` | Maximum replacement staging windows a StorageUnit may allocate after unconfirmed client disconnects before failing visibly. |
 
-StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`) defaults to `"auto"`: it stays disabled for ZMQ and automatically enables NUMA CPU + per-unit RDMA NIC interleaving for RDMA backends.
+StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`) defaults to `"auto"`: it stays disabled for ZMQ and automatically enables NUMA CPU + RDMA NIC affinity for RDMA backends.
 
 ## Architecture Overview
 
@@ -80,12 +80,12 @@ StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`
 - **1-in-1-out TCP signaling**: Each client serializes requests per StorageUnit over a persistent TCP connection (`PutReq` / `GetReq` -> `WindowReady` -> RDMA -> `WindowAck` -> `FinalResp`), eliminating connection multiplexing and orphan-reply routing.
 - **Single-slot streaming**: Payloads larger than `inline_threshold_bytes` stream via `serial_utils` with general zero-copy streaming for row-contiguous strided CPU tensors (`field[su::N]`) and coalesced zero-copy slabs for homogeneous CPU tensor lists. Each per-SU request uses a straightforward single-slot loop while `AsyncSimpleStorageManager` overlaps CPU staging and RDMA naturally across concurrent StorageUnits; on GET, the client still sends `WindowAck` immediately after RDMA READ so the StorageUnit stages the next chunk while the client unpacks the current slice.
 - **DMA memory safety**: Both client and server back their staging memory with `RegisteredBufferPool`.
-  - On the **StorageUnit**, every exposed chunk carries a fresh monotonic `lease_id` bound to the active TCP connection. If a client disconnects or times out past the confirmation grace window while the window is exposed, the StorageUnit permanently poisons (`lease.poison()`) that window (keeping it mapped and registered until exit) and allocates a fresh replacement window up to `max_isolated_windows`, so one crashing client never brings down the StorageUnit.
-  - On the **Client**, pre-TE timeouts cancel queued futures cleanly without tainting the endpoint; an in-flight native TE error or cancellation poisons the active slot and enters a sticky fatal state so corrupted or live-DMA buffers are never reused.
+  - On the **StorageUnit**, every exposed chunk carries a fresh monotonic `lease_id` bound to the active TCP connection. If a client disconnects or times out past the confirmation grace window while the window is exposed, the StorageUnit permanently isolates (`lease.isolate()`) that window (keeping it mapped and registered until exit) and allocates a fresh replacement window up to `max_isolated_windows`, so one crashing client never brings down the StorageUnit.
+  - On the **Client**, pre-TE timeouts cancel queued futures cleanly without tainting the endpoint; an in-flight native TE error or cancellation isolates the active slot and enters a sticky fatal state so corrupted or live-DMA buffers are never reused.
 
 ## Multi-NIC and Accelerator Affinity
 
-- **StorageUnits**: On Linux with `affinity.enabled: auto` (or `true`), same-host StorageUnits interleave across active `(numa_node, rdma_nic)` pairs within the container's `cpuset` and apply `sched_setaffinity` + `mbind(MPOL_PREFERRED)` to keep host DRAM, worker threads, staging window, and RDMA NIC on the same socket.
+- **StorageUnits**: On Linux with `affinity.enabled: auto` (or `true`), RDMA NIC assignment scales with the number of units on each host (`local_world_size`) within the container's `cpuset`: a single unit per host gets all eligible high-speed NICs without locking to one NUMA socket; fewer units than NICs bind to one NUMA node and split that node's local NICs disjointly; once units reach or exceed the NIC count, units interleave across active `(numa_node, rdma_nic)` pairs and apply `sched_setaffinity` + `mbind(MPOL_PREFERRED)` to keep host DRAM, worker threads, staging window, and RDMA NIC on the same socket.
 - **Clients**: Clients pass all matching active high-speed RDMA HCAs directly to Mooncake TransferEngine so Mooncake's native topology matrix handles NVIDIA GPUs (including Kubernetes `GPU-<uuid>`), Ascend NPUs (`hns_*`), and CPU-only hosts uniformly without mutating application CPU affinity.
 
 ## Environment Variables

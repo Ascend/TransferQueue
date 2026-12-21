@@ -27,7 +27,7 @@ from .base import (
 from .buffer_pool import (
     BufferLease,
     BufferPoolClosedError,
-    BufferPoolPoisonedError,
+    BufferPoolIsolatedError,
     RegisteredBufferPool,
 )
 from .errors import (
@@ -41,7 +41,7 @@ from .zmq import ZmqPayloadTransfer
 __all__ = [
     "BufferLease",
     "BufferPoolClosedError",
-    "BufferPoolPoisonedError",
+    "BufferPoolIsolatedError",
     "MooncakeTEPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",

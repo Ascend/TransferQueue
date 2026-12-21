@@ -40,20 +40,11 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from transfer_queue.storage.payload_transfer._mooncake_common import (
-    TransferEngineProtocol,
-    _init_engine_and_pool,
-    _init_worker_pytorch_threads,
-    _MooncakeTESettings,
-    _parse_bind_host_and_engine_host,
-    _resolve_endpoint_host,
-    resolve_effective_protocol,
-)
 from transfer_queue.storage.payload_transfer.base import Operation, PayloadReply, RequestHeader
 from transfer_queue.storage.payload_transfer.buffer_pool import (
     BufferLease,
     BufferPoolClosedError,
-    BufferPoolPoisonedError,
+    BufferPoolIsolatedError,
     RegisteredBufferPool,
 )
 from transfer_queue.storage.payload_transfer.codec import (
@@ -64,7 +55,7 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     DEFAULT_STREAM_READER_LIMIT,
     ClientSignalingConnection,
     ErrorResp,
@@ -76,8 +67,17 @@ from transfer_queue.storage.payload_transfer.signaling import (
     WindowReady,
     configure_tcp_socket,
 )
-from transfer_queue.utils.affinity_utils import discover_rdma_devices
+from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    TransferEngineProtocol,
+    _init_engine_and_pool,
+    _MooncakeTESettings,
+    _parse_bind_host_and_engine_host,
+    _resolve_endpoint_host,
+    resolve_effective_protocol,
+)
+from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.rdma_utils import discover_rdma_devices
 from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
@@ -318,18 +318,23 @@ class _MooncakeTEClient:
             numa_node=numa_node,
             pool_capacity_bytes=cfg.client_buffer_pool_bytes,
             slot_bytes=cfg.client_slot_bytes,
-            max_poisoned_slots=0,
+            max_isolated_slots=0,
         )
 
         self._rdma_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=_RDMA_EXECUTOR_WORKERS,
             thread_name_prefix=f"tq-te-cli-rdma-{cfg.owner_id}",
         )
+        copy_threads = min(TQ_NUM_THREADS, CPU_COUNT)
+        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
+            copy_threads = min(copy_threads, len(cfg.affinity_plan.cpu_set))
         self._copy_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=_COPY_EXECUTOR_WORKERS,
             thread_name_prefix=f"tq-te-cli-copy-{cfg.owner_id}",
             initializer=functools.partial(
-                _init_worker_pytorch_threads, cfg.affinity_plan, f"[{cfg.owner_id}] te_cli_copy"
+                set_pytorch_auto_parallel_threads,
+                target_num_threads=max(1, copy_threads),
+                info=f"[{cfg.owner_id}] te_cli_copy",
             ),
         )
         self._peer_lock = threading.Lock()
@@ -375,9 +380,9 @@ class _MooncakeTEClient:
             raise TransferError("MooncakeTE client is shut down", transient=False)
         return self._engine
 
-    def _trigger_fatal(self, reason: str, *, poison_lease: BufferLease | None = None) -> TransferError:
-        if poison_lease is not None:
-            poison_lease.poison()
+    def _trigger_fatal(self, reason: str, *, isolate_lease: BufferLease | None = None) -> TransferError:
+        if isolate_lease is not None:
+            isolate_lease.isolate()
         first = False
         with self._state_lock:
             if self._fatal_error is None:
@@ -395,11 +400,6 @@ class _MooncakeTEClient:
                 for slot in self._peer_slots.values():
                     slot.close()
             self._close_all_connections()
-            if self._cfg.on_fatal is not None:
-                try:
-                    self._cfg.on_fatal(reason)
-                except Exception:
-                    logger.exception("[%s]: client on_fatal callback raised", self._cfg.owner_id)
         return err
 
     def _close_all_connections(self) -> None:
@@ -496,7 +496,7 @@ class _MooncakeTEClient:
             return await pool.acquire_async(timeout=rem)
         except TimeoutError as exc:
             raise TransferTimeout("Timed out acquiring client staging slot", transient=True) from exc
-        except (BufferPoolClosedError, BufferPoolPoisonedError) as exc:
+        except (BufferPoolClosedError, BufferPoolIsolatedError) as exc:
             self._check_usable()
             raise TransferError(f"MooncakeTE client buffer pool unavailable: {exc}", transient=False) from exc
 
@@ -642,12 +642,12 @@ class _MooncakeTEClient:
             except BaseException as exc:
                 raise self._trigger_fatal(
                     f"Client transfer_sync_{kind} raised (seg={server_seg}, len={length}): {exc}",
-                    poison_lease=local_lease,
+                    isolate_lease=local_lease,
                 ) from exc
             if rc != 0:
                 raise self._trigger_fatal(
                     f"Client RDMA {kind.upper()} returned code {rc} (seg={server_seg}, len={length})",
-                    poison_lease=local_lease,
+                    isolate_lease=local_lease,
                 )
             return True
 
@@ -687,7 +687,7 @@ class _MooncakeTEClient:
             if not raw_fut.cancel() and not (raw_fut.done() and raw_fut.exception() is None):
                 self._trigger_fatal(
                     f"Client RDMA {kind.upper()} cancelled with native op in flight (seg={server_seg})",
-                    poison_lease=local_lease,
+                    isolate_lease=local_lease,
                 )
             raise
 
@@ -704,7 +704,7 @@ class _MooncakeTEClient:
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_key``."""
         self._check_usable()
-        deadline = time.monotonic() + self._cfg.effective_timeout_s
+        deadline = time.monotonic() + self._cfg.request_timeout_s
         slot = self._get_peer_slot(peer_key)
         await slot.acquire(deadline)
         try:
@@ -730,29 +730,41 @@ class _MooncakeTEClient:
         """Send a small PUT/UPDATE inline in 1 RTT without acquiring a staging slot."""
         inline = _pack_inline_sync(plan)
         conn = await self._get_connection(state, peer_key, deadline)
-        await self._send_msg(
-            conn,
-            PutReq(
-                operation=op_name,
-                params=params_bytes,
-                stream_meta=plan.layout,
-                total_bytes=plan.total_bytes,
-                inline=inline,
-                deadline_s=max(deadline - time.monotonic(), 0.001),
-                confirm_grace_s=self._cfg.effective_confirm_grace_timeout_s,
-            ),
-            deadline,
-            wire_bytes=wire_bytes,
-            label=f"MooncakeTE {op_name} timed out (inline)",
-            transient_after_wire=False,
-        )
-        reply = await self._recv_msg(
-            conn,
-            deadline,
-            wire_bytes=wire_bytes,
-            label=f"MooncakeTE {op_name} timed out awaiting reply (inline)",
-            transient=False,
-        )
+        sent = False
+
+        def _mark_sent() -> None:
+            nonlocal sent
+            sent = True
+
+        try:
+            await self._send_msg(
+                conn,
+                PutReq(
+                    operation=op_name,
+                    params=params_bytes,
+                    stream_meta=plan.layout,
+                    total_bytes=plan.total_bytes,
+                    inline=inline,
+                    deadline_s=max(deadline - time.monotonic(), 0.001),
+                    confirm_grace_s=self._cfg.confirm_grace_timeout_s,
+                ),
+                deadline,
+                wire_bytes=wire_bytes,
+                label=f"MooncakeTE {op_name} timed out (inline)",
+                transient_after_wire=False,
+                on_wire=_mark_sent,
+            )
+            reply = await self._recv_msg(
+                conn,
+                deadline,
+                wire_bytes=wire_bytes,
+                label=f"MooncakeTE {op_name} timed out awaiting reply (inline)",
+                transient=False,
+            )
+        except BaseException as exc:
+            if sent and not isinstance(exc, StorageRejected):
+                conn.close()
+            raise
         if not isinstance(reply, FinalResp):
             conn.close()
             raise TransferError(f"Unexpected inline PUT reply: {type(reply).__name__}", transient=False)
@@ -800,7 +812,7 @@ class _MooncakeTEClient:
                         stream_meta=built_plan.layout,
                         total_bytes=built_plan.total_bytes,
                         deadline_s=max(deadline - time.monotonic(), 0.001),
-                        confirm_grace_s=self._cfg.effective_confirm_grace_timeout_s,
+                        confirm_grace_s=self._cfg.confirm_grace_timeout_s,
                     ),
                     deadline,
                     wire_bytes=wire_bytes,
@@ -963,7 +975,7 @@ class _MooncakeTEClient:
                 GetReq(
                     params=params_bytes,
                     deadline_s=max(deadline - time.monotonic(), 0.001),
-                    confirm_grace_s=self._cfg.effective_confirm_grace_timeout_s,
+                    confirm_grace_s=self._cfg.confirm_grace_timeout_s,
                 ),
                 deadline,
                 label="MooncakeTE GET timed out sending GetReq",

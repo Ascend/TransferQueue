@@ -31,17 +31,6 @@ import threading
 from collections.abc import Mapping
 from typing import Any
 
-from transfer_queue.storage.payload_transfer._mooncake_client import _MooncakeTEClient
-from transfer_queue.storage.payload_transfer._mooncake_common import (
-    EngineFactory,
-    FatalCallback,
-    TransferEngineProtocol,
-    _MooncakeTESettings,
-    extract_mooncake_te_config,
-    parse_mooncake_te_settings,
-    probe_rdma_available,
-)
-from transfer_queue.storage.payload_transfer._mooncake_server import _MooncakeTEServer
 from transfer_queue.storage.payload_transfer.base import (
     Operation,
     PayloadPeerInfo,
@@ -53,7 +42,23 @@ from transfer_queue.storage.payload_transfer.base import (
 )
 from transfer_queue.storage.payload_transfer.buffer_pool import RegisteredBufferPool
 from transfer_queue.storage.payload_transfer.errors import TransferError
-from transfer_queue.utils.affinity_utils import LocalAffinityPlan, normalize_device_filter
+from transfer_queue.storage.payload_transfer.mooncake_te.client import _MooncakeTEClient
+from transfer_queue.storage.payload_transfer.mooncake_te.server import _MooncakeTEServer
+from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    EngineFactory,
+    TransferEngineProtocol,
+    _MooncakeTESettings,
+    extract_mooncake_te_config,
+    probe_rdma_devices,
+)
+from transfer_queue.utils.affinity_utils import (
+    LocalAffinityPlan,
+    plan_storage_unit_affinity,
+    resolve_affinity_enabled,
+)
+from transfer_queue.utils.rdma_utils import normalize_device_filter
+
+__all__ = ["MooncakeTEPayloadTransfer"]
 
 
 def _default_mooncake_engine_factory() -> TransferEngineProtocol:
@@ -77,15 +82,13 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         config: Mapping[str, Any] | None = None,
         affinity_plan: LocalAffinityPlan | None = None,
         engine_factory: EngineFactory | None = None,
-        on_fatal: FatalCallback | None = None,
     ) -> None:
         """Create a MooncakeTE transfer adapter from a ``payload_transfer.mooncake_te`` config dict."""
-        self._cfg: _MooncakeTESettings = parse_mooncake_te_settings(
+        self._cfg: _MooncakeTESettings = _MooncakeTESettings.from_config(
             owner_id=owner_id,
             config=config,
             affinity_plan=affinity_plan,
             engine_factory=engine_factory or _default_mooncake_engine_factory,
-            on_fatal=on_fatal,
         )
         self._lock = threading.Lock()
         self._closed = False
@@ -93,13 +96,38 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         self._client: _MooncakeTEClient | None = None
 
     @classmethod
-    def uses_rdma(cls, config: Mapping[str, Any] | None) -> tuple[bool, str | None]:
-        """Return ``(uses_rdma, device_filter)`` from ``payload_transfer.mooncake_te``."""
+    def plan_server_affinity(cls, config: Mapping[str, Any] | None) -> LocalAffinityPlan | None:
+        """Plan StorageUnit NUMA CPU and RDMA NIC affinity for MooncakeTE.
+
+        Short-circuits before probing RDMA devices when ``affinity.enabled`` is explicitly ``false``,
+        and scans ``/sys/class/infiniband`` at most once when RDMA affinity applies.
+        """
+        if not isinstance(config, Mapping):
+            return None
+        affinity_conf = config.get("affinity")
+        # Short-circuit explicit affinity.enabled=false without touching RDMA sysfs.
+        if not resolve_affinity_enabled(affinity_conf, is_rdma_backend=True):
+            return None
+
         te_conf = extract_mooncake_te_config(config)
         protocol = str(te_conf.get("protocol", "auto")).strip().lower()
         device_filter = normalize_device_filter(te_conf.get("devices"))
-        has_rdma, _ = probe_rdma_available(device_filter)
-        return protocol == "rdma" or (protocol == "auto" and has_rdma), device_filter
+
+        if protocol != "tcp":
+            has_rdma, _force_tcp, discovered = probe_rdma_devices(device_filter)
+        else:
+            has_rdma, discovered = False, []
+        is_rdma = protocol == "rdma" or (protocol == "auto" and has_rdma)
+        if not resolve_affinity_enabled(affinity_conf, is_rdma_backend=is_rdma):
+            return None
+
+        run_id = config.get("_run_id")
+        return plan_storage_unit_affinity(
+            local_rank=int(config.get("_local_rank", 0)),
+            local_world_size=int(config.get("_local_world_size", 1)),
+            run_id=str(run_id) if run_id else None,
+            rdma_devices=discovered if is_rdma else (),
+        )
 
     @classmethod
     def from_server_config(
@@ -109,7 +137,6 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         config: Mapping[str, Any] | None = None,
         affinity_plan: LocalAffinityPlan | None = None,
         engine_factory: EngineFactory | None = None,
-        on_fatal: FatalCallback | None = None,
         **kwargs: Any,
     ) -> MooncakeTEPayloadTransfer:
         """Create a server-side MooncakeTE adapter from a SimpleStorage config."""
@@ -118,7 +145,6 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
             config=extract_mooncake_te_config(config),
             affinity_plan=affinity_plan,
             engine_factory=engine_factory,
-            on_fatal=on_fatal,
         )
 
     @classmethod
@@ -128,7 +154,6 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         owner_id: str,
         config: Mapping[str, Any] | None = None,
         engine_factory: EngineFactory | None = None,
-        on_fatal: FatalCallback | None = None,
         **kwargs: Any,
     ) -> MooncakeTEPayloadTransfer:
         """Create and eagerly initialize a client-side MooncakeTE adapter from a SimpleStorage config."""
@@ -136,7 +161,6 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
             owner_id=owner_id,
             config=extract_mooncake_te_config(config),
             engine_factory=engine_factory,
-            on_fatal=on_fatal,
         )
         try:
             transfer.start_client()
@@ -218,15 +242,11 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
 
     def start_client(self) -> None:
         """Eagerly initialize the client-side TransferEngine and pre-registered staging pool."""
-        self._ensure_client()
-
-    def _ensure_client(self) -> _MooncakeTEClient:
         with self._lock:
             if self._closed:
                 raise TransferError("MooncakeTEPayloadTransfer is shut down", transient=False)
             if self._client is None:
                 self._client = _MooncakeTEClient(self._cfg)
-            return self._client
 
     async def request(
         self,
@@ -236,24 +256,17 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         send: dict[str, Any] | None = None,
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_info``."""
-        if peer_info.backend != "mooncake_te":
-            raise TransferError(
-                f"MooncakeTEPayloadTransfer received peer for backend {peer_info.backend!r}",
-                transient=False,
-            )
-        addr = peer_info.address
-        if not isinstance(addr, dict) or "host" not in addr or "port" not in addr:
-            raise TransferError(f"Invalid MooncakeTE peer address: {addr!r}", transient=False)
-
+        client = self._client
+        if client is None:
+            raise TransferError("MooncakeTE client is not started or already shut down", transient=False)
         if header.operation == Operation.GET:
             if send is not None:
                 raise ValueError("GET does not accept send field data")
         elif send is None:
             raise ValueError(f"{header.operation.value} requires send field data")
 
-        client = self._ensure_client()
-        peer_key = (str(addr["host"]), int(addr["port"]))
-        return await client.request(peer_key, header, send=send)
+        addr = peer_info.address
+        return await client.request((str(addr["host"]), int(addr["port"])), header, send=send)
 
     def shutdown(self) -> None:
         """Shut down active server and/or client endpoints cleanly and idempotently."""

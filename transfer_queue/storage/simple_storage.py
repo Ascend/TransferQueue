@@ -68,10 +68,8 @@ from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     apply_numa_affinity,
-    plan_storage_unit_affinity,
-    resolve_affinity_enabled,
 )
-from transfer_queue.utils.common import get_env_bool, set_pytorch_auto_parallel_threads
+from transfer_queue.utils.common import TQ_NUM_THREADS, get_env_bool, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
@@ -93,7 +91,6 @@ if TYPE_CHECKING:
 logger = get_logger(__name__)
 
 TQ_STORAGE_POLLER_TIMEOUT = int(os.environ.get("TQ_STORAGE_POLLER_TIMEOUT", 5))  # in seconds
-TQ_NUM_THREADS = int(os.environ.get("TQ_NUM_THREADS", 8))
 DEFAULT_SSD_OFFLOAD_THRESHOLD_BYTES = 1024 * 1024
 DEFAULT_SSD_READ_THREADS = 32
 DEFAULT_SSD_WRITE_THREADS = 8
@@ -989,18 +986,10 @@ class SimpleStorageUnit:
         self._metrics: TQMetricsExporter | None = None
         self._perf_monitor = IntervalPerfMonitor(caller_name=self.storage_unit_id)
 
-        unit_ref = weakref.ref(self)
-
-        def _on_payload_fatal(reason: str) -> None:
-            unit = unit_ref()
-            if unit is not None:
-                unit._abort_process(f"payload transfer fatal error: {reason}")
-
         self.payload_transfer = PayloadTransferFactory.create_server(
             owner_id=self.storage_unit_id,
             config=config,
             affinity_plan=self._affinity_plan,
-            on_fatal=_on_payload_fatal,
         )
         self._init_zmq_socket()
         try:
@@ -1036,21 +1025,10 @@ class SimpleStorageUnit:
         )
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
-        """Bind this unit to one NUMA node's CPUs (and RDMA NIC) before spawning worker/ZMQ/RDMA threads."""
-        is_rdma_backend, device_filter = PayloadTransferFactory.resolve_rdma_affinity(config)
-        if not resolve_affinity_enabled(config.get("affinity"), is_rdma_backend=is_rdma_backend):
+        """Bind this unit to its NUMA node's CPUs (and RDMA NICs) before spawning worker/ZMQ/RDMA threads."""
+        plan = PayloadTransferFactory.plan_server_affinity(config)
+        if plan is None:
             return None
-
-        local_rank = int(config.get("_local_rank", 0))
-        local_world_size = int(config.get("_local_world_size", 1))
-        run_id = config.get("_run_id")
-        plan = plan_storage_unit_affinity(
-            local_rank=local_rank,
-            local_world_size=local_world_size,
-            run_id=str(run_id) if run_id else None,
-            include_rdma_nics=is_rdma_backend,
-            allowed_devices=device_filter,
-        )
         if not apply_numa_affinity(plan):
             if not plan.nic_devices:
                 return None

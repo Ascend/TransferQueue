@@ -27,6 +27,7 @@ logger = get_logger(__name__)
 
 DEFAULT_TORCH_NUM_THREADS = torch.get_num_threads()
 CPU_COUNT = psutil.cpu_count(logical=False) or psutil.cpu_count(logical=True) or os.cpu_count() or 1
+TQ_NUM_THREADS = int(os.environ.get("TQ_NUM_THREADS", 8))
 
 
 def get_placement_group(num_ray_actors: int, num_cpus_per_actor: int = 1):

@@ -202,42 +202,46 @@ class AsyncSimpleStorageManager(StorageManager):
         zmq_context: zmq.asyncio.Context | None = None,
     ):
         super().__init__(controller_info, config, zmq_context=zmq_context)
-        # Storage-unit RPC, on whichever context the base class settled on.
-        self.storage_rpc_pool = ZMQSocketPool(
-            self.zmq_context,
-            self.storage_manager_id,
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT,
-        )
-        self.storage_probe_pool = ZMQSocketPool(
-            self.zmq_context,
-            f"{self.storage_manager_id}_probe",
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_PROBE_TIMEOUT,
-            maxsize=1,
-        )
-        self.storage_dump_pool = ZMQSocketPool(
-            self.zmq_context,
-            f"{self.storage_manager_id}_dump",
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_DUMP_TIMEOUT,
-        )
+        try:
+            # Storage-unit RPC, on whichever context the base class settled on.
+            self.storage_rpc_pool = ZMQSocketPool(
+                self.zmq_context,
+                self.storage_manager_id,
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT,
+            )
+            self.storage_probe_pool = ZMQSocketPool(
+                self.zmq_context,
+                f"{self.storage_manager_id}_probe",
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_PROBE_TIMEOUT,
+                maxsize=1,
+            )
+            self.storage_dump_pool = ZMQSocketPool(
+                self.zmq_context,
+                f"{self.storage_manager_id}_dump",
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_DUMP_TIMEOUT,
+            )
 
-        self.config = config
-        server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
-        if server_infos is None:
-            raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
+            self.config = config
+            server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
+            if server_infos is None:
+                raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
 
-        self.storage_unit_infos = self._register_servers(server_infos)
-        raw_peers = config.get("payload_peers")
-        self._payload_peers = self._resolve_payload_peers(raw_peers)
-        self.payload_transfer = PayloadTransferFactory.create_client(
-            owner_id=self.storage_manager_id,
-            config=config,
-            peers=self._payload_peers if raw_peers is not None else None,
-            pool=self.storage_rpc_pool,
-        )
-        self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
+            self.storage_unit_infos = self._register_servers(server_infos)
+            raw_peers = config.get("payload_peers")
+            self._payload_peers = self._resolve_payload_peers(raw_peers)
+            self.payload_transfer = PayloadTransferFactory.create_client(
+                owner_id=self.storage_manager_id,
+                config=config,
+                peers=self._payload_peers if raw_peers is not None else None,
+                pool=self.storage_rpc_pool,
+            )
+            self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
+        except BaseException:
+            self.close()
+            raise
 
     def _resolve_payload_peers(self, raw_peers: Any) -> dict[str, PayloadPeerInfo]:
         """Normalize peer discovery descriptors once during manager initialization."""

@@ -21,7 +21,7 @@
 - Every exposed chunk carries a fresh monotonically increasing ``lease_id`` bound to the active
   TCP connection; stale or foreign ``WindowAck`` frames receive ``ErrorResp``.
 - If confirmation is lost after exposing the window (client disconnect, ``abort=True``, or grace
-  timeout), the server permanently poisons that window (keeping it mapped and registered until
+  timeout), the server permanently isolates that window (keeping it mapped and registered until
   process exit) and allocates a fresh replacement window (up to ``max_isolated_windows``) so one
   crashing client never takes down the StorageUnit.
 """
@@ -38,16 +38,6 @@ import time
 from dataclasses import dataclass, field
 from typing import Any
 
-from transfer_queue.storage.payload_transfer._mooncake_common import (
-    TransferEngineProtocol,
-    _create_registered_pool,
-    _init_engine_and_pool,
-    _init_worker_pytorch_threads,
-    _MooncakeTESettings,
-    _parse_bind_host_and_engine_host,
-    _resolve_endpoint_host,
-    resolve_effective_protocol,
-)
 from transfer_queue.storage.payload_transfer.base import (
     Operation,
     PayloadPeerInfo,
@@ -64,7 +54,7 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     DEFAULT_STREAM_READER_LIMIT,
     ErrorResp,
     FinalResp,
@@ -77,8 +67,18 @@ from transfer_queue.storage.payload_transfer.signaling import (
     read_signaling_frame,
     write_signaling_frame,
 )
-from transfer_queue.utils.affinity_utils import discover_rdma_devices
+from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    TransferEngineProtocol,
+    _create_registered_pool,
+    _init_engine_and_pool,
+    _MooncakeTESettings,
+    _parse_bind_host_and_engine_host,
+    _resolve_endpoint_host,
+    resolve_effective_protocol,
+)
+from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.rdma_utils import discover_rdma_devices
 from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
@@ -172,11 +172,16 @@ class _MooncakeTEServer:
             self._pool = None
             raise
 
+        worker_threads = min(TQ_NUM_THREADS, CPU_COUNT)
+        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
+            worker_threads = min(worker_threads, len(cfg.affinity_plan.cpu_set))
         self._worker_executor = concurrent.futures.ThreadPoolExecutor(
             max_workers=1,
             thread_name_prefix=f"tq-te-srv-work-{cfg.owner_id}",
             initializer=functools.partial(
-                _init_worker_pytorch_threads, cfg.affinity_plan, f"[{cfg.owner_id}] te_srv_worker"
+                set_pytorch_auto_parallel_threads,
+                target_num_threads=max(1, worker_threads),
+                info=f"[{cfg.owner_id}] te_srv_worker",
             ),
         )
         self._bind_host = bind_host
@@ -267,24 +272,18 @@ class _MooncakeTEServer:
             except RuntimeError:
                 pass
 
-    def _trigger_fatal(self, reason: str, *, notify_callback: bool = True) -> TransferError:
+    def _trigger_fatal(self, reason: str) -> TransferError:
         with self._state_lock:
             if self._fatal_error is not None:
                 return self._fatal_error
             err = TransferError(f"[{self._cfg.owner_id}]: MooncakeTE server fatal: {reason}", transient=False)
             self._fatal_error = err
-            should_notify = notify_callback and not self._closed
         logger.error("[%s]: MooncakeTE server entering FATAL state: %s", self._cfg.owner_id, reason)
         self._signal_loop_stop()
-        if should_notify and self._cfg.on_fatal is not None:
-            try:
-                self._cfg.on_fatal(str(err))
-            except Exception:
-                logger.exception("[%s]: on_fatal callback raised", self._cfg.owner_id)
         return err
 
     def _fail_window_unconfirmed(self, conn: _ServerConn, reason: str) -> None:
-        """Close ``conn``, poison the unconfirmed window, and allocate a fresh window if under cap."""
+        """Close ``conn``, isolate the unconfirmed window, and allocate a fresh window if under cap."""
         self._force_close_conn(conn)
         old_pool: RegisteredBufferPool | None = None
         old_lease: BufferLease | None = None
@@ -299,27 +298,26 @@ class _MooncakeTEServer:
                 self._isolated_window_count += 1
             isolated_count = self._isolated_window_count
 
-        # Poison before closing so the arena (and engine via _unregister closure) stays pinned until exit.
+        # Isolate before closing so the arena (and engine via _unregister closure) stays pinned until exit.
         if old_lease is not None:
-            old_lease.poison()
+            old_lease.isolate()
         if old_pool is not None:
             old_pool.close()
 
         if should_fatal_quiet:
-            self._trigger_fatal(reason, notify_callback=False)
+            self._trigger_fatal(reason)
             return
         if self._closed or self._fatal_error is not None:
             return
         if isolated_count > self._cfg.max_isolated_windows:
             self._trigger_fatal(
-                f"{reason}; isolated window cap exceeded ({isolated_count} > {self._cfg.max_isolated_windows})",
-                notify_callback=True,
+                f"{reason}; isolated window cap exceeded ({isolated_count} > {self._cfg.max_isolated_windows})"
             )
             return
 
         engine = self._engine
         if engine is None:
-            self._trigger_fatal(f"{reason}; TransferEngine unavailable for replacement", notify_callback=True)
+            self._trigger_fatal(f"{reason}; TransferEngine unavailable for replacement")
             return
         try:
             new_pool = _create_registered_pool(
@@ -334,10 +332,7 @@ class _MooncakeTEServer:
                 new_pool.close()
                 raise
         except BaseException as exc:
-            self._trigger_fatal(
-                f"{reason}; failed to allocate replacement window: {type(exc).__name__}: {exc}",
-                notify_callback=True,
-            )
+            self._trigger_fatal(f"{reason}; failed to allocate replacement window: {type(exc).__name__}: {exc}")
             return
 
         with self._state_lock:
@@ -509,9 +504,7 @@ class _MooncakeTEServer:
                 )
                 return
             timeout_s = (
-                min(self._cfg.effective_timeout_s, msg.deadline_s)
-                if msg.deadline_s > 0
-                else self._cfg.effective_timeout_s
+                min(self._cfg.request_timeout_s, msg.deadline_s) if msg.deadline_s > 0 else self._cfg.request_timeout_s
             )
             self._queue.append(_QueuedReq(conn=conn, msg=msg, deadline=time.monotonic() + timeout_s))
             if self._queue_event is not None:
@@ -655,7 +648,7 @@ class _MooncakeTEServer:
                 self._fail_window_unconfirmed(conn, f"Connection closed or server stopped after exposing {ctx}")
                 return _ExposeStatus.LOST_PROOF, None
 
-            grace_deadline = deadline + max(self._cfg.effective_confirm_grace_timeout_s, confirm_grace_s)
+            grace_deadline = deadline + max(self._cfg.confirm_grace_timeout_s, confirm_grace_s)
             try:
                 wait_rem = grace_deadline - time.monotonic()
                 if wait_rem <= 0:
@@ -714,7 +707,7 @@ class _MooncakeTEServer:
             return
 
         window_lease = self._window_lease
-        if window_lease is None or window_lease.poisoned or self._fatal_error is not None:
+        if window_lease is None or window_lease.isolated or self._fatal_error is not None:
             await self._send_error(conn, "MooncakeTE server fixed window is unavailable")
             return
 
@@ -852,7 +845,7 @@ class _MooncakeTEServer:
 
             assert plan is not None
             window_lease = self._window_lease
-            if window_lease is None or window_lease.poisoned or self._fatal_error is not None:
+            if window_lease is None or window_lease.isolated or self._fatal_error is not None:
                 await self._send_error(conn, "MooncakeTE server fixed window is unavailable")
                 return
 
@@ -910,7 +903,7 @@ class _MooncakeTEServer:
                 plan.close()
 
     def shutdown(self) -> None:
-        """Stop admitting requests, drain handler work, and release or poison the staging window."""
+        """Stop admitting requests, drain handler work, and release or isolate the staging window."""
         with self._shutdown_lock:
             if self._closed:
                 return
@@ -937,7 +930,7 @@ class _MooncakeTEServer:
             if can_release:
                 lease.release()
             else:
-                lease.poison()
+                lease.isolate()
         if pool is not None:
             pool.close()
         self._engine = None

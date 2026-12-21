@@ -24,20 +24,21 @@ from omegaconf import OmegaConf
 
 from transfer_queue.storage import simple_storage
 from transfer_queue.storage.bootstrap import simple_storage_bootstrap
-from transfer_queue.storage.payload_transfer.base import PayloadPeerInfo
+from transfer_queue.storage.payload_transfer import mooncake_te
+from transfer_queue.storage.payload_transfer.base import PayloadPeerInfo, PayloadTransferFactory
 from transfer_queue.utils import affinity_utils as au
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
-    RdmaDeviceInfo,
     apply_numa_affinity,
     discover_numa_cpus,
-    discover_rdma_devices,
-    get_netdev_ipv4,
-    get_rdma_device_ipv4,
-    normalize_device_filter,
     parse_cpu_list,
     plan_storage_unit_affinity,
     resolve_affinity_enabled,
+)
+from transfer_queue.utils.rdma_utils import (
+    RdmaDeviceInfo,
+    discover_rdma_devices,
+    normalize_device_filter,
 )
 
 
@@ -211,18 +212,6 @@ def test_discover_rdma_devices_filters_strips_ports_and_warns_on_empty_whitelist
     assert "mlx5_99" in caplog.text
 
 
-def test_get_rdma_device_ipv4_is_linux_guarded(tmp_path: Path, monkeypatch):
-    _make_ib_device(tmp_path, "mlx5_0", numa_node=0, netdev="eth1", netdev_up=True)
-
-    monkeypatch.setattr(au.sys, "platform", "darwin")
-    assert get_netdev_ipv4("eth1") is None
-    assert get_rdma_device_ipv4("mlx5_0:1", sys_ib_root=tmp_path) is None
-
-    monkeypatch.setattr(au.sys, "platform", "linux")
-    monkeypatch.setattr(au, "get_netdev_ipv4", lambda nd: "10.0.0.7" if nd == "eth1" else None)
-    assert get_rdma_device_ipv4("mlx5_0:1", sys_ib_root=tmp_path) == "10.0.0.7"
-
-
 def test_plan_storage_unit_affinity_interleaves_rdma_nics_and_respects_cpuset():
     numa_map = {0: frozenset(range(0, 8)), 1: frozenset(range(8, 16))}
     nics = [
@@ -248,7 +237,64 @@ def test_plan_storage_unit_affinity_interleaves_rdma_nics_and_respects_cpuset():
         (1, ("mlx5_3",)),
     ]
 
-    # Container restricted to NUMA 1 CPUs only picks NUMA 1 NICs.
+    # Single unit on a multi-NUMA host gets all eligible high-speed NICs without single-NUMA lock.
+    lone = plan_storage_unit_affinity(
+        local_rank=0,
+        local_world_size=1,
+        numa_cpus=numa_map,
+        rdma_devices=nics,
+        allowed_cpus=frozenset(range(0, 16)),
+    )
+    assert lone.numa_node is None
+    assert lone.cpu_set == frozenset(range(0, 16))
+    assert lone.nic_devices == ("mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3")
+
+    # 1 < local_world_size < num_nics: partition each NUMA's local NICs across units on that NUMA.
+    eight_nics = [RdmaDeviceInfo(name=f"mlx5_{i}", numa_node=0 if i < 4 else 1, rate_gbps=400.0) for i in range(8)]
+    two_units = [
+        plan_storage_unit_affinity(
+            local_rank=r,
+            local_world_size=2,
+            numa_cpus=numa_map,
+            rdma_devices=eight_nics,
+            allowed_cpus=frozenset(range(0, 16)),
+        )
+        for r in range(2)
+    ]
+    assert [(p.numa_node, p.nic_devices) for p in two_units] == [
+        (0, ("mlx5_0", "mlx5_1", "mlx5_2", "mlx5_3")),
+        (1, ("mlx5_4", "mlx5_5", "mlx5_6", "mlx5_7")),
+    ]
+
+    four_units = [
+        plan_storage_unit_affinity(
+            local_rank=r,
+            local_world_size=4,
+            numa_cpus=numa_map,
+            rdma_devices=eight_nics,
+            allowed_cpus=frozenset(range(0, 16)),
+        )
+        for r in range(4)
+    ]
+    assert [(p.numa_node, p.nic_devices) for p in four_units] == [
+        (0, ("mlx5_0", "mlx5_1")),
+        (1, ("mlx5_4", "mlx5_5")),
+        (0, ("mlx5_2", "mlx5_3")),
+        (1, ("mlx5_6", "mlx5_7")),
+    ]
+
+    # Container restricted to NUMA 1 CPUs only picks NUMA 1 NICs (even for local_world_size=1).
+    restricted_lone = plan_storage_unit_affinity(
+        local_rank=0,
+        local_world_size=1,
+        numa_cpus=numa_map,
+        rdma_devices=nics,
+        allowed_cpus=frozenset({8, 9, 10, 11}),
+    )
+    assert restricted_lone.numa_node == 1
+    assert restricted_lone.nic_devices == ("mlx5_2", "mlx5_3")
+    assert restricted_lone.cpu_set == frozenset({8, 9, 10, 11})
+
     restricted = plan_storage_unit_affinity(
         local_rank=0,
         local_world_size=2,
@@ -332,20 +378,32 @@ def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
 
     assert unit._init_affinity({}) is None
 
+    # Explicit affinity.enabled=False on mooncake_te short-circuits without scanning RDMA devices.
+    def _fail_probe(*_a, **_kw):
+        raise AssertionError("probe_rdma_devices must not be called when affinity.enabled is False")
+
+    monkeypatch.setattr(mooncake_te, "probe_rdma_devices", _fail_probe)
+    assert (
+        PayloadTransferFactory.plan_server_affinity(
+            {"affinity": {"enabled": False}, "payload_transfer": {"backend": "mooncake_te"}}
+        )
+        is None
+    )
+
     # Non-Linux or seccomp refusal leaves _affinity_plan unset when no RDMA NICs are assigned,
     # and preserves RDMA NICs with an empty cpu_set (no thread clamp) when RDMA NICs are assigned.
     plan = LocalAffinityPlan(numa_node=0, cpu_set=frozenset({0, 1, 2, 3}))
-    monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: plan)
+    monkeypatch.setattr(PayloadTransferFactory, "plan_server_affinity", classmethod(lambda cls, _cfg: plan))
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: False)
     assert unit._init_affinity({"affinity": {"enabled": True}}) is None
 
     rdma_plan = LocalAffinityPlan(numa_node=1, cpu_set=frozenset({8, 9, 10, 11}), nic_devices=("mlx5_2",))
-    monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: rdma_plan)
+    monkeypatch.setattr(PayloadTransferFactory, "plan_server_affinity", classmethod(lambda cls, _cfg: rdma_plan))
     preserved = unit._init_affinity({"affinity": {"enabled": True}})
     assert preserved == LocalAffinityPlan(numa_node=1, cpu_set=frozenset(), nic_devices=("mlx5_2",))
 
     # When enabled and applied, _worker_routine clamps PyTorch threads to the unit's CPU count.
-    monkeypatch.setattr(simple_storage, "plan_storage_unit_affinity", lambda **_kw: plan)
+    monkeypatch.setattr(PayloadTransferFactory, "plan_server_affinity", classmethod(lambda cls, _cfg: plan))
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: True)
     unit._affinity_plan = unit._init_affinity({"affinity": {"enabled": True}})
     assert unit._affinity_plan == plan

@@ -68,6 +68,11 @@ jobs:
       run: |
         ulimit -n 65536 || true
         pytest tests/e2e
+    - name: Run SimpleStorage MooncakeTE Backend Specific E2E Tests
+      run: |
+        ulimit -n 65536 || true
+        TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_e2e_lifecycle_consistency.py
+        TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_kv_interface_e2e.py
     - name: Run MooncakeStore Backend Specific E2E Tests
       run: |
         TQ_TEST_BACKEND=MooncakeStore pytest tests/e2e/test_e2e_lifecycle_consistency.py
