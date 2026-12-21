@@ -43,6 +43,10 @@ python perftest.py \
 | `--head_node_ip` | Head node IP address | - | Yes |
 | `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
+| `--override` | Repeatable OmegaConf dotlist config override (e.g. `backend.SimpleStorage.payload_transfer.backend=mooncake_te`) | None | No |
+| `--label` | Display label recorded in CSV for plotting (auto-derived from config if omitted) | Auto | No |
+| `--size_label` | Workload size label recorded in CSV for plotting (`Small`, `Medium`, `Large`, etc.) | Auto | No |
+| `--group` | Optional group label recorded in CSV for multi-section plots | `""` | No |
 | `--use_complex_case` / `--no-use_complex_case` | Explicitly select Complex or Simple | Simple for throughput, Verification with `--verify` | No |
 | `--verify` | Verify every row in one untimed CPU round trip | False | No |
 
@@ -177,8 +181,8 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 ### Output
 
-- CSV results: `results/{backend}_{size}.csv` (e.g., `results/simplestorage_small.csv`, `results/ray_baseline_medium.csv`)
-- Performance charts: `results/performance_comparison.pdf` and `results/performance_comparison.jpeg`
+- CSV results: `results/{backend}_{workload}_{size}.csv` (e.g., `results/simplestorage_simple_small.csv`, `results/ray_baseline_simple_medium.csv`)
+- Performance charts: `results/performance_comparison.png` and `results/performance_comparison.pdf`
 
 ### Ray Baseline
 
@@ -186,7 +190,7 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 ### draw_figure.py
 
-After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`) and generates grouped bar charts (`performance_comparison.pdf` and `performance_comparison.jpeg`) comparing total throughput (Gbps) across backends and data sizes. Pass `--drop_worst=1` when plotting raw multi-iteration CSVs to exclude the slowest iteration per configuration.
+After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`), generates a 3-column (`PUT`, `GET`, `Total`) grouped bar chart (1 row per `workload` present in the directory; `.png` and `.pdf`), and prints a Markdown summary table. Pass `--drop_worst=1` to exclude the slowest iteration per CSV, `--title` / `--subtitle` to annotate hardware and methodology, and `--compare BASELINE TARGET` to draw speedup badges between two labels.
 
 ## Examples
 
@@ -240,12 +244,17 @@ Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per s
 
 | Column | Description |
 |--------|-------------|
-| `backend` | Backend name |
+| `label` | Display label used in legends and tables (e.g., `SimpleStorage (ZMQ)`, `MooncakeStore (RDMA)`) |
+| `workload` | Workload type (`Simple` or `Complex`) |
+| `size_label` | Workload size label (e.g., `Small`, `Medium`, `Large`) |
+| `group` | Optional section label for multi-section plots |
+| `backend` | Storage backend name |
 | `device` | Device type |
-| `use_gdr` | Whether GPUDirect RDMA is enabled |
+| `use_gdr` | Whether GPUDirect RDMA is enabled (`perftest.py` only) |
 | `total_data_size_gb` | Data size in GB |
 | `put_time` | PUT duration (seconds) |
 | `get_time` | GET duration (seconds) |
 | `put_gbit_per_sec` | PUT throughput (Gbps) |
 | `get_gbit_per_sec` | GET throughput (Gbps) |
+| `total_gbit_per_sec` | Round-trip total throughput (Gbps) |
 | `total_gbit_per_sec` | Round-trip throughput (Gbps) |

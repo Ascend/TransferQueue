@@ -35,8 +35,10 @@ declare -a SETTINGS=(
 # Complex case flag
 if [[ "${USE_COMPLEX_CASE}" == "true" ]]; then
     COMPLEX_FLAG="--use_complex_case"
+    WORKLOAD_TAG="complex"
 else
     COMPLEX_FLAG=""
+    WORKLOAD_TAG="simple"
 fi
 
 if [[ "${VERIFY}" == "true" ]]; then
@@ -61,7 +63,7 @@ for backend in "${BACKEND_LIST[@]}"; do
 
     for setting in "${SETTINGS[@]}"; do
         IFS=',' read -r batch_size field_num seq_len name <<< "$setting"
-        output_csv="${RESULTS_DIR}/${backend,,}_${name,,}.csv"
+        output_csv="${RESULTS_DIR}/${backend,,}_${WORKLOAD_TAG}_${name,,}.csv"
 
         echo "  Setting: ${name} (batch=${batch_size}, fields=${field_num}, seq=${seq_len})"
 
@@ -71,6 +73,7 @@ for backend in "${BACKEND_LIST[@]}"; do
             --global_batch_size="${batch_size}" --field_num="${field_num}" --seq_len="${seq_len}" \
             --num_test_iterations="${NUM_TEST_ITERATIONS}" \
             --head_node_ip="${HEAD_NODE_IP}" --worker_node_ip="${WORKER_NODE_IP}" \
+            --size_label="${name}" \
             --output_csv="${output_csv}" \
             ${COMPLEX_FLAG}
 
@@ -84,7 +87,7 @@ echo "Testing backend: Ray (baseline)"
 echo "=========================================="
 for setting in "${SETTINGS[@]}"; do
     IFS=',' read -r batch_size field_num seq_len name <<< "$setting"
-    output_csv="${RESULTS_DIR}/ray_baseline_${name,,}.csv"
+    output_csv="${RESULTS_DIR}/ray_baseline_${WORKLOAD_TAG}_${name,,}.csv"
 
     echo "  Setting: ${name} (batch=${batch_size}, fields=${field_num}, seq=${seq_len})"
 
@@ -92,6 +95,7 @@ for setting in "${SETTINGS[@]}"; do
         --global_batch_size="${batch_size}" --field_num="${field_num}" --seq_len="${seq_len}" \
         --num_test_iterations="${NUM_TEST_ITERATIONS}" \
         --head_node_ip="${HEAD_NODE_IP}" --worker_node_ip="${WORKER_NODE_IP}" \
+        --size_label="${name}" \
         --output_csv="${output_csv}" \
         ${COMPLEX_FLAG}
 done

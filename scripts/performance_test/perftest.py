@@ -374,6 +374,10 @@ class TQThroughputTester:
         worker_node_ip: str | None = None,
         output_csv: str | None = None,
         use_complex_case: bool = False,
+        overrides: list[str] | None = None,
+        label: str | None = None,
+        size_label: str | None = None,
+        group: str = "",
     ):
         """Initialize the throughput tester.
 
@@ -390,10 +394,16 @@ class TQThroughputTester:
             worker_node_ip: Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore)
             output_csv: Path to output CSV file (optional)
             use_complex_case: Whether to use complex test case (nested + nontensor fields)
+            overrides: Optional OmegaConf dotlist overrides
+                (e.g. ``["backend.SimpleStorage.payload_transfer.backend=mooncake_te"]``)
+            label: Optional display label written to the CSV ``label`` column
+            size_label: Optional size label written to the CSV ``size_label`` column (e.g. "Small", "Medium", "Large")
+            group: Optional group label written to the CSV ``group`` column for multi-section plots
         """
         self.backend_config_path = backend_config_path
         self.backend_override = backend
         self.controller_backend_override = controller_backend
+        self.overrides = overrides or []
         self.device = device
         self.global_batch_size = global_batch_size
         self.field_num = field_num
@@ -403,6 +413,8 @@ class TQThroughputTester:
         self.worker_node_ip = worker_node_ip
         self.output_csv = output_csv
         self.use_complex_case = use_complex_case
+        self.size_label = size_label
+        self.group = group
 
         # Prepare full config for tq.init()
         self.full_config = self._prepare_config()
@@ -412,6 +424,7 @@ class TQThroughputTester:
 
         # GDR is configured via backend.MooncakeStore.use_gdr (no separate CLI flag).
         self.use_gdr = bool(self.full_config["backend"].get("MooncakeStore", {}).get("use_gdr", False))
+        self.label = label or self._default_label()
 
         # Yuanrong always runs inter-node; MooncakeStore runs inter-node when worker_node_ip is provided.
         self.use_inter_node = self.backend == "Yuanrong" or (
@@ -442,6 +455,28 @@ class TQThroughputTester:
                     f"(CUDA tensors are needed for the GDR path), got '{self.device}'."
                 )
 
+    def _default_label(self) -> str:
+        """Derive a descriptive display label from the resolved backend configuration."""
+        if self.backend == "SimpleStorage":
+            pt_cfg = self.full_config["backend"].get("SimpleStorage", {}).get("payload_transfer") or {}
+            pt_backend = str(pt_cfg.get("backend", "zmq")).lower()
+            if pt_backend == "zmq":
+                return "SimpleStorage (ZMQ)"
+            if pt_backend == "mooncake_te":
+                proto = str((pt_cfg.get("mooncake_te") or {}).get("protocol", "auto")).upper()
+                if proto in {"RDMA", "TCP"}:
+                    return f"SimpleStorage (MooncakeTE {proto})"
+                return "SimpleStorage (MooncakeTE)"
+            return f"SimpleStorage ({pt_backend})"
+        if self.backend == "MooncakeStore":
+            if self.use_gdr:
+                return "MooncakeStore (GDR)"
+            proto = str(self.full_config["backend"].get("MooncakeStore", {}).get("protocol", "")).upper()
+            return f"MooncakeStore ({proto})" if proto in {"RDMA", "TCP"} else "MooncakeStore"
+        if self.backend == "Yuanrong":
+            return "openYuanrong"
+        return self.backend
+
     def _prepare_config(self) -> dict[str, Any]:
         """Prepare the config by directly reading the backend_config file.
 
@@ -450,6 +485,11 @@ class TQThroughputTester:
         """
         # Directly read the backend_config file, no merging with default
         config = OmegaConf.load(self.backend_config_path)
+
+        # Apply arbitrary OmegaConf dotlist overrides before explicit CLI flags.
+        if self.overrides:
+            config = OmegaConf.merge(config, OmegaConf.from_dotlist(self.overrides))
+            logger.info(f"Applied config overrides: {self.overrides}")
 
         # Override storage_backend if specified via CLI
         if self.backend_override is not None:
@@ -641,7 +681,12 @@ class TQThroughputTester:
         logger.info("=" * 60)
 
         # Return results (only Gb/s for CSV, not GB/s)
+        size_label = self.size_label or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
         return {
+            "label": self.label,
+            "workload": "Complex" if self.use_complex_case else "Simple",
+            "size_label": size_label,
+            "group": self.group,
             "backend": self.backend,
             "device": self.device,
             "use_gdr": self.use_gdr,
@@ -750,6 +795,33 @@ def main() -> None:
         help="Path to output CSV file (optional)",
     )
     parser.add_argument(
+        "--override",
+        action="append",
+        default=[],
+        help=(
+            "OmegaConf dotlist config override "
+            "(repeatable, e.g. backend.SimpleStorage.payload_transfer.backend=mooncake_te)"
+        ),
+    )
+    parser.add_argument(
+        "--label",
+        type=str,
+        default=None,
+        help="Display label recorded in CSV for plotting (auto-derived from config if omitted)",
+    )
+    parser.add_argument(
+        "--size_label",
+        type=str,
+        default=None,
+        help="Workload size label recorded in CSV for plotting (e.g. Small, Medium, Large)",
+    )
+    parser.add_argument(
+        "--group",
+        type=str,
+        default="",
+        help="Optional group header recorded in CSV for multi-section plotting",
+    )
+    parser.add_argument(
         "--use_complex_case",
         action=argparse.BooleanOptionalAction,
         help="Select Complex or Simple explicitly, overriding the default mixed-dtype case with --verify",
@@ -782,6 +854,10 @@ def main() -> None:
         worker_node_ip=args.worker_node_ip,
         output_csv=args.output_csv,
         use_complex_case=bool(args.use_complex_case),
+        overrides=args.override,
+        label=args.label,
+        size_label=args.size_label,
+        group=args.group,
     )
 
     try:
