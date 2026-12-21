@@ -31,11 +31,10 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Moo
 | `protocol` | `auto` | `auto` selects RDMA when active HCAs exist and warns + falls back to Mooncake TCP; `rdma` fails fast if no matching active HCA exists or `MC_FORCE_TCP` is set; `tcp` forces Mooncake TCP (via temporary `MC_FORCE_TCP=1`). Client and StorageUnits validate protocol consistency at initialization. |
 | `local_hostname` | `null` | Optional local bind/segment host override. When unset on IPv6-only management hosts with RDMA, auto-resolves an active RoCE netdev IPv4 address for `P2PHANDSHAKE` compatibility. |
 | `devices` | `null` | Comma-separated RDMA HCA whitelist (**takes priority over `TQ_RDMA_DEVICES`**). Strips `:port` suffixes and filters out `DOWN` ports consistently on both client and server. |
-| `client_buffer_pool_bytes` | `536870912` (512 MiB) | Total pre-registered staging pool **per client** (multiplies by co-located ranks per node). **High impact on large-batch throughput and concurrency.** |
-| `client_buffer_slot_bytes` | `null` | Optional per-slot size inside the client staging pool (`0 < slot <= min(client_buffer_pool_bytes, server_buffer_bytes)`). When `null`, each slot matches `server_buffer_bytes` capped by `client_buffer_pool_bytes` (default: `16 × 32 MiB`). |
-| `server_buffer_bytes` | `33554432` (32 MiB) | Pre-registered staging window size per StorageUnit (also sets the max bytes per RDMA window). A smaller client slot splits each window into multiple transfers. |
+| `client_buffer_pool_bytes` | `536870912` (512 MiB) | Total pre-registered staging buffer pool **per client** (multiplies by co-located ranks per node). **High impact on large-batch throughput and concurrency.** |
+| `client_buffer_bytes` | `null` | Optional per-request buffer size carved from the client pool (`0 < client_buffer_bytes <= min(client_buffer_pool_bytes, server_buffer_bytes)`). When `null`, matches `server_buffer_bytes` capped by `client_buffer_pool_bytes` (default: `16 × 32 MiB`). |
+| `server_buffer_bytes` | `33554432` (32 MiB) | Size of the single pre-registered staging buffer per StorageUnit (also sets the max bytes exposed per RDMA round). A smaller `client_buffer_bytes` splits each server buffer into multiple transfers. |
 | `inline_threshold_bytes` | `163840` (160 KiB) | Encoded per-SU payloads `<=` this limit travel inline over persistent TCP signaling in 1 RTT without RDMA staging. **High impact on small-payload latency.** |
-| `max_isolated_windows` | `8` | Max replacement staging windows a StorageUnit may allocate after unconfirmed client disconnects/timeouts before entering sticky fatal state. |
 
 #### Mooncake Environment Variables & Internal Constants
 
@@ -43,9 +42,10 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Moo
 |---|---|---|---|
 | `MC_TRANSFER_TIMEOUT` | Environment | `30` (s, Mooncake C++) | Native Mooncake TE timeout. Server automatically sets `confirm_grace_timeout_s = MC_TRANSFER_TIMEOUT + 5s`. |
 | `MC_FORCE_TCP` / `MC_FORCE_HCA` | Environment | *(unset)* | Standard Mooncake transport overrides (`MC_FORCE_TCP` unconditionally takes precedence over `MC_FORCE_HCA` and HCA discovery). |
+| `SERVER_MAX_ISOLATED_BUFFERS` | `mooncake_te/server.py` | `8` | Safety cap on replacement staging buffers a StorageUnit may allocate after unconfirmed client disconnects/timeouts before entering sticky fatal state. |
 | `_COPY_EXECUTOR_WORKERS` | `mooncake_te/client.py` | `8` | Client thread pool size for host staging copies. |
 | `_CLIENT_COPY_TORCH_THREADS` | `mooncake_te/client.py` | `2` | Per-worker PyTorch OpenMP thread cap on client `_copy_executor` (`min(2, TQ_NUM_THREADS, CPU_COUNT)`). Prevents `8 × 8 = 64` OpenMP thread oversubscription per client while preserving multi-MB `torch.copy_` throughput on GET. |
-| `_rdma_executor` workers | `mooncake_te/client.py` | `max(4, pool.num_slots)` | Thread pool for blocking native `transfer_sync_write` / `transfer_sync_read` calls; automatically sized to active lease concurrency. |
+| `_rdma_executor` workers | `mooncake_te/client.py` | `max(4, pool.num_slots)` | Thread pool for blocking native `transfer_sync_write` / `transfer_sync_read` calls; automatically sized to active buffer concurrency. |
 
 ---
 
@@ -53,17 +53,17 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Moo
 
 **Testbed & Methodology**: All measurements below ran across two dual-socket L20 nodes connected via 8×400G RoCE (`mlx5_1`–`mlx5_8`), with **16 StorageUnits pinned to local NUMA/NICs on Node A** and **Client(s) on Node B** (100% verified `protocol=rdma`, 0 errors, 0 slot timeouts). Because unpinned client CPU/NIC placement can vary across separate processes (single-client bulk traffic may land on one NUMA socket's 4 NICs), all direct A/B comparisons below were measured back-to-back within the same cluster or alternating within the same client process.
 
-### 2.1 Staging Pool, Slot Size & SU Window (`client_buffer_pool_bytes`, `client_buffer_slot_bytes`, `server_buffer_bytes`)
+### 2.1 Staging Pool & Client/Server Buffer Size (`client_buffer_pool_bytes`, `client_buffer_bytes`, `server_buffer_bytes`)
 
 **Takeaways**:
-- **Default `32 MiB` SU window + `512 MiB` client pool (`16 × 32 MiB`)** aligns client slots 1:1 with SU windows, halves SU pinned memory (`512 MiB` vs `1 GiB` across 16 SUs), and matches `64 MiB` windows in steady-state throughput.
-- **Avoid starving single-client concurrency (`num_slots < active SUs`)**: Each active per-SU RDMA request borrows one client slot for its duration. If you raise `server_buffer_bytes` to `64 MiB` on a 16-SU cluster, either raise `client_buffer_pool_bytes` to `1 GiB` (`16 × 64 MiB`) or set `client_buffer_slot_bytes: 33554432` (`16 × 32 MiB`)—unless many co-located clients already saturate all SUs together.
+- **Default `32 MiB` SU buffer + `512 MiB` client pool (`16 × 32 MiB`)** aligns client buffers 1:1 with SU buffers, halves SU pinned memory (`512 MiB` vs `1 GiB` across 16 SUs), and matches `64 MiB` server buffers in steady-state throughput.
+- **Avoid starving single-client concurrency (`num_buffers < active SUs`)**: Each active per-SU RDMA request borrows one client buffer for its duration. If you raise `server_buffer_bytes` to `64 MiB` on a 16-SU cluster, either raise `client_buffer_pool_bytes` to `1 GiB` (`16 × 64 MiB`) or set `client_buffer_bytes: 33554432` (`16 × 32 MiB`)—unless many co-located clients already saturate all SUs together.
 
-#### How `client_buffer_slot_bytes` Resolves
+#### How `client_buffer_bytes` Resolves
 
-With `client_buffer_slot_bytes: null`, slot size is `min(server_buffer_bytes, client_buffer_pool_bytes)`:
+With `client_buffer_bytes: null`, effective client buffer size is `min(server_buffer_bytes, client_buffer_pool_bytes)`:
 
-| `client_buffer_pool_bytes` | `server_buffer_bytes` | `client_buffer_slot_bytes` | Effective Client Slots |
+| `client_buffer_pool_bytes` | `server_buffer_bytes` | `client_buffer_bytes` | Effective Client Buffers |
 |---:|---:|---:|---:|
 | `512 MiB` *(default)* | `32 MiB` *(default)* | `null` | `16 × 32 MiB` |
 | `128 MiB` | `32 MiB` | `null` | `4 × 32 MiB` |
@@ -71,26 +71,26 @@ With `client_buffer_slot_bytes: null`, slot size is `min(server_buffer_bytes, cl
 | `512 MiB` | `64 MiB` | `32 MiB` | `16 × 32 MiB` |
 | `8 MiB` | `32 MiB` | `null` | `1 × 8 MiB` |
 
-#### SU Window Size (`64 MiB` vs `32 MiB`, Fixed `16 × 32 MiB` Client Slots)
+#### SU Buffer Size (`64 MiB` vs `32 MiB`, Fixed `16 × 32 MiB` Client Pool)
 
-Measured by alternating `64 MiB` and `32 MiB` SU windows inside the same client process (ABBA/BAAB, 8 steady-state rounds per window, 16 SUs):
+Measured by alternating `64 MiB` and `32 MiB` SU staging buffers inside the same client process (ABBA/BAAB, 8 steady-state rounds per setting, 16 SUs):
 
-| Workload | Window Confirmations / SU (`64 → 32 MiB`) | TE Calls / SU | PUT Median (`64 → 32 MiB`) | GET Median (`64 → 32 MiB`) |
+| Workload | Buffer Confirmations / SU (`64 → 32 MiB`) | TE Calls / SU | PUT Median (`64 → 32 MiB`) | GET Median (`64 → 32 MiB`) |
 |---|---:|---:|---:|---:|
 | **Simple Medium** (7.50 GB) | `8 → 15` | `15` (unchanged) | `320.9 → 322.5 ms` (+0.5%) | `4,314 → 4,322 ms` (+0.2%) |
 | **Simple Large** (54.93 GB) | `55 → 110` | `110` (unchanged) | `2,328 → 2,412 ms`\* (+3.6%) | `14,263 → 14,173 ms` (-0.6%) |
 
 *\*During alternating PUT/GET, the 16-way RDMA request phase itself was slightly faster at `32 MiB` (`1,914 → 1,878 ms`, -1.9%), with the extra variance occurring before the first request was dispatched; consecutive PUT verification without interleaved GET cleanup measured `290.6 → 283.9 ms` (-2.3%) on Medium and `1,851 → 1,845 ms` (-0.4%) on Large.*
 
-#### Slot Concurrency vs Chunk Size (`server_buffer_bytes = 64 MiB`, 16 SUs, Iters 2–5 Median)
+#### Client Buffer Concurrency vs Buffer Size (`server_buffer_bytes = 64 MiB`, 16 SUs, Iters 2–5 Median)
 
-| Client Pool = Slots × Slot | 1-Client Medium PUT / GET | 1-Client Large PUT / GET | 4-Client Large PUT / GET (agg) |
+| Client Pool (`Count × Buffer Size`) | 1-Client Medium PUT / GET | 1-Client Large PUT / GET | 4-Client Large PUT / GET (agg) |
 |---|---:|---:|---:|
-| **`512 MiB = 16 × 32 MiB`** (`slot=32 MiB`) | **270.5 ms (27.72 GB/s)** / 4,497 ms | 2,101 ms (26.15 GB/s)\* / **13,832 ms (3.98 GB/s)** | 7,105 ms (30.93 GB/s) / 20,006 ms (10.98 GB/s) |
-| `512 MiB = 8 × 64 MiB` (`slot=64 MiB`) | 358.2 ms (**20.94 GB/s, -24.5%**) / **4,019 ms** | 2,604 ms (**21.09 GB/s, -19.3%**) / 15,035 ms (`hget` +30%) | 6,990 ms (31.47 GB/s) / **18,905 ms (11.62 GB/s, +5.8%)** |
+| **`512 MiB = 16 × 32 MiB`** (`client_buffer_bytes=32 MiB`) | **270.5 ms (27.72 GB/s)** / 4,497 ms | 2,101 ms (26.15 GB/s)\* / **13,832 ms (3.98 GB/s)** | 7,105 ms (30.93 GB/s) / 20,006 ms (10.98 GB/s) |
+| `512 MiB = 8 × 64 MiB` (`client_buffer_bytes=64 MiB`) | 358.2 ms (**20.94 GB/s, -24.5%**) / **4,019 ms** | 2,604 ms (**21.09 GB/s, -19.3%**) / 15,035 ms (`hget` +30%) | 6,990 ms (31.47 GB/s) / **18,905 ms (11.62 GB/s, +5.8%)** |
 | **`1 GiB = 16 × 64 MiB`** | 282.5 ms (26.55 GB/s) / 4,706 ms | **1,784 ms (30.80 GB/s, +17.8%)** / 14,695 ms | **6,945 ms (31.64 GB/s)** / 21,109 ms (10.41 GB/s) |
 
-*\*In a separate back-to-back run on the same cluster, `16 × 32 MiB` reached `1,510 ms (36.39 GB/s)` on Large PUT due to cross-process NIC/NUMA placement differences. Within the same run, halving slots from 16 to 8 (`8 × 64 MiB`) forces a single client into two sequential waves across 16 SUs, whereas 4 clients (`4 × 8 = 32 >= 16` slots) keep all 16 SUs busy.*
+*\*In a separate back-to-back run on the same cluster, `16 × 32 MiB` reached `1,510 ms (36.39 GB/s)` on Large PUT due to cross-process NIC/NUMA placement differences. Within the same run, halving concurrent buffers from 16 to 8 (`8 × 64 MiB`) forces a single client into two sequential waves across 16 SUs, whereas 4 clients (`4 × 8 = 32 >= 16` buffers) keep all 16 SUs busy.*
 
 ### 2.2 Client Copy Threads (`_CLIENT_COPY_TORCH_THREADS`) & Copy Threshold (`_TORCH_COPY_MIN_BYTES`)
 
@@ -158,9 +158,9 @@ Cases that switched from RDMA to Inline under the actual threshold change (4 ind
 The numbers in Section 2 were measured on a **2-node, 16-SU** testbed (all 16 SUs on 1 node, `1/16` of the batch per SU). Do **not** treat those values as fixed presets across all cluster scales—at larger scale (e.g. **64 nodes with 1–8 SUs/node = 64–512 SUs**), optimal buffer granularity and SU count shift meaningfully:
 
 - **SUs per node (`num_data_storage_units`)**: Start around `2–4` SUs per node so both NUMA sockets and all nodes contribute aggregate bandwidth. Scaling to 8 SUs/node on 64 nodes (512 SUs) shrinks each per-SU slice 32× vs 16 SUs—turning medium batches into small fragments and multiplying RPC/QP fan-out.
-- **Per-client pool & slot granularity (`client_buffer_pool_bytes`, `client_buffer_slot_bytes`, `server_buffer_bytes`)**:
+- **Per-client pool & buffer granularity (`client_buffer_pool_bytes`, `client_buffer_bytes`, `server_buffer_bytes`)**:
   - `client_buffer_pool_bytes` is a **per-client** budget (`8 GPU ranks/node × 512 MiB = 4 GiB` pinned RAM per node). Do not naively scale it as `N_su × server_buffer_bytes` when `N_su` grows to hundreds.
-  - On large clusters (`128–256` SUs) with smaller per-SU slices and higher SU fan-out, explicitly setting smaller `client_buffer_slot_bytes` (e.g. `8–16 MiB`) and smaller `server_buffer_bytes` (e.g. `16–32 MiB`) increases concurrent slots per client without inflating host pinned RAM.
+  - On large clusters (`128–256` SUs) with smaller per-SU slices and higher SU fan-out, explicitly setting smaller `client_buffer_bytes` (e.g. `8–16 MiB`) and smaller `server_buffer_bytes` (e.g. `16–32 MiB`) increases concurrent client buffers without inflating host pinned RAM.
 - **Per-rank CPU contention**: With `_CLIENT_COPY_TORCH_THREADS = 2`, 8 co-located training/rollout ranks spawn at most `128` client OpenMP threads instead of `512`, leaving CPU headroom for trainers and inference engines.
 
 ## 4. Constants Intentionally Kept Fixed (Do Not Tune)
@@ -168,7 +168,7 @@ The numbers in Section 2 were measured on a **2-node, 16-SU** testbed (all 16 SU
 These hardware alignment and safety bounds should remain internal constants rather than user-facing tuning knobs:
 
 - **Memory/hardware alignment**: `_SLOT_ALIGN = 4 KiB` (OS page), `_THP_ALIGN = 2 MiB` (Linux transparent huge page), `>= 100 Gb/s` + `50%` high-speed HCA filter threshold.
-- **DMA safety timeouts**: `confirm_grace_timeout_s = MC_TRANSFER_TIMEOUT + 5s` and internal settle/shutdown timeouts (`0.5s / 2s / 5s / 10s`).
+- **DMA safety bounds**: `SERVER_MAX_ISOLATED_BUFFERS = 8`, `confirm_grace_timeout_s = MC_TRANSFER_TIMEOUT + 5s`, and internal settle/shutdown timeouts (`0.5s / 2s / 5s / 10s`).
 
 ## Related Docs
 

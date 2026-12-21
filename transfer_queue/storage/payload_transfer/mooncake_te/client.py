@@ -185,7 +185,7 @@ class MooncakeTEClient:
             device_name=device_str,
             numa_node=numa_node,
             pool_capacity_bytes=cfg.client_buffer_pool_bytes,
-            slot_bytes=cfg.client_slot_bytes,
+            slot_bytes=cfg.effective_client_buffer_bytes,
             max_isolated_slots=0,
         )
 

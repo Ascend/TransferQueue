@@ -49,10 +49,9 @@ _ENGINE_INIT_LOCK = threading.Lock()
 
 # Default tuning parameters.
 DEFAULT_TE_BUFFER_POOL_BYTES = 512 * 1024 * 1024  # 512 MiB client pool
-DEFAULT_TE_SERVER_BUFFER_BYTES = 32 * 1024 * 1024  # 32 MiB SU staging window
+DEFAULT_TE_SERVER_BUFFER_BYTES = 32 * 1024 * 1024  # 32 MiB SU staging buffer
 DEFAULT_TE_INLINE_THRESHOLD_BYTES = 160 * 1024  # 160 KiB
 DEFAULT_TE_MAX_PENDING_REQUESTS = 256
-DEFAULT_TE_MAX_ISOLATED_WINDOWS = 8  # Max replacement windows per SU on unconfirmed client disconnects
 _DEFAULT_MC_TRANSFER_TIMEOUT_S = 30.0
 _CONFIRM_GRACE_SLACK_S = 5.0
 _P2P_METADATA_SERVER = "P2PHANDSHAKE"
@@ -211,12 +210,11 @@ class MooncakeTESettings:
     devices: str | None = None
     affinity_plan: LocalAffinityPlan | None = None
     client_buffer_pool_bytes: int = DEFAULT_TE_BUFFER_POOL_BYTES
-    client_buffer_slot_bytes: int | None = None
+    client_buffer_bytes: int | None = None
     server_buffer_bytes: int = DEFAULT_TE_SERVER_BUFFER_BYTES
     inline_threshold_bytes: int = DEFAULT_TE_INLINE_THRESHOLD_BYTES
     request_timeout_s: float = 200.0
     confirm_grace_timeout_s: float = _DEFAULT_MC_TRANSFER_TIMEOUT_S + _CONFIRM_GRACE_SLACK_S
-    max_isolated_windows: int = DEFAULT_TE_MAX_ISOLATED_WINDOWS
     engine_factory: EngineFactory | None = None
 
     @classmethod
@@ -239,11 +237,10 @@ class MooncakeTESettings:
 
         raw_pool = te_conf.get("client_buffer_pool_bytes")
         pool_bytes = DEFAULT_TE_BUFFER_POOL_BYTES if raw_pool is None else int(raw_pool)
-        raw_slot = te_conf.get("client_buffer_slot_bytes")
-        slot_bytes = None if raw_slot is None else int(raw_slot)
+        raw_client_buf = te_conf.get("client_buffer_bytes")
+        client_buffer_bytes = None if raw_client_buf is None else int(raw_client_buf)
         server_buffer_bytes = int(te_conf.get("server_buffer_bytes", DEFAULT_TE_SERVER_BUFFER_BYTES))
         inline_threshold_bytes = int(te_conf.get("inline_threshold_bytes", DEFAULT_TE_INLINE_THRESHOLD_BYTES))
-        max_isolated_windows = int(te_conf.get("max_isolated_windows", DEFAULT_TE_MAX_ISOLATED_WINDOWS))
 
         raw_timeout = te_conf.get("request_timeout_s")
         timeout = (
@@ -262,22 +259,19 @@ class MooncakeTESettings:
         ):
             if val <= 0:
                 raise ValueError(f"{name} must be > 0, got {val}")
-        for name, val in (
-            ("inline_threshold_bytes", inline_threshold_bytes),
-            ("max_isolated_windows", max_isolated_windows),
-        ):
-            if val < 0:
-                raise ValueError(f"{name} must be >= 0, got {val}")
-        if slot_bytes is not None:
-            if slot_bytes <= 0:
-                raise ValueError(f"client_buffer_slot_bytes must be > 0, got {slot_bytes}")
-            if slot_bytes > pool_bytes:
+        if inline_threshold_bytes < 0:
+            raise ValueError(f"inline_threshold_bytes must be >= 0, got {inline_threshold_bytes}")
+        if client_buffer_bytes is not None:
+            if client_buffer_bytes <= 0:
+                raise ValueError(f"client_buffer_bytes must be > 0, got {client_buffer_bytes}")
+            if client_buffer_bytes > pool_bytes:
                 raise ValueError(
-                    f"client_buffer_slot_bytes ({slot_bytes}) must be <= client_buffer_pool_bytes ({pool_bytes})"
+                    f"client_buffer_bytes ({client_buffer_bytes}) must be <= client_buffer_pool_bytes ({pool_bytes})"
                 )
-            if slot_bytes > server_buffer_bytes:
+            if client_buffer_bytes > server_buffer_bytes:
                 raise ValueError(
-                    f"client_buffer_slot_bytes ({slot_bytes}) must be <= server_buffer_bytes ({server_buffer_bytes})"
+                    f"client_buffer_bytes ({client_buffer_bytes}) must be <= "
+                    f"server_buffer_bytes ({server_buffer_bytes})"
                 )
 
         return cls(
@@ -287,12 +281,11 @@ class MooncakeTESettings:
             devices=normalize_device_filter(te_conf.get("devices")),
             affinity_plan=affinity_plan,
             client_buffer_pool_bytes=pool_bytes,
-            client_buffer_slot_bytes=slot_bytes,
+            client_buffer_bytes=client_buffer_bytes,
             server_buffer_bytes=server_buffer_bytes,
             inline_threshold_bytes=inline_threshold_bytes,
             request_timeout_s=timeout,
             confirm_grace_timeout_s=grace,
-            max_isolated_windows=max_isolated_windows,
             engine_factory=engine_factory,
         )
 
@@ -302,10 +295,10 @@ class MooncakeTESettings:
         return max(DEFAULT_MAX_FRAME_BYTES, self.inline_threshold_bytes + 16 * 1024 * 1024)
 
     @property
-    def client_slot_bytes(self) -> int:
-        """Match the SU window by default, capped by the client pool capacity."""
-        if self.client_buffer_slot_bytes is not None:
-            return self.client_buffer_slot_bytes
+    def effective_client_buffer_bytes(self) -> int:
+        """Return the per-request client buffer size (matches ``server_buffer_bytes`` capped by pool)."""
+        if self.client_buffer_bytes is not None:
+            return self.client_buffer_bytes
         return min(self.server_buffer_bytes, self.client_buffer_pool_bytes)
 
 

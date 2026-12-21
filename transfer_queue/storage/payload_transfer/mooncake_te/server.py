@@ -15,14 +15,14 @@
 
 """Server-side Mooncake TransferEngine endpoint for one SimpleStorageUnit.
 
-- Pre-registers one fixed staging window (``server_buffer_bytes``) and serves
-  PUT/UPDATE/GET requests serially over that window.
+- Pre-registers one fixed staging buffer (``server_buffer_bytes``) and serves
+  PUT/UPDATE/GET requests serially over that buffer.
 - Only clients initiate one-sided RDMA WRITE (PUT/UPDATE) and READ (GET).
 - Every exposed chunk carries a fresh monotonically increasing ``lease_id`` bound to the active
   TCP connection; stale or foreign ``WindowAck`` frames receive ``ErrorResp``.
-- If confirmation is lost after exposing the window (client disconnect or grace timeout), the
-  server permanently isolates that window (keeping it mapped and registered until process exit)
-  and allocates a fresh replacement window (up to ``max_isolated_windows``) so one crashing
+- If confirmation is lost after exposing the buffer (client disconnect or grace timeout), the
+  server permanently isolates that buffer (keeping it mapped and registered until process exit)
+  and allocates a fresh replacement buffer (up to ``SERVER_MAX_ISOLATED_BUFFERS``) so one crashing
   client never takes down the StorageUnit.
 """
 
@@ -82,6 +82,9 @@ from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
 
+# Maximum isolated replacement staging buffers per StorageUnit on unconfirmed client failures.
+SERVER_MAX_ISOLATED_BUFFERS = 8
+
 
 class _ExposeStatus(enum.Enum):
     """Unified outcome for exposing the SU fixed window and awaiting client settlement."""
@@ -140,7 +143,7 @@ class MooncakeTEServer:
         self._engine: TransferEngineProtocol | None = None
         self._pool: RegisteredBufferPool | None = None
         self._window_lease: BufferLease | None = None
-        self._isolated_window_count = 0
+        self._isolated_buffer_count = 0
 
         self._engine, self._segment_name, self._actual_protocol, self._pool = init_engine_and_pool(
             cfg,
@@ -235,10 +238,10 @@ class MooncakeTEServer:
         return lease.ptr
 
     @property
-    def isolated_window_count(self) -> int:
-        """Return the count of permanently isolated windows after unconfirmed client failures."""
+    def isolated_buffer_count(self) -> int:
+        """Return the count of permanently isolated staging buffers after unconfirmed client failures."""
         with self._state_lock:
-            return self._isolated_window_count
+            return self._isolated_buffer_count
 
     def _resolve_host(self, address: Any, protocol: str, device_str: str) -> str:
         if self._cfg.local_hostname and self._cfg.local_hostname.strip():
@@ -300,8 +303,8 @@ class MooncakeTEServer:
             self._pool = None
             self._window_lease = None
             if not already_stopping and old_lease is not None:
-                self._isolated_window_count += 1
-            isolated_count = self._isolated_window_count
+                self._isolated_buffer_count += 1
+            isolated_count = self._isolated_buffer_count
 
         # Isolate before closing so the arena (and engine via _unregister closure) stays pinned until exit.
         if old_lease is not None:
@@ -314,9 +317,9 @@ class MooncakeTEServer:
             return
         if self._closed or self._fatal_reason is not None:
             return
-        if isolated_count > self._cfg.max_isolated_windows:
+        if isolated_count > SERVER_MAX_ISOLATED_BUFFERS:
             self._trigger_fatal(
-                f"{reason}; isolated window cap exceeded ({isolated_count} > {self._cfg.max_isolated_windows})"
+                f"{reason}; isolated buffer cap exceeded ({isolated_count} > {SERVER_MAX_ISOLATED_BUFFERS})"
             )
             return
 
@@ -349,10 +352,10 @@ class MooncakeTEServer:
             self._window_lease = new_lease
 
         logger.error(
-            "[%s]: isolated unconfirmed SU window #%d/%d (old_addr=%s) and allocated replacement (new_addr=%s): %s",
+            "[%s]: isolated unconfirmed SU buffer #%d/%d (old_addr=%s) and allocated replacement (new_addr=%s): %s",
             self._cfg.owner_id,
             isolated_count,
-            self._cfg.max_isolated_windows,
+            SERVER_MAX_ISOLATED_BUFFERS,
             hex(old_lease.ptr) if old_lease is not None else "none",
             hex(new_lease.ptr),
             reason,

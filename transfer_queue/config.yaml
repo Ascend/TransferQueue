@@ -46,16 +46,14 @@ backend:
         local_hostname: null
         # Comma-separated RDMA HCA whitelist, e.g. "mlx5_0,mlx5_1" (null = auto-discover).
         devices: null
-        # Client pre-registered staging pool size in bytes (default: 512 MiB).
+        # Total pre-registered RDMA buffer pool per client (512 MiB).
         client_buffer_pool_bytes: 536870912
-        # A null slot size follows server_buffer_bytes, capped by client_buffer_pool_bytes.
-        client_buffer_slot_bytes: null
-        # Pre-registered staging window per StorageUnit (32 MiB).
+        # Per-request buffer size carved from the client pool (null = match server_buffer_bytes).
+        client_buffer_bytes: null
+        # Single pre-registered RDMA staging buffer per StorageUnit (32 MiB).
         server_buffer_bytes: 33554432
         # Encoded payloads up to this size per StorageUnit travel inline over TCP (160 KiB).
         inline_threshold_bytes: 163840
-        # Max isolated window replacements per StorageUnit before failing (default: 8).
-        max_isolated_windows: 8
 
     # Linux StorageUnit NUMA CPU & RDMA NIC affinity: auto (RDMA only), true, or false.
     affinity:

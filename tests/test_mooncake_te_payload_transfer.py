@@ -54,6 +54,7 @@ from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     prepare_payload_plan,
 )
+from transfer_queue.storage.payload_transfer.mooncake_te import server as mc_server
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
 from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     GetReq,
@@ -230,12 +231,11 @@ def _te(
     local_hostname: str = "127.0.0.1",
     devices: str | None = None,
     buffer_pool_bytes: int = 256 * 1024,
-    client_buffer_slot_bytes: int | None = None,
+    client_buffer_bytes: int | None = None,
     server_buffer_bytes: int = 64 * 1024,
     inline_threshold_bytes: int = 1024,
     request_timeout_s: float = 10.0,
     confirm_grace_timeout_s: float | None = 1.0,
-    max_isolated_windows: int = 8,
     affinity_plan: LocalAffinityPlan | None = None,
     unregister_rc: int = 0,
     topology_json: str | None = None,
@@ -247,12 +247,11 @@ def _te(
             "local_hostname": local_hostname,
             "devices": devices,
             "client_buffer_pool_bytes": buffer_pool_bytes,
-            "client_buffer_slot_bytes": client_buffer_slot_bytes,
+            "client_buffer_bytes": client_buffer_bytes,
             "server_buffer_bytes": server_buffer_bytes,
             "inline_threshold_bytes": inline_threshold_bytes,
             "request_timeout_s": request_timeout_s,
             "confirm_grace_timeout_s": confirm_grace_timeout_s,
-            "max_isolated_windows": max_isolated_windows,
         },
         affinity_plan=affinity_plan,
         engine_factory=lambda: FakeTransferEngine(fabric, unregister_rc=unregister_rc, topology_json=topology_json),
@@ -381,7 +380,7 @@ async def test_inline_and_multichunk_put_update_get():
             return PayloadReply(meta={"op": h.operation.value})
         return PayloadReply(meta={"ok": True}, payload=stored[idx])
 
-    # Asymmetric windows: SU window = 64 KiB, Client slot = 16 KiB, inline threshold = 8 KiB.
+    # Asymmetric buffers: SU buffer = 64 KiB, Client buffer = 16 KiB, inline threshold = 8 KiB.
     srv = _te(
         "srv-stream", fabric, buffer_pool_bytes=64 * 1024, server_buffer_bytes=64 * 1024, inline_threshold_bytes=8192
     )
@@ -389,7 +388,7 @@ async def test_inline_and_multichunk_put_update_get():
         "cli-stream",
         fabric,
         buffer_pool_bytes=64 * 1024,
-        client_buffer_slot_bytes=16 * 1024,
+        client_buffer_bytes=16 * 1024,
         inline_threshold_bytes=8192,
     )
     cli.start_client()
@@ -456,7 +455,7 @@ async def test_inline_and_multichunk_put_update_get():
         torch.testing.assert_close(got_upd.payload["x"], updated)
 
         assert cli.buffer_pool is not None and cli.buffer_pool.active_slots == 0
-        assert srv._server.isolated_window_count == 0
+        assert srv._server.isolated_buffer_count == 0
     finally:
         release_cancel.set()
         cli.shutdown()
@@ -477,25 +476,25 @@ def test_mooncake_te_defaults_match_yaml():
     te_config = config.backend.SimpleStorage.payload_transfer.mooncake_te
     assert mc_utils.MooncakeTESettings.from_config(owner_id="defaults", config=te_config) == defaults
     assert defaults.client_buffer_pool_bytes == 512 * 1024 * 1024
-    assert defaults.client_buffer_slot_bytes is None
-    assert defaults.client_slot_bytes == defaults.server_buffer_bytes == 32 * 1024 * 1024
+    assert defaults.client_buffer_bytes is None
+    assert defaults.effective_client_buffer_bytes == defaults.server_buffer_bytes == 32 * 1024 * 1024
     assert defaults.inline_threshold_bytes == 160 * 1024
 
 
 @pytest.mark.parametrize(
-    ("pool_mib", "window_mib", "slot_mib", "expected_mib"),
+    ("pool_mib", "server_mib", "client_mib", "expected_mib"),
     [(128, 32, None, 32), (512, 64, None, 64), (8, 32, None, 8), (512, 32, 16, 16)],
 )
-def test_client_slot_size(pool_mib, window_mib, slot_mib, expected_mib):
+def test_client_buffer_size(pool_mib, server_mib, client_mib, expected_mib):
     cfg = mc_utils.MooncakeTESettings.from_config(
-        owner_id="slot-size",
+        owner_id="buffer-size",
         config={
             "client_buffer_pool_bytes": pool_mib << 20,
-            "server_buffer_bytes": window_mib << 20,
-            "client_buffer_slot_bytes": None if slot_mib is None else slot_mib << 20,
+            "server_buffer_bytes": server_mib << 20,
+            "client_buffer_bytes": None if client_mib is None else client_mib << 20,
         },
     )
-    assert cfg.client_slot_bytes == expected_mib << 20
+    assert cfg.effective_client_buffer_bytes == expected_mib << 20
 
 
 def test_config_and_host_resolution(tmp_path, monkeypatch):
@@ -508,7 +507,6 @@ def test_config_and_host_resolution(tmp_path, monkeypatch):
                 "devices": ["mlx5_1:1", "mlx5_2:1"],
                 "client_buffer_pool_bytes": 128 * 1024,
                 "server_buffer_bytes": 32 * 1024,
-                "max_isolated_windows": 4,
             },
         }
     }
@@ -518,23 +516,22 @@ def test_config_and_host_resolution(tmp_path, monkeypatch):
     assert cfg.protocol == "rdma"
     assert cfg.devices == "mlx5_1,mlx5_2"
     assert cfg.server_buffer_bytes == 32 * 1024
-    assert cfg.max_isolated_windows == 4
-    assert cfg.client_buffer_slot_bytes is None
-    assert cfg.client_slot_bytes == 32 * 1024
+    assert cfg.client_buffer_bytes is None
+    assert cfg.effective_client_buffer_bytes == 32 * 1024
 
-    with pytest.raises(ValueError, match="client_buffer_slot_bytes"):
-        mc_utils.MooncakeTESettings.from_config(owner_id="bad-slot-zero", config={"client_buffer_slot_bytes": 0})
-    with pytest.raises(ValueError, match="client_buffer_slot_bytes"):
+    with pytest.raises(ValueError, match="client_buffer_bytes"):
+        mc_utils.MooncakeTESettings.from_config(owner_id="bad-buf-zero", config={"client_buffer_bytes": 0})
+    with pytest.raises(ValueError, match="client_buffer_bytes"):
         mc_utils.MooncakeTESettings.from_config(
-            owner_id="bad-slot-gt-pool",
-            config={"client_buffer_pool_bytes": 64 * 1024, "client_buffer_slot_bytes": 128 * 1024},
+            owner_id="bad-buf-gt-pool",
+            config={"client_buffer_pool_bytes": 64 * 1024, "client_buffer_bytes": 128 * 1024},
         )
     with pytest.raises(ValueError, match="server_buffer_bytes"):
         mc_utils.MooncakeTESettings.from_config(
-            owner_id="bad-slot-gt-server",
+            owner_id="bad-buf-gt-server",
             config={
                 "client_buffer_pool_bytes": 512 * 1024 * 1024,
-                "client_buffer_slot_bytes": 128 * 1024 * 1024,
+                "client_buffer_bytes": 128 * 1024 * 1024,
                 "server_buffer_bytes": 64 * 1024 * 1024,
             },
         )
@@ -880,7 +877,6 @@ async def test_rdma_failure_isolates_client_and_su_window():
             server_buffer_bytes=32 * 1024,
             inline_threshold_bytes=0,
             confirm_grace_timeout_s=0.3,
-            max_isolated_windows=2,
         )
         cli_a = _te(
             "cli-a", fabric, buffer_pool_bytes=64 * 1024, server_buffer_bytes=32 * 1024, inline_threshold_bytes=0
@@ -922,7 +918,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
 
             await asyncio.sleep(0.06)
             assert srv.fatal_error is None
-            assert srv._server.isolated_window_count == 1  # type: ignore[union-attr]
+            assert srv._server.isolated_buffer_count == 1  # type: ignore[union-attr]
             addr_1 = srv._server.window_address  # type: ignore[union-attr]
             assert addr_1 != addr_0
 
@@ -949,7 +945,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
                 assert cli_r.fatal_error is not None
                 await asyncio.sleep(0.06)
                 assert srv.fatal_error is None
-                assert srv._server.isolated_window_count == 2  # type: ignore[union-attr]
+                assert srv._server.isolated_buffer_count == 2  # type: ignore[union-attr]
                 addr_2 = srv._server.window_address  # type: ignore[union-attr]
                 assert addr_2 not in (addr_0, addr_1)
             finally:
@@ -964,8 +960,9 @@ async def test_rdma_failure_isolates_client_and_su_window():
 
 
 @pytest.mark.asyncio
-async def test_su_exceeding_max_isolated_windows_enters_sticky_fatal():
-    """Exceeding max_isolated_windows keeps isolated windows pinned, drains queue, and serves 1-RTT fatal ErrorResp."""
+async def test_su_exceeding_max_isolated_buffers_enters_sticky_fatal(monkeypatch):
+    """Exceeding SERVER_MAX_ISOLATED_BUFFERS keeps buffers pinned, drains queue, and returns 1-RTT fatal ErrorResp."""
+    monkeypatch.setattr(mc_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
     with _reap_test_retained_arenas():
         fabric2 = FakeRdmaFabric()
         srv_cap = _te(
@@ -976,7 +973,6 @@ async def test_su_exceeding_max_isolated_windows_enters_sticky_fatal():
             inline_threshold_bytes=0,
             request_timeout_s=0.08,
             confirm_grace_timeout_s=0.08,
-            max_isolated_windows=1,
         )
         cli_queued = _te(
             "cli-queued",
@@ -1034,12 +1030,12 @@ async def test_su_exceeding_max_isolated_windows_enters_sticky_fatal():
                     await asyncio.sleep(0.06)
                 assert srv_cap.fatal_error is not None
                 assert queued_task is not None
-                with pytest.raises(TransferError, match="isolated window cap exceeded") as queued_exc:
+                with pytest.raises(TransferError, match="isolated buffer cap exceeded") as queued_exc:
                     await queued_task
                 assert queued_exc.value.transient is False
                 assert cli_queued.fatal_error is None
 
-                with pytest.raises(TransferError, match="isolated window cap exceeded") as after_exc:
+                with pytest.raises(TransferError, match="isolated buffer cap exceeded") as after_exc:
                     await cli_after.request(
                         peer_cap,
                         RequestHeader(Operation.GET, {"global_indexes": [12], "fields": ["x"]}),
