@@ -38,7 +38,6 @@ backend:
 
     # Payload transfer backend for SimpleStorage data plane (PUT / UPDATE / GET).
     # Choose from: zmq (default), mooncake_te (one-sided RDMA/TCP via Mooncake TransferEngine).
-    # See docs/storage_backends/simple_storage/mooncake_te_payload_transfer.md for configuration and deployment notes.
     payload_transfer:
       backend: zmq
       mooncake_te:
