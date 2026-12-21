@@ -19,8 +19,10 @@
   ``transfer_sync_read`` for GET) and never exposes local memory addresses to StorageUnits.
 - Per-SU requests serialize across event loops via ``_AsyncPeerSlot`` over simple 1-in-1-out
   persistent TCP connections (no connection multiplexing or background reader tasks).
-- Fixed-slot pre-registered buffer pool supports PUT Window A + opportunistic Window B
-  double-buffering and GET chunk streaming with SU-staging / client-unpack overlap.
+- Each per-SU request uses a straightforward single-slot loop over the fixed-slot pre-registered
+  buffer pool; ``AsyncSimpleStorageManager`` naturally overlaps CPU staging and RDMA across
+  concurrent StorageUnits, and GET sends ``WindowAck`` right after RDMA READ so the StorageUnit
+  stages the next chunk while the client unpacks locally.
 - Two-layer timeout: ``request_timeout_s`` bounds queuing, signaling, and pre-TE waits via
   ``Future.cancel()``; already-started native TE calls run natively without outer ``wait_for``.
 """
@@ -39,10 +41,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from transfer_queue.storage.payload_transfer._mooncake_common import (
-    MooncakeTEConfig,
     TransferEngineProtocol,
     _init_engine_and_pool,
     _init_worker_pytorch_threads,
+    _MooncakeTESettings,
     _parse_bind_host_and_engine_host,
     _resolve_endpoint_host,
     resolve_effective_protocol,
@@ -210,350 +212,55 @@ class _AsyncPeerSlot:
                 pass
 
 
-class _CancelSafeCopy:
-    """In-flight worker copy over ``lease.view()`` that defers lease release until the worker exits."""
+async def _run_copy_on_lease(
+    loop: asyncio.AbstractEventLoop,
+    executor: concurrent.futures.ThreadPoolExecutor,
+    lease: BufferLease,
+    work_fn: Callable[[memoryview], None],
+    *,
+    on_cancel_finish: Callable[[], None] | None = None,
+) -> None:
+    """Run ``work_fn(mv)`` on ``lease.view()`` inside ``executor``.
 
-    __slots__ = ("_lease", "_release_on_failure", "_lock", "_finished", "_abandoned", "_fut", "deferred_release")
+    On ``asyncio.CancelledError``, ownership of releasing ``lease`` (and invoking
+    ``on_cancel_finish``) transfers to the worker thread so neither ``lease`` nor an
+    associated ``PayloadPlan`` is torn down while ``work_fn`` is still executing.
+    """
+    lock = threading.Lock()
+    finished = False
+    abandoned = False
 
-    def __init__(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        executor: concurrent.futures.ThreadPoolExecutor,
-        lease: BufferLease,
-        work_fn: Callable[[memoryview], None],
-        *,
-        release_on_failure: bool,
-        on_finish: Callable[[], None] | None = None,
-    ) -> None:
-        self._lease = lease
-        self._release_on_failure = release_on_failure
-        self._lock = threading.Lock()
-        self._finished = False
-        self._abandoned = False
-        self.deferred_release = False
-
-        def _run() -> None:
-            try:
-                with self._lock:
-                    skip = self._abandoned
-                if not skip:
-                    with lease.view() as mv:
-                        work_fn(mv)
-            finally:
-                with self._lock:
-                    self._finished = True
-                    release_here = self._abandoned
-                if release_here:
-                    lease.release()
-                if on_finish is not None:
-                    on_finish()
-
+    def _run() -> None:
+        nonlocal finished
         try:
-            self._fut = loop.run_in_executor(executor, _run)
-        except BaseException:
-            if release_on_failure:
+            with lock:
+                skip = abandoned
+            if not skip:
+                with lease.view() as mv:
+                    work_fn(mv)
+        finally:
+            with lock:
+                finished = True
+                release_here = abandoned
+            if release_here:
                 lease.release()
-            if on_finish is not None:
-                on_finish()
-            raise
+                if on_cancel_finish is not None:
+                    on_cancel_finish()
 
-    async def wait(self) -> None:
-        """Await copy completion; on cancellation/failure defer lease release until worker exits."""
-        try:
-            await asyncio.shield(self._fut)
-        except BaseException:
-            self.abandon()
-            raise
-
-    def abandon(self) -> None:
-        """Detach an unawaited copy so ``lease`` is released cleanly once the worker exits."""
-        self._fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-        with self._lock:
-            finished = self._finished
-            if not finished:
-                self._abandoned = True
-                self.deferred_release = True
-        if finished and self._release_on_failure:
-            self._lease.release()
-
-
-class _PlanRefGuard:
-    """Keeps ``PayloadPlan`` open until all worker-thread copies referencing it have exited."""
-
-    __slots__ = ("plan", "_lock", "_active", "_closed")
-
-    def __init__(self, plan: PayloadPlan) -> None:
-        self.plan = plan
-        self._lock = threading.Lock()
-        self._active = 0
-        self._closed = False
-
-    def _on_done(self) -> None:
-        close_now = False
-        with self._lock:
-            self._active -= 1
-            if self._closed and self._active == 0:
-                close_now = True
-        if close_now:
-            self.plan.close()
-
-    def start_copy(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        executor: concurrent.futures.ThreadPoolExecutor,
-        lease: BufferLease,
-        offset: int,
-        length: int,
-        *,
-        release_on_failure: bool = True,
-    ) -> _CancelSafeCopy:
-        """Submit ``plan.write_slice`` into ``lease`` while pinning ``plan`` until worker exit."""
-        with self._lock:
-            if self._closed:
-                if release_on_failure:
-                    lease.release()
-                raise TransferError("PayloadPlan already closed", transient=False)
-            self._active += 1
-        return _CancelSafeCopy(
-            loop,
-            executor,
-            lease,
-            lambda mv: self.plan.write_slice(mv, offset, length),
-            release_on_failure=release_on_failure,
-            on_finish=self._on_done,
-        )
-
-    def close(self) -> None:
-        """Close ``plan`` immediately if idle, or defer until the last worker exits."""
-        close_now = False
-        with self._lock:
-            if self._closed:
-                return
-            self._closed = True
-            close_now = self._active == 0
-        if close_now:
-            self.plan.close()
-
-
-class _PutStager:
-    """Window A + opportunistic Window B local double-buffering helper for RDMA PUT."""
-
-    __slots__ = (
-        "_loop",
-        "_executor",
-        "_pool",
-        "_guard",
-        "_total_bytes",
-        "_cur_lease",
-        "cur_off",
-        "cur_staged",
-        "_next_stage_off",
-        "_prefetched",
-        "_prefetch_op",
-        "_prefetch_meta",
-    )
-
-    def __init__(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        executor: concurrent.futures.ThreadPoolExecutor,
-        pool: RegisteredBufferPool,
-        guard: _PlanRefGuard,
-        initial_lease: BufferLease,
-    ) -> None:
-        self._loop = loop
-        self._executor = executor
-        self._pool = pool
-        self._guard = guard
-        self._total_bytes = guard.plan.total_bytes
-        self._cur_lease: BufferLease | None = initial_lease
-        self.cur_off = 0
-        self.cur_staged = 0
-        self._next_stage_off = 0
-        self._prefetched: tuple[BufferLease, int] | None = None
-        self._prefetch_op: _CancelSafeCopy | None = None
-        self._prefetch_meta: tuple[BufferLease, int] | None = None
-
-    async def ensure_staged(self) -> tuple[BufferLease, int, int]:
-        """Ensure the current Window A buffer holds staged bytes; return ``(lease, offset, staged_len)``."""
-        if self.cur_off == self.cur_staged:
-            if self._prefetched is not None:
-                if self._cur_lease is not None:
-                    self._cur_lease.release()
-                self._cur_lease, self.cur_staged = self._prefetched
-                self._prefetched = None
-                self.cur_off = 0
-            else:
-                assert self._cur_lease is not None
-                stage_len = min(self._cur_lease.size, self._total_bytes - self._next_stage_off)
-                copy_op = self._guard.start_copy(
-                    self._loop, self._executor, self._cur_lease, self._next_stage_off, stage_len
-                )
-                try:
-                    await copy_op.wait()
-                except BaseException:
-                    self._cur_lease = None
-                    raise
-                self.cur_off = 0
-                self.cur_staged = stage_len
-                self._next_stage_off += stage_len
-        assert self._cur_lease is not None
-        return self._cur_lease, self.cur_off, self.cur_staged
-
-    def maybe_start_prefetch(self, will_finish_cur: bool) -> None:
-        """Start an opportunistic Window B copy overlapped with the current RDMA WRITE."""
-        if (
-            not will_finish_cur
-            or self._next_stage_off >= self._total_bytes
-            or self._prefetch_op is not None
-            or self._prefetched is not None
-        ):
-            return
-        try:
-            b_lease = self._pool.try_acquire()
-        except (BufferPoolClosedError, BufferPoolPoisonedError):
-            return
-        if b_lease is None:
-            return
-        b_len = min(b_lease.size, self._total_bytes - self._next_stage_off)
-        try:
-            self._prefetch_op = self._guard.start_copy(self._loop, self._executor, b_lease, self._next_stage_off, b_len)
-            self._prefetch_meta = (b_lease, b_len)
-        except Exception:
-            self._prefetch_op = None
-            self._prefetch_meta = None
-
-    async def finish_prefetch(self, will_finish_cur: bool) -> None:
-        """Await any overlapped Window B copy started for the finished Window A slice."""
-        if not will_finish_cur or self._prefetch_op is None or self._prefetch_meta is None:
-            return
-        op_ref, meta_ref = self._prefetch_op, self._prefetch_meta
-        self._prefetch_op = None
-        self._prefetch_meta = None
-        try:
-            await op_ref.wait()
-            self._prefetched = meta_ref
-            self._next_stage_off += meta_ref[1]
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
-
-    def abandon_prefetch(self) -> None:
-        """Detach any in-flight Window B prefetch so its lease is released once the worker exits."""
-        if self._prefetch_op is not None:
-            self._prefetch_op.abandon()
-            self._prefetch_op = None
-            self._prefetch_meta = None
-
-    def release_all(self) -> None:
-        """Release all local staging leases owned by this PUT (poisoned leases are safe no-ops)."""
-        self.abandon_prefetch()
-        if self._prefetched is not None:
-            self._prefetched[0].release()
-            self._prefetched = None
-        if self._cur_lease is not None:
-            self._cur_lease.release()
-            self._cur_lease = None
-
-
-class _GetUnpacker:
-    """Window A + opportunistic Window B local double-buffering helper for RDMA GET."""
-
-    __slots__ = (
-        "_loop",
-        "_executor",
-        "_pool",
-        "_assembler",
-        "cur_lease",
-        "_pending_op",
-        "_pending_lease",
-    )
-
-    def __init__(
-        self,
-        loop: asyncio.AbstractEventLoop,
-        executor: concurrent.futures.ThreadPoolExecutor,
-        pool: RegisteredBufferPool,
-        assembler: PayloadAssembler,
-        initial_lease: BufferLease,
-    ) -> None:
-        self._loop = loop
-        self._executor = executor
-        self._pool = pool
-        self._assembler = assembler
-        self.cur_lease: BufferLease | None = initial_lease
-        self._pending_op: _CancelSafeCopy | None = None
-        self._pending_lease: BufferLease | None = None
-
-    async def drain_pending(self) -> None:
-        """Await any in-flight background unpack and release its staging lease."""
-        if self._pending_op is None:
-            return
-        op, lease = self._pending_op, self._pending_lease
-        self._pending_op = None
-        self._pending_lease = None
-        await op.wait()
-        if lease is not None:
+    fut = loop.run_in_executor(executor, _run)
+    try:
+        await asyncio.shield(fut)
+    except asyncio.CancelledError:
+        fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
+        with lock:
+            already_done = finished
+            if not already_done:
+                abandoned = True
+        if already_done:
             lease.release()
-
-    async def unpack_slice(self, stream_offset: int, length: int, *, overlap_next: bool) -> None:
-        """Unpack ``cur_lease[:length]``; overlap with the next RDMA READ when a spare slot is free."""
-        # Wait for the prior slice's background unpack so at most one worker mutates PayloadAssembler at a time.
-        await self.drain_pending()
-        assert self.cur_lease is not None
-        lease = self.cur_lease
-
-        if overlap_next:
-            try:
-                next_lease = self._pool.try_acquire()
-            except (BufferPoolClosedError, BufferPoolPoisonedError):
-                next_lease = None
-            if next_lease is not None:
-                try:
-                    op = _CancelSafeCopy(
-                        self._loop,
-                        self._executor,
-                        lease,
-                        functools.partial(self._assembler.consume_slice, stream_offset=stream_offset, length=length),
-                        release_on_failure=True,
-                    )
-                except BaseException:
-                    self.cur_lease = next_lease
-                    raise
-                self._pending_op = op
-                self._pending_lease = lease
-                self.cur_lease = next_lease
-                return
-
-        op = _CancelSafeCopy(
-            self._loop,
-            self._executor,
-            lease,
-            functools.partial(self._assembler.consume_slice, stream_offset=stream_offset, length=length),
-            release_on_failure=False,
-        )
-        try:
-            await op.wait()
-        except BaseException:
-            if op.deferred_release:
-                # Worker thread owns releasing this lease once lease.view() exits.
-                self.cur_lease = None
-            raise
-
-    def abandon_pending(self) -> None:
-        """Detach any in-flight background unpack so its lease is released once the worker exits."""
-        if self._pending_op is not None:
-            self._pending_op.abandon()
-            self._pending_op = None
-            self._pending_lease = None
-
-    def release_all(self) -> None:
-        """Release all local staging leases owned by this GET (poisoned leases are safe no-ops)."""
-        self.abandon_pending()
-        if self.cur_lease is not None:
-            self.cur_lease.release()
-            self.cur_lease = None
+            if on_cancel_finish is not None:
+                on_cancel_finish()
+        raise
 
 
 @dataclass
@@ -565,7 +272,7 @@ class _LoopClientState:
 class _MooncakeTEClient:
     """Dedicated client-side Mooncake TE + 1-in-1-out TCP signaling endpoint."""
 
-    def __init__(self, cfg: MooncakeTEConfig) -> None:
+    def __init__(self, cfg: _MooncakeTESettings) -> None:
         self._cfg = cfg
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.Lock()
@@ -609,7 +316,7 @@ class _MooncakeTEClient:
             probed_protocol=probed_protocol,
             device_name=device_str,
             numa_node=numa_node,
-            pool_capacity_bytes=cfg.buffer_pool_bytes,
+            pool_capacity_bytes=cfg.client_buffer_pool_bytes,
             slot_bytes=cfg.client_slot_bytes,
             max_poisoned_slots=0,
         )
@@ -825,6 +532,12 @@ class _MooncakeTEClient:
                 wire_bytes=wire_bytes,
                 transient=(self._fatal_error is None) and ((not wrote) or transient_after_wire),
             ) from exc
+        except TransferError as exc:
+            if wrote:
+                conn.close()
+            if ((wrote and not transient_after_wire) or self._fatal_error is not None) and exc.transient:
+                raise TransferError(str(exc), transient=False) from exc
+            raise
 
     async def _recv_msg(
         self,
@@ -1053,21 +766,23 @@ class _MooncakeTEClient:
         send: dict[str, Any],
         deadline: float,
     ) -> PayloadReply:
-        pool = self._require_pool()
+        self._require_pool()
         loop = asyncio.get_running_loop()
         op_name = header.operation.value
-        params_bytes, plan = await loop.run_in_executor(
+        params_bytes, built_plan = await loop.run_in_executor(
             self._copy_executor,
             lambda: (encode_control_object(header.params), prepare_payload_plan(send)),
         )
-        guard = _PlanRefGuard(plan)
-        wire_bytes = plan.total_bytes + len(params_bytes)
+        plan: PayloadPlan | None = built_plan
+        wire_bytes = built_plan.total_bytes + len(params_bytes)
 
         try:
-            if plan.total_bytes <= self._cfg.inline_threshold_bytes:
-                return await self._do_inline_put(state, peer_key, op_name, params_bytes, plan, wire_bytes, deadline)
+            if built_plan.total_bytes <= self._cfg.inline_threshold_bytes:
+                return await self._do_inline_put(
+                    state, peer_key, op_name, params_bytes, built_plan, wire_bytes, deadline
+                )
 
-            stager = _PutStager(loop, self._copy_executor, pool, guard, await self._acquire_slot(deadline))
+            lease: BufferLease | None = await self._acquire_slot(deadline)
             put_conn: ClientSignalingConnection | None = None
             active_lease_id: int | None = None
 
@@ -1082,8 +797,8 @@ class _MooncakeTEClient:
                     PutReq(
                         operation=op_name,
                         params=params_bytes,
-                        stream_meta=plan.layout,
-                        total_bytes=plan.total_bytes,
+                        stream_meta=built_plan.layout,
+                        total_bytes=built_plan.total_bytes,
                         deadline_s=max(deadline - time.monotonic(), 0.001),
                         confirm_grace_s=self._cfg.effective_confirm_grace_timeout_s,
                     ),
@@ -1106,20 +821,33 @@ class _MooncakeTEClient:
                 active_lease_id = ready.lease_id
                 stream_offset = 0
 
-                while stream_offset < plan.total_bytes:
+                while stream_offset < built_plan.total_bytes:
                     su_seg, su_addr, su_win = ready.segment, ready.addr, ready.window_len
                     if su_win <= 0:
                         raise TransferError(f"Invalid PUT window_len={su_win}", transient=False)
                     su_written = 0
 
-                    while su_written < su_win and stream_offset < plan.total_bytes:
+                    while su_written < su_win and stream_offset < built_plan.total_bytes:
                         if time.monotonic() >= deadline:
                             raise TransferTimeout(
                                 f"MooncakeTE {op_name} timed out before chunk write",
                                 wire_bytes=wire_bytes,
                                 transient=(self._fatal_error is None),
                             )
-                        cur_lease, cur_off, cur_staged = await stager.ensure_staged()
+                        assert lease is not None
+                        take = min(lease.size, su_win - su_written, built_plan.total_bytes - stream_offset)
+                        try:
+                            await _run_copy_on_lease(
+                                loop,
+                                self._copy_executor,
+                                lease,
+                                functools.partial(built_plan.write_slice, stream_offset=stream_offset, length=take),
+                                on_cancel_finish=built_plan.close,
+                            )
+                        except asyncio.CancelledError:
+                            lease = None
+                            plan = None
+                            raise
                         if time.monotonic() >= deadline:
                             raise TransferTimeout(
                                 f"MooncakeTE {op_name} timed out after local staging",
@@ -1127,25 +855,18 @@ class _MooncakeTEClient:
                                 transient=(self._fatal_error is None),
                             )
 
-                        take = min(cur_staged - cur_off, su_win - su_written, plan.total_bytes - stream_offset)
-                        will_finish_cur = (cur_off + take) == cur_staged
-                        stager.maybe_start_prefetch(will_finish_cur)
-
                         await self._rdma_transfer(
                             kind="write",
                             server_seg=su_seg,
-                            local_lease=cur_lease,
-                            local_ptr=cur_lease.ptr + cur_off,
+                            local_lease=lease,
+                            local_ptr=lease.ptr,
                             remote_addr=su_addr + su_written,
                             length=take,
                             deadline=deadline,
                             wire_bytes=wire_bytes,
                         )
-
-                        stager.cur_off += take
                         su_written += take
                         stream_offset += take
-                        await stager.finish_prefetch(will_finish_cur)
 
                         if time.monotonic() >= deadline:
                             raise TransferTimeout(
@@ -1154,9 +875,10 @@ class _MooncakeTEClient:
                                 transient=(self._fatal_error is None),
                             )
 
-                    is_last = stream_offset >= plan.total_bytes
-                    if is_last:
-                        stager.release_all()
+                    is_last = stream_offset >= built_plan.total_bytes
+                    if is_last and lease is not None:
+                        lease.release()
+                        lease = None
 
                     assert active_lease_id is not None
                     commit_id = active_lease_id
@@ -1189,13 +911,14 @@ class _MooncakeTEClient:
 
                 raise TransferError("PUT loop ended without FinalResp", transient=False)
             except BaseException as exc:
-                stager.abandon_prefetch()
                 await self._settle_on_error(put_conn, active_lease_id, exc)
                 raise
             finally:
-                stager.release_all()
+                if lease is not None:
+                    lease.release()
         finally:
-            guard.close()
+            if plan is not None:
+                plan.close()
 
     @staticmethod
     def _decode_inline_get(resp: FinalResp) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1214,7 +937,7 @@ class _MooncakeTEClient:
         header: RequestHeader,
         deadline: float,
     ) -> PayloadReply:
-        pool = self._require_pool()
+        self._require_pool()
         loop = asyncio.get_running_loop()
         if header.params.get("data_parser") is not None or header.params.get("parser_args") is not None:
             params_bytes = await loop.run_in_executor(self._copy_executor, encode_control_object, header.params)
@@ -1224,7 +947,6 @@ class _MooncakeTEClient:
         # Acquire a local staging slot before sending GetReq so a saturated client pool never stalls
         # an SU after it has exposed its single fixed window (preventing cross-SU deadlock).
         recv_lease: BufferLease | None = await self._acquire_slot(deadline)
-        unpacker: _GetUnpacker | None = None
         conn: ClientSignalingConnection | None = None
         active_lease_id: int | None = None
         awaiting_next_ready = False
@@ -1263,7 +985,6 @@ class _MooncakeTEClient:
                 conn.close()
                 raise TransferError(f"Invalid initial GET WindowReady: {msg!r}", transient=False)
 
-            assert recv_lease is not None
             active_lease_id = msg.lease_id
             server_seg, total_bytes, meta_bytes, stream_meta = msg.segment, msg.total_bytes, msg.meta, msg.stream_meta
             meta, assembler = await loop.run_in_executor(
@@ -1273,8 +994,6 @@ class _MooncakeTEClient:
                     PayloadAssembler(stream_meta, expected_total_bytes=total_bytes),
                 ),
             )
-            unpacker = _GetUnpacker(loop, self._copy_executor, pool, assembler, recv_lease)
-            recv_lease = None
             stream_offset = 0
 
             while True:
@@ -1288,7 +1007,6 @@ class _MooncakeTEClient:
                 cur_id = active_lease_id
 
                 if chunk_len == 0:
-                    await unpacker.drain_pending()
                     if msg.is_last and stream_offset != total_bytes:
                         raise TransferError(f"GET length mismatch: {stream_offset} != {total_bytes}", transient=False)
                     await self._send_msg(
@@ -1302,14 +1020,13 @@ class _MooncakeTEClient:
                 else:
                     pulled = 0
                     while pulled < chunk_len:
-                        cur_lease = unpacker.cur_lease
-                        assert cur_lease is not None
-                        take = min(chunk_len - pulled, cur_lease.size)
+                        assert recv_lease is not None
+                        take = min(chunk_len - pulled, recv_lease.size)
                         await self._rdma_transfer(
                             kind="read",
                             server_seg=server_seg,
-                            local_lease=cur_lease,
-                            local_ptr=cur_lease.ptr,
+                            local_lease=recv_lease,
+                            local_ptr=recv_lease.ptr,
                             remote_addr=msg.addr + pulled,
                             length=take,
                             deadline=deadline,
@@ -1322,9 +1039,6 @@ class _MooncakeTEClient:
 
                         is_last_slice_of_chunk = (pulled + take) >= chunk_len
                         if is_last_slice_of_chunk:
-                            # Drain any prior intra-chunk background unpack before sending WindowAck so any
-                            # unpack error settles while ``active_lease_id`` is still live.
-                            await unpacker.drain_pending()
                             if msg.is_last and stream_offset + chunk_len != total_bytes:
                                 raise TransferError(
                                     f"GET length mismatch: {stream_offset + chunk_len} != {total_bytes}",
@@ -1341,17 +1055,25 @@ class _MooncakeTEClient:
                                 on_wire=functools.partial(_mark_ack_sent, expect_next=not msg.is_last),
                             )
 
-                        await unpacker.unpack_slice(
-                            stream_offset + pulled,
-                            take,
-                            overlap_next=not is_last_slice_of_chunk,
-                        )
+                        try:
+                            await _run_copy_on_lease(
+                                loop,
+                                self._copy_executor,
+                                recv_lease,
+                                functools.partial(
+                                    assembler.consume_slice, stream_offset=stream_offset + pulled, length=take
+                                ),
+                            )
+                        except asyncio.CancelledError:
+                            recv_lease = None
+                            raise
                         pulled += take
 
                 stream_offset += chunk_len
                 if msg.is_last:
-                    await unpacker.drain_pending()
-                    unpacker.release_all()
+                    if recv_lease is not None:
+                        recv_lease.release()
+                        recv_lease = None
                     payload = await loop.run_in_executor(self._copy_executor, assembler.finish)
                     return PayloadReply(meta=meta, payload=payload, wire_bytes=total_bytes + len(meta_bytes))
 
@@ -1369,13 +1091,9 @@ class _MooncakeTEClient:
                 msg = next_msg
                 active_lease_id = msg.lease_id
         except BaseException as exc:
-            if unpacker is not None:
-                unpacker.abandon_pending()
             await self._settle_on_error(conn, active_lease_id, exc, awaiting_next_ready=awaiting_next_ready)
             raise
         finally:
-            if unpacker is not None:
-                unpacker.release_all()
             if recv_lease is not None:
                 recv_lease.release()
 

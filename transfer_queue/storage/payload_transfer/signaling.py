@@ -16,9 +16,9 @@
 """Lightweight 1-in-1-out TCP signaling protocol for ``MooncakeTEPayloadTransfer``.
 
 Wire frame format: 4-byte magic (``b"TQRD"``) + 4-byte unsigned big-endian payload length +
-MessagePack-encoded tagged struct. Each client-to-SU TCP connection carries at most one active
-request at a time (serialized by ``_AsyncPeerSlot``), so no connection-level multiplexing,
-background reader task, or orphan-reply routing table is needed.
+MessagePack-encoded tagged array ``[tag, field_0, ...]``. Each client-to-SU TCP connection carries
+at most one active request at a time (serialized by ``_AsyncPeerSlot``), so no connection-level
+multiplexing, background reader task, or orphan-reply routing table is needed.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ import asyncio
 import socket
 import struct
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 import msgspec
@@ -39,7 +40,8 @@ DEFAULT_MAX_FRAME_BYTES = 128 * 1024 * 1024  # 128 MiB cap on a single control/i
 DEFAULT_STREAM_READER_LIMIT = 4 * 1024 * 1024  # 4 MiB asyncio StreamReader buffer
 
 
-class PutReq(msgspec.Struct, array_like=True, tag=1):
+@dataclass(slots=True)
+class PutReq:
     """Client -> Server PUT / UPDATE request (inline bytes for small payloads, else RDMA WRITE)."""
 
     operation: str
@@ -51,7 +53,8 @@ class PutReq(msgspec.Struct, array_like=True, tag=1):
     confirm_grace_s: float = 0.0
 
 
-class GetReq(msgspec.Struct, array_like=True, tag=2):
+@dataclass(slots=True)
+class GetReq:
     """Client -> Server GET request."""
 
     params: bytes
@@ -59,7 +62,8 @@ class GetReq(msgspec.Struct, array_like=True, tag=2):
     confirm_grace_s: float = 0.0
 
 
-class WindowReady(msgspec.Struct, array_like=True, tag=3):
+@dataclass(slots=True)
+class WindowReady:
     """Server -> Client authorization exposing the SU fixed RDMA window for one PUT/GET chunk."""
 
     lease_id: int
@@ -72,7 +76,8 @@ class WindowReady(msgspec.Struct, array_like=True, tag=3):
     meta: bytes | None = None
 
 
-class WindowAck(msgspec.Struct, array_like=True, tag=4):
+@dataclass(slots=True)
+class WindowAck:
     """Client -> Server settlement for one exposed chunk (PUT commit, GET next/done, or abort)."""
 
     lease_id: int
@@ -81,7 +86,8 @@ class WindowAck(msgspec.Struct, array_like=True, tag=4):
     abort: bool = False
 
 
-class FinalResp(msgspec.Struct, array_like=True, tag=5):
+@dataclass(slots=True)
+class FinalResp:
     """Server -> Client terminal reply (PUT metadata reply or inline GET payload)."""
 
     meta: bytes
@@ -89,7 +95,8 @@ class FinalResp(msgspec.Struct, array_like=True, tag=5):
     stream_meta: dict[str, Any] | None = None
 
 
-class ErrorResp(msgspec.Struct, array_like=True, tag=6):
+@dataclass(slots=True)
+class ErrorResp:
     """Server -> Client application or transport error."""
 
     message: str
@@ -101,7 +108,64 @@ class ErrorResp(msgspec.Struct, array_like=True, tag=6):
 SignalingMessage = PutReq | GetReq | WindowReady | WindowAck | FinalResp | ErrorResp
 
 _ENCODER = msgspec.msgpack.Encoder()
-_DECODER = msgspec.msgpack.Decoder(SignalingMessage)
+_DECODER = msgspec.msgpack.Decoder()
+
+_TAG_TO_CLS: dict[int, type[Any]] = {
+    1: PutReq,
+    2: GetReq,
+    3: WindowReady,
+    4: WindowAck,
+    5: FinalResp,
+    6: ErrorResp,
+}
+
+
+def _encode_message(msg: SignalingMessage) -> bytes:
+    if isinstance(msg, PutReq):
+        wire: tuple[Any, ...] = (
+            1,
+            msg.operation,
+            msg.params,
+            msg.stream_meta,
+            msg.total_bytes,
+            msg.inline,
+            msg.deadline_s,
+            msg.confirm_grace_s,
+        )
+    elif isinstance(msg, GetReq):
+        wire = (2, msg.params, msg.deadline_s, msg.confirm_grace_s)
+    elif isinstance(msg, WindowReady):
+        wire = (
+            3,
+            msg.lease_id,
+            msg.segment,
+            msg.addr,
+            msg.window_len,
+            msg.total_bytes,
+            msg.is_last,
+            msg.stream_meta,
+            msg.meta,
+        )
+    elif isinstance(msg, WindowAck):
+        wire = (4, msg.lease_id, msg.written_len, msg.is_last, msg.abort)
+    elif isinstance(msg, FinalResp):
+        wire = (5, msg.meta, msg.inline, msg.stream_meta)
+    elif isinstance(msg, ErrorResp):
+        wire = (6, msg.message, msg.rejected, msg.missing_key, msg.transient)
+    else:
+        raise TypeError(f"Unsupported signaling message type: {type(msg)!r}")
+    return _ENCODER.encode(wire)
+
+
+def _decode_message(payload: bytes) -> SignalingMessage:
+    raw = _DECODER.decode(payload)
+    if not isinstance(raw, list) or not raw:
+        raise ValueError(f"Malformed signaling frame payload: {type(raw).__name__}")
+    tag = raw[0]
+    msg_cls = _TAG_TO_CLS.get(tag) if isinstance(tag, int) else None
+    if msg_cls is None:
+        raise ValueError(f"Unknown signaling message tag: {tag!r}")
+    return msg_cls(*raw[1:])
 
 
 def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:
@@ -127,7 +191,7 @@ async def write_signaling_frame(
     on_wire: Callable[[], None] | None = None,
 ) -> None:
     """Encode and write one signaling frame onto ``writer``."""
-    body = _ENCODER.encode(msg)
+    body = _encode_message(msg)
     header = _FRAME_HEADER.pack(FRAME_MAGIC, len(body))
     if check_before_wire is not None:
         check_before_wire()
@@ -150,7 +214,7 @@ async def read_signaling_frame(
     if length > max_frame_bytes:
         raise ValueError(f"Signaling frame size {length} exceeds max_frame_bytes={max_frame_bytes}")
     payload = await reader.readexactly(length)
-    return _DECODER.decode(payload)
+    return _decode_message(payload)
 
 
 class ClientSignalingConnection:
@@ -195,17 +259,29 @@ class ClientSignalingConnection:
         *,
         on_wire: Callable[[], None] | None = None,
     ) -> None:
-        """Write and flush one signaling frame, closing the connection on transport error."""
+        """Write and flush one signaling frame, closing the connection on transport error or cancellation."""
         if self._closed:
             raise TransferError("Signaling connection is closed", transient=True)
+        wrote = False
+
+        def _mark() -> None:
+            nonlocal wrote
+            wrote = True
+            if on_wire is not None:
+                on_wire()
+
         try:
-            await write_signaling_frame(self.writer, msg, on_wire=on_wire)
+            await write_signaling_frame(self.writer, msg, on_wire=_mark)
         except (OSError, ConnectionError, RuntimeError) as exc:
             self.close()
             raise TransferError(f"Signaling send failed: {exc}", transient=True) from exc
+        except BaseException:
+            if wrote:
+                self.close()
+            raise
 
     async def recv(self) -> SignalingMessage:
-        """Read the next signaling frame, closing the connection on EOF or decode error."""
+        """Read the next signaling frame, closing the connection on EOF, decode error, or cancellation."""
         if self._closed:
             raise TransferError("Signaling connection is closed", transient=True)
         try:
@@ -218,6 +294,9 @@ class ClientSignalingConnection:
             raise TransferError(
                 f"Signaling protocol decode failed: {type(exc).__name__}: {exc}", transient=False
             ) from exc
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
         """Close the TCP transport immediately and evict it from the loop cache."""

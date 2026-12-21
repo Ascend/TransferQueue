@@ -26,7 +26,7 @@ Because timed-out or cancelled RDMA operations may still access memory in hardwa
 - ``close()`` unregisters and unmaps the arena only when all slots are idle and none were poisoned,
   keeping it mapped until process exit otherwise so in-flight DMA cannot fault.
 
-See ``docs/registered_buffer_pool.md`` for usage patterns and lifecycle rules.
+See ``docs/storage_backends/simple_storage/registered_buffer_pool.md`` for usage patterns and lifecycle rules.
 """
 
 from __future__ import annotations

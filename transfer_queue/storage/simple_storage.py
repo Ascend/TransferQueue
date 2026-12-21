@@ -58,12 +58,11 @@ from transfer_queue.storage.payload_transfer import (
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
+    PayloadTransferFactory,
     RequestHeader,
     StorageRejected,
     ZmqPayloadTransfer,
-    create_payload_transfer,
 )
-from transfer_queue.storage.payload_transfer.factory import is_rdma_payload_config
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import (
@@ -997,7 +996,7 @@ class SimpleStorageUnit:
             if unit is not None:
                 unit._abort_process(f"payload transfer fatal error: {reason}")
 
-        self.payload_transfer = create_payload_transfer(
+        self.payload_transfer = PayloadTransferFactory.create_server(
             owner_id=self.storage_unit_id,
             config=config,
             affinity_plan=self._affinity_plan,
@@ -1038,7 +1037,7 @@ class SimpleStorageUnit:
 
     def _init_affinity(self, config: dict[str, Any]) -> LocalAffinityPlan | None:
         """Bind this unit to one NUMA node's CPUs (and RDMA NIC) before spawning worker/ZMQ/RDMA threads."""
-        is_rdma_backend, device_filter = is_rdma_payload_config(config)
+        is_rdma_backend, device_filter = PayloadTransferFactory.resolve_rdma_affinity(config)
         if not resolve_affinity_enabled(config.get("affinity"), is_rdma_backend=is_rdma_backend):
             return None
 

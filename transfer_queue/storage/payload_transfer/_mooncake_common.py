@@ -47,36 +47,15 @@ _DEFAULT_MC_TRANSFER_TIMEOUT_S = 30.0
 _CONFIRM_GRACE_SLACK_S = 5.0
 
 
-def _extract_mooncake_te_mapping(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    """Extract ``payload_transfer.mooncake_te`` (falling back to flat ``payload_transfer`` keys if absent)."""
+def extract_mooncake_te_config(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
+    """Return the ``payload_transfer.mooncake_te`` mapping from a SimpleStorage config, or ``{}``."""
     if not isinstance(config, Mapping):
         return {}
     raw_payload = config.get("payload_transfer")
     if not isinstance(raw_payload, Mapping):
         return {}
     nested = raw_payload.get("mooncake_te")
-    if isinstance(nested, Mapping):
-        return nested
-    return raw_payload
-
-
-def resolve_mooncake_protocol_name(config: Mapping[str, Any] | None) -> str:
-    """Read normalized ``protocol`` from ``payload_transfer.mooncake_te`` (default ``'auto'``)."""
-    te_conf = _extract_mooncake_te_mapping(config)
-    return str(te_conf.get("protocol", "auto")).strip().lower()
-
-
-def resolve_mooncake_device_filter(config: Mapping[str, Any] | None) -> str | None:
-    """Resolve RDMA device filter from ``payload_transfer.mooncake_te.devices`` (or alias ``device_name``)."""
-    te_conf = _extract_mooncake_te_mapping(config)
-    devices_val = normalize_device_filter(te_conf.get("devices"))
-    device_name_val = normalize_device_filter(te_conf.get("device_name"))
-    if devices_val and device_name_val and devices_val != device_name_val:
-        raise ValueError(
-            f"Conflicting MooncakeTE device settings: devices={devices_val!r} vs device_name={device_name_val!r}; "
-            "configure payload_transfer.mooncake_te.devices only."
-        )
-    return devices_val or device_name_val
+    return nested if isinstance(nested, Mapping) else {}
 
 
 def probe_rdma_available(device_filter: str | None = None) -> tuple[bool, bool]:
@@ -221,8 +200,8 @@ FatalCallback = Callable[[str], None]
 
 
 @dataclass(frozen=True)
-class MooncakeTEConfig:
-    """Immutable validated configuration shared by ``MooncakeTEPayloadTransfer`` endpoints."""
+class _MooncakeTESettings:
+    """Internal validated settings parsed from a ``payload_transfer.mooncake_te`` config dict."""
 
     owner_id: str
     protocol: str = "auto"
@@ -230,7 +209,7 @@ class MooncakeTEConfig:
     local_hostname: str | None = None
     devices: str | None = None
     affinity_plan: LocalAffinityPlan | None = None
-    buffer_pool_bytes: int = DEFAULT_TE_BUFFER_POOL_BYTES
+    client_buffer_pool_bytes: int = DEFAULT_TE_BUFFER_POOL_BYTES
     max_chunk_bytes: int = DEFAULT_TE_MAX_CHUNK_BYTES
     inline_threshold_bytes: int = DEFAULT_TE_INLINE_THRESHOLD_BYTES
     request_timeout_s: float | None = None
@@ -248,8 +227,8 @@ class MooncakeTEConfig:
         object.__setattr__(self, "protocol", norm_protocol)
         object.__setattr__(self, "metadata_server", _normalize_metadata_server(self.metadata_server))
         object.__setattr__(self, "devices", normalize_device_filter(self.devices))
-        if self.buffer_pool_bytes <= 0:
-            raise ValueError(f"buffer_pool_bytes must be > 0, got {self.buffer_pool_bytes}")
+        if self.client_buffer_pool_bytes <= 0:
+            raise ValueError(f"client_buffer_pool_bytes must be > 0, got {self.client_buffer_pool_bytes}")
         if self.max_chunk_bytes <= 0:
             raise ValueError(f"max_chunk_bytes must be > 0, got {self.max_chunk_bytes}")
         if self.inline_threshold_bytes < 0:
@@ -288,51 +267,50 @@ class MooncakeTEConfig:
     @property
     def su_window_bytes(self) -> int:
         """Return the StorageUnit's single fixed registered window size in bytes."""
-        return min(self.max_chunk_bytes, self.buffer_pool_bytes)
+        return min(self.max_chunk_bytes, self.client_buffer_pool_bytes)
 
     @property
     def client_slot_bytes(self) -> int:
         """Return the Client's fixed slot size in bytes (supports 16-SU concurrency at 512 MiB)."""
-        if self.buffer_pool_bytes < 32 * 1024 * 1024:
-            return min(self.max_chunk_bytes, self.buffer_pool_bytes)
-        return min(self.max_chunk_bytes, max(16 * 1024 * 1024, self.buffer_pool_bytes // 16))
+        if self.client_buffer_pool_bytes < 32 * 1024 * 1024:
+            return min(self.max_chunk_bytes, self.client_buffer_pool_bytes)
+        return min(self.max_chunk_bytes, max(16 * 1024 * 1024, self.client_buffer_pool_bytes // 16))
 
-    @classmethod
-    def from_mapping(
-        cls,
-        *,
-        owner_id: str,
-        config: Mapping[str, Any] | None = None,
-        affinity_plan: LocalAffinityPlan | None = None,
-        engine_factory: EngineFactory | None = None,
-        on_fatal: FatalCallback | None = None,
-    ) -> MooncakeTEConfig:
-        """Parse and validate a ``MooncakeTEConfig`` from ``payload_transfer.mooncake_te``."""
-        te_conf = _extract_mooncake_te_mapping(config)
-        devices = resolve_mooncake_device_filter(config)
 
-        raw_timeout = te_conf.get("request_timeout_s")
-        timeout_val = None if raw_timeout is None else float(raw_timeout)
-        raw_pool = te_conf.get("client_buffer_pool_bytes")
-        if raw_pool is None:
-            raw_pool = te_conf.get("buffer_pool_bytes")
-        pool_bytes = DEFAULT_TE_BUFFER_POOL_BYTES if raw_pool is None else int(raw_pool)
+def parse_mooncake_te_settings(
+    *,
+    owner_id: str,
+    config: Mapping[str, Any] | None = None,
+    affinity_plan: LocalAffinityPlan | None = None,
+    engine_factory: EngineFactory | None = None,
+    on_fatal: FatalCallback | None = None,
+) -> _MooncakeTESettings:
+    """Parse and validate a ``payload_transfer.mooncake_te`` config dict."""
+    if config is not None and not isinstance(config, Mapping):
+        raise TypeError(f"MooncakeTEPayloadTransfer config must be a mapping or None, got {type(config)!r}")
+    te_conf: Mapping[str, Any] = config if config is not None else {}
 
-        return cls(
-            owner_id=owner_id,
-            protocol=str(te_conf.get("protocol", "auto")),
-            metadata_server=str(te_conf.get("metadata_server", "P2PHANDSHAKE")),
-            local_hostname=te_conf.get("local_hostname"),
-            devices=devices,
-            affinity_plan=affinity_plan,
-            buffer_pool_bytes=pool_bytes,
-            max_chunk_bytes=int(te_conf.get("max_chunk_bytes", DEFAULT_TE_MAX_CHUNK_BYTES)),
-            inline_threshold_bytes=int(te_conf.get("inline_threshold_bytes", DEFAULT_TE_INLINE_THRESHOLD_BYTES)),
-            request_timeout_s=timeout_val,
-            max_isolated_windows=int(te_conf.get("max_isolated_windows", DEFAULT_TE_MAX_ISOLATED_WINDOWS)),
-            engine_factory=engine_factory,
-            on_fatal=on_fatal,
-        )
+    raw_timeout = te_conf.get("request_timeout_s")
+    raw_grace = te_conf.get("confirm_grace_timeout_s")
+    raw_pool = te_conf.get("client_buffer_pool_bytes")
+    return _MooncakeTESettings(
+        owner_id=owner_id,
+        protocol=str(te_conf.get("protocol", "auto")),
+        metadata_server=str(te_conf.get("metadata_server", "P2PHANDSHAKE")),
+        local_hostname=te_conf.get("local_hostname"),
+        devices=normalize_device_filter(te_conf.get("devices")),
+        affinity_plan=affinity_plan,
+        client_buffer_pool_bytes=DEFAULT_TE_BUFFER_POOL_BYTES if raw_pool is None else int(raw_pool),
+        max_chunk_bytes=int(te_conf.get("max_chunk_bytes", DEFAULT_TE_MAX_CHUNK_BYTES)),
+        inline_threshold_bytes=int(te_conf.get("inline_threshold_bytes", DEFAULT_TE_INLINE_THRESHOLD_BYTES)),
+        request_timeout_s=None if raw_timeout is None else float(raw_timeout),
+        confirm_grace_timeout_s=None if raw_grace is None else float(raw_grace),
+        max_isolated_windows=int(te_conf.get("max_isolated_windows", DEFAULT_TE_MAX_ISOLATED_WINDOWS)),
+        max_frame_bytes=int(te_conf.get("max_frame_bytes", DEFAULT_MAX_FRAME_BYTES)),
+        max_pending_requests=int(te_conf.get("max_pending_requests", DEFAULT_TE_MAX_PENDING_REQUESTS)),
+        engine_factory=engine_factory,
+        on_fatal=on_fatal,
+    )
 
 
 def _is_ipv6_literal(host: str) -> bool:
@@ -498,7 +476,7 @@ def _create_registered_pool(
 
 
 def _init_engine_and_pool(
-    cfg: MooncakeTEConfig,
+    cfg: _MooncakeTESettings,
     *,
     role: str,
     bind_host: str,

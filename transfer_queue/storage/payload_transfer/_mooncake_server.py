@@ -39,11 +39,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from transfer_queue.storage.payload_transfer._mooncake_common import (
-    MooncakeTEConfig,
     TransferEngineProtocol,
     _create_registered_pool,
     _init_engine_and_pool,
     _init_worker_pytorch_threads,
+    _MooncakeTESettings,
     _parse_bind_host_and_engine_host,
     _resolve_endpoint_host,
     resolve_effective_protocol,
@@ -121,7 +121,7 @@ class _ActiveLease:
 class _MooncakeTEServer:
     """Single-lane passive Mooncake TE server with one fixed pre-registered window."""
 
-    def __init__(self, cfg: MooncakeTEConfig, *, handle: StorageHandler, address: Any = None) -> None:
+    def __init__(self, cfg: _MooncakeTESettings, *, handle: StorageHandler, address: Any = None) -> None:
         self._cfg = cfg
         self._handle = handle
         self._shutdown_lock = threading.Lock()
@@ -808,17 +808,20 @@ class _MooncakeTEServer:
                 await self._send_error(conn, "PUT reached total_bytes without is_last=True")
                 return
 
-    def _exec_get_prepare(self, msg: GetReq) -> tuple[PayloadPlan, bytes, bytes | None]:
+    def _exec_get_prepare(self, msg: GetReq) -> tuple[PayloadPlan | None, dict[str, Any], bytes, bytes | None]:
         reply = self._invoke_handler(RequestHeader(Operation("GET"), decode_control_object(msg.params)), None)
         plan = prepare_payload_plan(reply.payload or {})
         try:
             meta_bytes = encode_control_object(reply.meta)
+            layout = plan.layout
             if plan.total_bytes <= self._cfg.inline_threshold_bytes:
                 inline = bytearray(plan.total_bytes)
                 if plan.total_bytes > 0:
-                    plan.write_slice(memoryview(inline), 0, plan.total_bytes)
-                return plan, meta_bytes, bytes(inline)
-            return plan, meta_bytes, None
+                    with memoryview(inline) as mv:
+                        plan.write_slice(mv, 0, plan.total_bytes)
+                plan.close()
+                return None, layout, meta_bytes, bytes(inline)
+            return plan, layout, meta_bytes, None
         except BaseException:
             plan.close()
             raise
@@ -833,7 +836,7 @@ class _MooncakeTEServer:
         conn, msg, deadline = item.conn, item.msg, item.deadline
         assert isinstance(msg, GetReq)
         try:
-            plan, meta_bytes, inline_bytes = await self._loop.run_in_executor(
+            plan, layout, meta_bytes, inline_bytes = await self._loop.run_in_executor(
                 self._worker_executor, self._exec_get_prepare, msg
             )
         except Exception as exc:
@@ -843,10 +846,11 @@ class _MooncakeTEServer:
         try:
             if inline_bytes is not None:
                 await self._try_send(
-                    conn, FinalResp(meta=meta_bytes, inline=inline_bytes, stream_meta=plan.layout), close_on_fail=True
+                    conn, FinalResp(meta=meta_bytes, inline=inline_bytes, stream_meta=layout), close_on_fail=True
                 )
                 return
 
+            assert plan is not None
             window_lease = self._window_lease
             if window_lease is None or window_lease.poisoned or self._fatal_error is not None:
                 await self._send_error(conn, "MooncakeTE server fixed window is unavailable")
@@ -880,7 +884,7 @@ class _MooncakeTEServer:
                     window_len=chunk_len,
                     total_bytes=plan.total_bytes,
                     is_last=is_last,
-                    stream_meta=plan.layout if first else None,
+                    stream_meta=layout if first else None,
                     meta=meta_bytes if first else None,
                 )
                 status, ack = await self._expose_and_wait_ack(conn, lease_id, ready_msg, deadline, msg.confirm_grace_s)
@@ -902,7 +906,8 @@ class _MooncakeTEServer:
                 offset += chunk_len
                 first = False
         finally:
-            plan.close()
+            if plan is not None:
+                plan.close()
 
     def shutdown(self) -> None:
         """Stop admitting requests, drain handler work, and release or poison the staging window."""

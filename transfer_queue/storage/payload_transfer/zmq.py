@@ -29,6 +29,7 @@ from transfer_queue.storage.payload_transfer.base import (
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
+    PayloadTransferFactory,
     RequestHeader,
     StorageHandler,
 )
@@ -138,8 +139,19 @@ def _pack_get_columns(payload: dict) -> dict:
     return result
 
 
+@PayloadTransferFactory.register("zmq")
 class ZmqPayloadTransfer(PayloadTransfer):
     """PayloadTransfer adapter over ZMQ multipart frames and pooled DEALER sockets."""
+
+    @classmethod
+    def from_server_config(cls, *, owner_id: str, config=None, **kwargs) -> ZmqPayloadTransfer:
+        """Create a server-side ZMQ payload adapter for one StorageUnit."""
+        return cls(owner_id=owner_id)
+
+    @classmethod
+    def from_client_config(cls, *, owner_id: str, config=None, pool: ZMQSocketPool | None = None, **kwargs):
+        """Create a client-side ZMQ payload adapter sharing ``pool``."""
+        return cls(owner_id=owner_id, pool=pool)
 
     @staticmethod
     def can_handle(request_type: ZMQRequestType) -> bool:
@@ -201,7 +213,9 @@ class ZmqPayloadTransfer(PayloadTransfer):
                     reply = ZMQMessage.deserialize(raw_reply)
                     del raw_reply
         except zmq.error.Again as exc:
-            raise TransferTimeout("ZMQ storage request timed out", wire_bytes=wire_bytes) from exc
+            timeout = getattr(self.pool, "_timeout", None)
+            detail = f"no answer in {timeout}s" if timeout is not None else "ZMQ storage request timed out"
+            raise TransferTimeout(detail, wire_bytes=wire_bytes) from exc
         except zmq.ZMQError as exc:
             raise TransferError(
                 f"ZMQ storage request failed: {type(exc).__name__}: {exc}",

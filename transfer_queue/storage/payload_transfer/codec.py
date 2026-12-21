@@ -16,17 +16,15 @@
 """Streaming chunk codec built on ``transfer_queue.utils.serial_utils``.
 
 Standard fields are encoded and decoded through ``serial_utils.encode`` / ``serial_utils.decode``
-so TransferQueue maintains a single serialization format, with three general streaming fast paths
+so TransferQueue maintains a single serialization format, with two tensor streaming fast paths
 tailored to RDMA staging windows:
 
 1. Row-contiguous strided CPU tensors (such as ``field[su::N]`` from ``SimpleStorageManager``)
    stream directly by row without allocating a full ``.contiguous()`` copy.
 2. Homogeneous CPU ``list[torch.Tensor]`` columns (variable-length ``NestedTensor`` rows and
    ``GET`` tensor columns) stream zero-copy without ``torch.cat`` or per-row ``pickle`` headers,
-   coalescing adjacent runs on send and allocating bounded contiguous slabs on receive.
-3. Non-tensor ``list[Any]`` columns (``NonTensorStack`` rows of any Python object) are encoded in
-   bounded ``serial_utils`` blocks so the receiver decodes full blocks directly from the staging
-   window without allocating or page-faulting a monolithic shadow buffer.
+   coalescing adjacent runs on send and reconstructing bounded contiguous slabs via
+   ``serial_utils._split_tensor_list`` on receive.
 """
 
 from __future__ import annotations
@@ -47,12 +45,6 @@ _TORCH_COPY_MIN_BYTES = 2 * 1024 * 1024
 # Target contiguous slab size when reconstructing homogeneous tensor lists on the receiver.
 # Keeps whole rows intact while bounding memory pinned if a subset of rows is later cleared.
 _TENSOR_LIST_SLAB_BYTES = 16 * 1024 * 1024
-
-# Non-tensor list streaming: split lists of >= 16 items into ~4 MiB serial_utils blocks so
-# full blocks decode directly from staging windows without allocating a giant shadow buffer.
-_MIN_OBJ_LIST_LEN = 16
-_OBJ_PROBE_ITEMS = 16
-_OBJ_TARGET_BLOCK_BYTES = 4 * 1024 * 1024
 
 
 def _is_plain_cpu_tensor(value: Any) -> bool:
@@ -96,39 +88,6 @@ def _try_homogeneous_cpu_tensor_list(rows: list[Any]) -> tuple[torch.dtype, list
         if not _is_plain_cpu_tensor(row) or row.dtype != dtype:
             return None
     return dtype, rows
-
-
-def _try_chunk_non_tensor_list(rows: list[Any]) -> list[bytes] | None:
-    """Encode a non-tensor list into ~4 MiB pure-bytes ``serial_utils`` blocks, or ``None`` to fall back.
-
-    Falls back to standard ``serial_utils.encode`` if any block produces zero-copy aux buffers
-    (e.g. a mixed list containing tensors/ndarrays), guaranteeing every returned block can be
-    decoded directly from a staging ``memoryview`` with zero buffer aliasing.
-    """
-    n = len(rows)
-    if n < _MIN_OBJ_LIST_LEN:
-        return None
-
-    chunks: list[bytes] = []
-    pos = 0
-    step = _OBJ_PROBE_ITEMS
-    while pos < n:
-        end = min(n, pos + step)
-        encoded = serial_utils.encode(rows[pos:end])
-        if len(encoded) != 1 or not isinstance(encoded[0], bytes):
-            for item in encoded:
-                if isinstance(item, memoryview):
-                    item.release()
-            return None
-        blob = encoded[0]
-        chunks.append(blob)
-        if pos == 0 and end < n:
-            # Adapt subsequent block size from the probe so small objects pack into 1 extra block
-            # while large objects (hundreds of KiB each) stay near _OBJ_TARGET_BLOCK_BYTES.
-            bytes_per_item = max(1, len(blob) // (end - pos))
-            step = max(_OBJ_PROBE_ITEMS, min(n - end, _OBJ_TARGET_BLOCK_BYTES // bytes_per_item))
-        pos = end
-    return chunks
 
 
 def _copy_bytes_into(dst: memoryview, dst_off: int, src: memoryview, src_off: int, length: int) -> None:
@@ -301,11 +260,10 @@ class PayloadPlan:
 
 
 def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
-    """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus general streaming fast paths."""
+    """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus zero-copy tensor fast paths."""
     serial_dict: dict[str, Any] = {}
     strided_entries: list[tuple[str, torch.Tensor, np.ndarray, int]] = []
     tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor]]] = []
-    obj_chunk_entries: list[tuple[str, list[bytes]]] = []
 
     for name, value in data.items():
         if isinstance(value, torch.Tensor):
@@ -317,10 +275,6 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
             tlist = _try_homogeneous_cpu_tensor_list(value)
             if tlist is not None:
                 tensor_list_entries.append((name, tlist[0], tlist[1]))
-                continue
-            obj_chunks = _try_chunk_non_tensor_list(value)
-            if obj_chunks is not None:
-                obj_chunk_entries.append((name, obj_chunks))
                 continue
         serial_dict[name] = value
 
@@ -360,19 +314,6 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
             dtype_name = str(dtype).removeprefix("torch.")
             shapes = [list(r.shape) for r in rows]
             tlist_meta.append([name, dtype_name, shapes, total_nb])
-
-        obj_meta: list[list[Any]] = []
-        for name, blobs in obj_chunk_entries:
-            lens: list[int] = []
-            for blob in blobs:
-                mv = memoryview(blob)
-                owned_views.append(mv)
-                nb = mv.nbytes
-                lens.append(nb)
-                if nb > 0:
-                    segments.append((cursor, nb, mv))
-                    cursor += nb
-            obj_meta.append([name, lens])
     except BaseException:
         for mv in owned_views:
             mv.release()
@@ -382,7 +323,6 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
         "frames": frame_sizes,
         "strided": strided_meta,
         "tensor_lists": tlist_meta,
-        "obj_chunks": obj_meta,
     }
     return PayloadPlan(stream_meta=stream_meta, total_bytes=cursor, segments=segments, owned_views=owned_views)
 
@@ -393,13 +333,13 @@ def _build_tensor_list_slabs(
     shape_lists: list[Any],
     raw_len: int,
     cursor: int,
-    spans: list[tuple[int, int, Any]],
-) -> tuple[int, list[tuple[torch.Tensor | None, list[tuple[tuple[int, ...], int]]]]]:
+    spans: list[tuple[int, int, torch.Tensor]],
+) -> tuple[int, list[tuple[torch.Tensor, list[tuple[int, ...]]]]]:
     """Allocate bounded contiguous slabs for a streamed homogeneous CPU tensor list."""
     itemsize = dtype.itemsize
     max_slab_elems = max(1, _TENSOR_LIST_SLAB_BYTES // itemsize)
-    slabs: list[tuple[torch.Tensor | None, list[tuple[tuple[int, ...], int]]]] = []
-    slab_shapes: list[tuple[tuple[int, ...], int]] = []
+    slabs: list[tuple[torch.Tensor, list[tuple[int, ...]]]] = []
+    slab_shapes: list[tuple[int, ...]] = []
     slab_elems = 0
     total_bytes = 0
 
@@ -407,11 +347,9 @@ def _build_tensor_list_slabs(
         nonlocal cursor, slab_shapes, slab_elems
         if not slab_shapes:
             return
-        if slab_elems == 0:
-            slabs.append((None, slab_shapes))
-        else:
-            slab_t = torch.empty(slab_elems, dtype=dtype)
-            slabs.append((slab_t, slab_shapes))
+        slab_t = torch.empty(slab_elems, dtype=dtype)
+        slabs.append((slab_t, slab_shapes))
+        if slab_elems > 0:
             slab_nb = slab_elems * itemsize
             spans.append((cursor, slab_nb, slab_t.view(torch.uint8)))
             cursor += slab_nb
@@ -425,7 +363,7 @@ def _build_tensor_list_slabs(
         numel = math.prod(shape)
         if slab_elems > 0 and numel > 0 and slab_elems + numel > max_slab_elems:
             _flush()
-        slab_shapes.append((shape, numel))
+        slab_shapes.append(shape)
         slab_elems += numel
         total_bytes += numel * itemsize
     _flush()
@@ -444,16 +382,8 @@ class PayloadAssembler:
 
         self._recv_frames: list[torch.Tensor | None] = []
         self._strided_tensors: dict[str, torch.Tensor] = {}
-        # field_name -> list[(slab_tensor, list[(shape, numel)])]
-        self._tensor_list_slabs: dict[
-            str, tuple[torch.dtype, list[tuple[torch.Tensor | None, list[tuple[tuple[int, ...], int]]]]]
-        ] = {}
-        # field_name -> list[decoded_sublist | None]
-        self._obj_slots: dict[str, list[list[Any] | None]] = {}
-        # Partial byte accumulation ONLY when an obj_chunk straddles a staging-slice boundary.
-        self._obj_pending: dict[int, tuple[bytearray, int]] = {}
-        # (start, length, torch.Tensor | (field_name, chunk_idx))
-        self._spans: list[tuple[int, int, Any]] = []
+        self._tensor_list_slabs: dict[str, list[tuple[torch.Tensor, list[tuple[int, ...]]]]] = {}
+        self._spans: list[tuple[int, int, torch.Tensor]] = []
         cursor = 0
 
         for raw_len in stream_meta["frames"]:
@@ -486,19 +416,7 @@ class PayloadAssembler:
             name, dtype_name, shape_lists, raw_len = entry
             dtype = serial_utils.parse_torch_dtype(str(dtype_name), str(name))
             cursor, slabs = _build_tensor_list_slabs(str(name), dtype, shape_lists, raw_len, cursor, self._spans)
-            self._tensor_list_slabs[str(name)] = (dtype, slabs)
-
-        for entry in stream_meta.get("obj_chunks", ()):
-            name, chunk_lens = entry
-            field_name = str(name)
-            slots: list[list[Any] | None] = [None] * len(chunk_lens)
-            self._obj_slots[field_name] = slots
-            for cidx, raw_len in enumerate(chunk_lens):
-                nb = int(raw_len)
-                if nb <= 0:
-                    raise ValueError(f"Invalid non-positive obj_chunk length {nb} for field {field_name!r}")
-                self._spans.append((cursor, nb, (field_name, cidx)))
-                cursor += nb
+            self._tensor_list_slabs[str(name)] = slabs
 
         self._span_ends = [off + nb for off, nb, _ in self._spans]
         self.total_bytes = cursor
@@ -508,14 +426,8 @@ class PayloadAssembler:
                 f"declared {expected_total_bytes} B"
             )
 
-    def _decode_obj_block(self, field_name: str, chunk_idx: int, raw: memoryview | bytearray) -> None:
-        decoded = serial_utils.decode(raw)
-        if not isinstance(decoded, list):
-            raise ValueError(f"Expected list for obj_chunk of field {field_name!r}, got {type(decoded).__name__}")
-        self._obj_slots[field_name][chunk_idx] = decoded
-
     def consume_slice(self, src: memoryview, stream_offset: int, length: int) -> None:
-        """Copy received bytes ``[stream_offset, stream_offset + length)`` or decode complete object blocks."""
+        """Copy received bytes ``[stream_offset, stream_offset + length)`` into pre-allocated receive spans."""
         if length < 0 or stream_offset < 0 or stream_offset + length > self.total_bytes:
             raise ValueError(
                 f"Slice [{stream_offset}, {stream_offset + length}) out of bounds for total_bytes={self.total_bytes}"
@@ -535,38 +447,13 @@ class PayloadAssembler:
                 if span_len > 0 and span_end > stream_offset:
                     ov_start = max(span_start, stream_offset)
                     ov_end = min(span_end, slice_end)
-                    take = ov_end - ov_start
-                    src_rel = ov_start - stream_offset
-                    dst_rel = ov_start - span_start
-                    if isinstance(target, torch.Tensor):
-                        _copy_into_tensor_u8(target, dst_rel, src_b, src_rel, take)
-                    else:
-                        field_name, chunk_idx = target
-                        if ov_start == span_start and ov_end == span_end:
-                            # Entire object block resides in the staging slice: decode directly
-                            # with zero shadow allocation or intermediate copy.
-                            with src_b[src_rel : src_rel + take] as chunk_view:
-                                self._decode_obj_block(field_name, chunk_idx, chunk_view)
-                        else:
-                            pending = self._obj_pending.get(idx)
-                            if pending is None:
-                                acc = bytearray(span_len)
-                                filled = 0
-                            else:
-                                acc, filled = pending
-                            acc[dst_rel : dst_rel + take] = src_b[src_rel : src_rel + take]
-                            filled += take
-                            if filled == span_len:
-                                del self._obj_pending[idx]
-                                self._decode_obj_block(field_name, chunk_idx, acc)
-                            else:
-                                self._obj_pending[idx] = (acc, filled)
+                    _copy_into_tensor_u8(
+                        target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
+                    )
                 idx += 1
 
     def finish(self) -> dict[str, Any]:
-        """Finalize decoded frames, strided tensors, tensor-list slabs, and streamed object chunks."""
-        if self._obj_pending:
-            raise ValueError(f"Incomplete object chunk stream ({len(self._obj_pending)} partial block(s) remaining)")
+        """Finalize decoded frames, strided tensors, and tensor-list slabs."""
         self._spans.clear()
         self._span_ends.clear()
         result: dict[str, Any] = {}
@@ -583,31 +470,12 @@ class PayloadAssembler:
             result.update(self._strided_tensors)
             self._strided_tensors.clear()
         if self._tensor_list_slabs:
-            for name, (dtype, slabs) in self._tensor_list_slabs.items():
+            for name, slabs in self._tensor_list_slabs.items():
                 rows: list[torch.Tensor] = []
-                for slab_t, shapes_and_numels in slabs:
-                    if slab_t is None:
-                        for shape, _ in shapes_and_numels:
-                            rows.append(torch.empty(shape, dtype=dtype))
-                    else:
-                        elem_off = 0
-                        for shape, numel in shapes_and_numels:
-                            if numel == 0:
-                                rows.append(torch.empty(shape, dtype=dtype))
-                            else:
-                                rows.append(slab_t.narrow(0, elem_off, numel).view(shape))
-                                elem_off += numel
+                for slab_t, shapes in slabs:
+                    rows.extend(serial_utils._split_tensor_list(slab_t, shapes))
                 result[name] = rows
             self._tensor_list_slabs.clear()
-        if self._obj_slots:
-            for name, slots in self._obj_slots.items():
-                merged: list[Any] = []
-                for slot in slots:
-                    if slot is None:
-                        raise ValueError(f"Missing object chunk for field {name!r}")
-                    merged.extend(slot)
-                result[name] = merged
-            self._obj_slots.clear()
         return result
 
 

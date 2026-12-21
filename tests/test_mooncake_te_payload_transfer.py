@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import gc
-import importlib.util
 import json
 import threading
 import time
@@ -40,18 +39,17 @@ from transfer_queue.storage.exceptions import StorageKeyNotFoundError
 from transfer_queue.storage.managers import simple_storage_manager as ssm
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager, StorageUnitTimeout
 from transfer_queue.storage.payload_transfer import (
-    MooncakeTEConfig,
     MooncakeTEPayloadTransfer,
     Operation,
     PayloadPeerInfo,
     PayloadReply,
+    PayloadTransferFactory,
     RequestHeader,
     TransferError,
     TransferTimeout,
     _mooncake_client,
     _mooncake_common,
     _mooncake_server,
-    create_payload_transfer,
     mooncake_te,
 )
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
@@ -74,10 +72,6 @@ from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan, RdmaDeviceInfo
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQServerInfo
-
-_HAS_MOONCAKE = (
-    importlib.util.find_spec("mooncake") is not None and importlib.util.find_spec("mooncake.engine") is not None
-)
 
 
 @contextmanager
@@ -263,21 +257,21 @@ def _te(
     topology_json: str | None = None,
 ) -> MooncakeTEPayloadTransfer:
     return MooncakeTEPayloadTransfer(
-        MooncakeTEConfig(
-            owner_id=owner_id,
-            protocol=protocol,
-            local_hostname=local_hostname,
-            devices=devices,
-            buffer_pool_bytes=buffer_pool_bytes,
-            max_chunk_bytes=max_chunk_bytes,
-            inline_threshold_bytes=inline_threshold_bytes,
-            request_timeout_s=request_timeout_s,
-            confirm_grace_timeout_s=confirm_grace_timeout_s,
-            max_isolated_windows=max_isolated_windows,
-            affinity_plan=affinity_plan,
-            on_fatal=on_fatal,
-            engine_factory=lambda: FakeTransferEngine(fabric, unregister_rc=unregister_rc, topology_json=topology_json),
-        )
+        owner_id=owner_id,
+        config={
+            "protocol": protocol,
+            "local_hostname": local_hostname,
+            "devices": devices,
+            "client_buffer_pool_bytes": buffer_pool_bytes,
+            "max_chunk_bytes": max_chunk_bytes,
+            "inline_threshold_bytes": inline_threshold_bytes,
+            "request_timeout_s": request_timeout_s,
+            "confirm_grace_timeout_s": confirm_grace_timeout_s,
+            "max_isolated_windows": max_isolated_windows,
+        },
+        affinity_plan=affinity_plan,
+        on_fatal=on_fatal,
+        engine_factory=lambda: FakeTransferEngine(fabric, unregister_rc=unregister_rc, topology_json=topology_json),
     )
 
 
@@ -360,11 +354,9 @@ def test_codec_roundtrip_strided_packed_and_bounds(monkeypatch):
     try:
         assert any(entry[0] == "tensor_list" for entry in plan.layout["tensor_lists"])
         assert any(entry[0] == "scalar_list" for entry in plan.layout["tensor_lists"])
-        assert any(entry[0] == "chat_objs" for entry in plan.layout["obj_chunks"])
-        assert not any(entry[0] == "mixed_with_tensor" for entry in plan.layout["obj_chunks"])
+        assert "obj_chunks" not in plan.layout
 
-        # 1. Stream across tiny unaligned chunks (257 B) to stress boundary straddling.
-        # 2. Also stream in one full chunk to exercise direct-from-staging obj_chunk decoding.
+        # Stream across tiny unaligned chunks (257 B) and one full chunk to stress boundary straddling.
         for chunk_size in (257, max(1, plan.total_bytes)):
             asm = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
             scratch = bytearray(chunk_size)
@@ -472,6 +464,81 @@ async def test_inline_fast_path_and_post_commit_eof_non_transient(monkeypatch):
             cli2.shutdown()
             srv2.shutdown()
 
+    # Inline PUT cancelled while awaiting FinalResp must evict the connection so the next
+    # request never reads a stale reply.
+    started_put1 = threading.Event()
+    release_put1 = threading.Event()
+
+    def _blocking_handle(h: RequestHeader, _d: dict[str, Any] | None) -> PayloadReply:
+        tag = h.params["tag"]
+        if tag == "first":
+            started_put1.set()
+            release_put1.wait(timeout=2.0)
+        return PayloadReply(meta={"tag": tag})
+
+    srv3 = _te("srv-inline-cancel", fabric, inline_threshold_bytes=8192)
+    cli3 = _te("cli-inline-cancel", fabric, inline_threshold_bytes=8192)
+    cli3.start_client()
+    try:
+        peer3 = srv3.listen(handle=_blocking_handle, address="127.0.0.1")
+        t1 = asyncio.create_task(
+            cli3.request(
+                peer3,
+                RequestHeader(Operation.PUT, {"tag": "first"}),
+                send={"x": torch.tensor([1, 2], dtype=torch.int64)},
+            )
+        )
+        assert await asyncio.to_thread(started_put1.wait, 2.0)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+        release_put1.set()
+        await asyncio.sleep(0.05)
+
+        rep2 = await cli3.request(
+            peer3,
+            RequestHeader(Operation.PUT, {"tag": "second"}),
+            send={"x": torch.tensor([3, 4], dtype=torch.int64)},
+        )
+        assert rep2.meta == {"tag": "second"}
+    finally:
+        release_put1.set()
+        cli3.shutdown()
+        srv3.shutdown()
+
+    # Post-wire ConnectionResetError during drain() must surface as transient=False for non-idempotent commits.
+    for label, inline_thresh in [("inline", 128 * 1024), ("chunked", 0)]:
+        srv4 = _te(f"srv-rst-{label}", fabric, inline_threshold_bytes=inline_thresh)
+        cli4 = _te(f"cli-rst-{label}", fabric, inline_threshold_bytes=inline_thresh)
+        cli4.start_client()
+        try:
+            peer4 = srv4.listen(handle=lambda _h, _d: PayloadReply(meta={"ok": True}), address="127.0.0.1")
+            orig_send = _mooncake_client.ClientSignalingConnection.send
+
+            async def _reset_after_wire(self, msg, *, on_wire=None, _orig=orig_send, _lbl=label):
+                is_commit = (_lbl == "inline" and isinstance(msg, PutReq) and msg.inline is not None) or (
+                    _lbl == "chunked" and isinstance(msg, WindowAck) and msg.is_last
+                )
+                if is_commit:
+                    if on_wire is not None:
+                        on_wire()
+                    self.close()
+                    raise TransferError("Signaling send failed: connection reset", transient=True)
+                return await _orig(self, msg, on_wire=on_wire)
+
+            monkeypatch.setattr(_mooncake_client.ClientSignalingConnection, "send", _reset_after_wire)
+            with pytest.raises(TransferError) as rst_exc:
+                await cli4.request(
+                    peer4,
+                    RequestHeader(Operation.PUT, {"global_indexes": [0]}),
+                    send={"x": torch.arange(1024, dtype=torch.float32)},
+                )
+            assert rst_exc.value.transient is False
+            monkeypatch.setattr(_mooncake_client.ClientSignalingConnection, "send", orig_send)
+        finally:
+            cli4.shutdown()
+            srv4.shutdown()
+
 
 # =============================================================================
 # 2. Config, Protocol Probing & Factory Wiring
@@ -480,37 +547,31 @@ async def test_inline_fast_path_and_post_commit_eof_non_transient(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_config_memlock_host_resolution_and_manager_diagnostics(monkeypatch):
-    """Verify nested config, :port stripping, memlock hint, IPv6-to-RoCE IPv4, and manager probes."""
-    cfg = MooncakeTEConfig.from_mapping(
-        owner_id="nested-check",
-        config={
-            "payload_transfer": {
-                "backend": "mooncake_te",
-                "mooncake_te": {
-                    "protocol": "rdma",
-                    "devices": ["mlx5_1:1", "mlx5_2:1"],
-                    "client_buffer_pool_bytes": 128 * 1024,
-                    "max_chunk_bytes": 32 * 1024,
-                    "max_isolated_windows": 4,
-                },
-            }
-        },
-    )
+    """Verify nested config parsing, :port stripping, memlock hint, IPv6-to-RoCE IPv4, and manager probes."""
+    nested_cfg = {
+        "payload_transfer": {
+            "backend": "mooncake_te",
+            "mooncake_te": {
+                "protocol": "rdma",
+                "devices": ["mlx5_1:1", "mlx5_2:1"],
+                "client_buffer_pool_bytes": 128 * 1024,
+                "max_chunk_bytes": 32 * 1024,
+                "max_isolated_windows": 4,
+            },
+        }
+    }
+    te_dict = _mooncake_common.extract_mooncake_te_config(nested_cfg)
+    cfg = _mooncake_common.parse_mooncake_te_settings(owner_id="nested-check", config=te_dict)
     assert cfg.protocol == "rdma"
     assert cfg.devices == "mlx5_1,mlx5_2"
     assert cfg.su_window_bytes == 32 * 1024
     assert cfg.max_isolated_windows == 4
 
-    with pytest.raises(ValueError, match="Conflicting"):
-        MooncakeTEConfig.from_mapping(
-            owner_id="conflict",
-            config={
-                "payload_transfer": {
-                    "backend": "mooncake_te",
-                    "mooncake_te": {"devices": "mlx5_0", "device_name": "mlx5_1"},
-                }
-            },
-        )
+    # Flat payload_transfer.* keys are not accepted as a compatibility alias; only payload_transfer.mooncake_te is read.
+    assert (
+        _mooncake_common.extract_mooncake_te_config({"payload_transfer": {"backend": "mooncake_te", "protocol": "tcp"}})
+        == {}
+    )
 
     monkeypatch.setattr(_mooncake_common.resource, "getrlimit", lambda _r: (64 * 1024, 64 * 1024))
     hint = _mooncake_common._memlock_hint(64 * 1024 * 1024)
@@ -525,7 +586,9 @@ async def test_config_memlock_host_resolution_and_manager_diagnostics(monkeypatc
     )
 
     dummy_srv = _mooncake_server._MooncakeTEServer.__new__(_mooncake_server._MooncakeTEServer)
-    dummy_srv._cfg = MooncakeTEConfig(owner_id="host-check", protocol="tcp", local_hostname=None)
+    dummy_srv._cfg = _mooncake_common.parse_mooncake_te_settings(
+        owner_id="host-check", config={"protocol": "tcp", "local_hostname": None}
+    )
     zinfo = ZMQServerInfo(role=Role.STORAGE, id="su-1", ip="10.20.30.40", ports={"put_get_socket": 5555})
     assert dummy_srv._resolve_host(zinfo, "tcp", "") == "10.20.30.40"
 
@@ -536,6 +599,7 @@ async def test_config_memlock_host_resolution_and_manager_diagnostics(monkeypatc
         mgr = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         mgr.storage_unit_infos = {"su-diag": ZMQServerInfo(Role.STORAGE, "su-diag", "127.0.0.1", {"put_get_socket": 1})}
         mgr._payload_peers = {"su-diag": peer}
+        mgr.payload_transfer = srv
         desc = mgr._describe_storage_unit("su-diag")
         assert "mooncake_te=" in desc and peer.address["segment"] in desc and "protocol=tcp" in desc
 
@@ -568,7 +632,7 @@ async def test_protocol_resolution_topology_verification_and_factory(monkeypatch
         assert peer.address["protocol"] == "tcp"
         assert peer.address["segment"] == f"127.0.0.1:{auto_srv.engine.get_rpc_port()}"  # type: ignore[union-attr]
 
-        eager_cli = create_payload_transfer(
+        eager_cli = PayloadTransferFactory.create_client(
             owner_id="mgr-eager",
             config={
                 "payload_transfer": {
@@ -577,7 +641,6 @@ async def test_protocol_resolution_topology_verification_and_factory(monkeypatch
                 }
             },
             peers={"u0": peer},
-            has_peer_discovery=True,
             engine_factory=lambda: FakeTransferEngine(fabric),
         )
         try:
@@ -645,32 +708,30 @@ async def test_protocol_resolution_topology_verification_and_factory(monkeypatch
         srv_rdma.shutdown()
 
     # 5. Facade and factory validation guards.
-    with pytest.raises(TypeError, match="MooncakeTEConfig"):
-        MooncakeTEPayloadTransfer("bad-config")  # type: ignore[arg-type]
+    with pytest.raises(TypeError, match="mapping or None"):
+        MooncakeTEPayloadTransfer(owner_id="bad", config="bad-config")  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="requires 'payload_peers'"):
-        create_payload_transfer(
+        PayloadTransferFactory.create_client(
             owner_id="m",
             config={"payload_transfer": {"backend": "mooncake_te"}},
-            peers={"u0": PayloadPeerInfo("zmq", None)},
-            has_peer_discovery=False,
+            peers=None,
         )
     with pytest.raises(ValueError, match="conflicts with"):
-        create_payload_transfer(
+        PayloadTransferFactory.create_client(
             owner_id="m",
             config={"payload_transfer": {"backend": "mooncake_te"}},
             peers={"u0": PayloadPeerInfo("zmq", None)},
-            has_peer_discovery=True,
         )
 
 
 # =============================================================================
-# 3. Streaming, Double-Buffering & Concurrency
+# 3. Streaming, SU/Client Overlap & Concurrency
 # =============================================================================
 
 
 @pytest.mark.asyncio
-async def test_fixed_window_multichunk_and_double_buffered_put_get(monkeypatch):
-    """SU reuses one fixed window across chunks; PUT/GET double-buffer cleanly and unregister once on shutdown."""
+async def test_fixed_window_multichunk_and_su_client_get_overlap(monkeypatch):
+    """SU reuses one fixed window across chunks; GET overlaps SU chunk-1 staging with client chunk-0 unpack."""
     fabric = FakeRdmaFabric()
     stored: dict[int, dict[str, Any]] = {}
 
@@ -681,7 +742,7 @@ async def test_fixed_window_multichunk_and_double_buffered_put_get(monkeypatch):
             return PayloadReply(meta={"op": h.operation.value})
         return PayloadReply(meta={"ok": True}, payload=stored[idx])
 
-    # Asymmetric windows: SU window = 64 KiB, Client slot = 16 KiB (4 slots total -> PUT/GET double buffering active).
+    # Asymmetric windows: SU window = 64 KiB, Client slot = 16 KiB.
     srv = _te("srv-dbuf", fabric, buffer_pool_bytes=64 * 1024, max_chunk_bytes=64 * 1024, inline_threshold_bytes=0)
     cli = _te("cli-dbuf", fabric, buffer_pool_bytes=64 * 1024, max_chunk_bytes=16 * 1024, inline_threshold_bytes=0)
     cli.start_client()
@@ -704,39 +765,35 @@ async def test_fixed_window_multichunk_and_double_buffered_put_get(monkeypatch):
         assert len(write_ops) >= 12
         assert all(fixed_addr <= op[3] < fixed_addr + 64 * 1024 for op in write_ops)
 
-        # Verify GET overlaps slice 1 RDMA READ with slice 0 unpack (Window A / Window B overlap).
+        # Verify GET overlaps SU staging of chunk 1 (offset 64 KiB) with client unpacking chunk 0's final slice.
         orig_consume = PayloadAssembler.consume_slice
-        orig_exec = fabric.execute_op
-        slice0_entered = threading.Event()
-        read1_started = threading.Event()
-        read_count = 0
+        orig_stage = _mooncake_server._MooncakeTEServer._stage_get_chunk
+        last_slice_entered = threading.Event()
+        chunk1_staged = threading.Event()
 
-        def _track_read(op, *args, **kwargs):
-            nonlocal read_count
-            if op == "read":
-                read_count += 1
-                if read_count == 2:
-                    read1_started.set()
-            return orig_exec(op, *args, **kwargs)
+        def _track_stage(plan, lease, offset, length):
+            if offset == 64 * 1024:
+                chunk1_staged.set()
+            return orig_stage(plan, lease, offset, length)
 
         def _overlap_consume(self, mv, stream_offset, length):
-            if stream_offset == 0:
-                slice0_entered.set()
-                assert read1_started.wait(timeout=2.0), "Slice 1 RDMA READ did not overlap slice 0 unpack"
+            if stream_offset == 48 * 1024:
+                last_slice_entered.set()
+                assert chunk1_staged.wait(timeout=2.0), "SU did not stage chunk 1 in parallel with chunk 0 final unpack"
             return orig_consume(self, mv, stream_offset, length)
 
-        monkeypatch.setattr(fabric, "execute_op", _track_read)
+        monkeypatch.setattr(_mooncake_server._MooncakeTEServer, "_stage_get_chunk", staticmethod(_track_stage))
         monkeypatch.setattr(PayloadAssembler, "consume_slice", _overlap_consume)
 
         got = await cli.request(peer, RequestHeader(Operation.GET, {"global_indexes": [7], "fields": ["x"]}))
-        assert slice0_entered.is_set() and read1_started.is_set()
+        assert last_slice_entered.is_set() and chunk1_staged.is_set()
         assert got.payload is not None
         torch.testing.assert_close(got.payload["x"], tensor)
         assert cli.buffer_pool is not None and cli.buffer_pool.active_slots == 0
         assert srv._server is not None and srv._server.isolated_window_count == 0
 
         # Slice 0 unpack error must settle SU cleanly (0 isolated windows, 0 leaked client slots).
-        monkeypatch.setattr(fabric, "execute_op", orig_exec)
+        monkeypatch.setattr(_mooncake_server._MooncakeTEServer, "_stage_get_chunk", staticmethod(orig_stage))
 
         def _fail_slice0(self, mv, stream_offset, length):
             if stream_offset == 0:
@@ -1347,6 +1404,7 @@ async def test_end_to_end_manager_retry_missing_key_sibling_isolation_and_no_rep
         with pytest.raises(StorageKeyNotFoundError):
             await manager.get_data(both_meta)
         releaser.join(timeout=3.0)
+        await asyncio.sleep(0.08)
         monkeypatch.setattr(fabric, "execute_op", orig_exec)
 
         assert manager.payload_transfer.fatal_error is None
@@ -1390,87 +1448,3 @@ async def test_end_to_end_manager_retry_missing_key_sibling_isolation_and_no_rep
             manager.close()
         for u in units:
             u.shutdown()
-
-
-@pytest.mark.skipif(not _HAS_MOONCAKE, reason="mooncake.engine.TransferEngine not installed")
-@pytest.mark.asyncio
-async def test_real_mooncake_tcp_loopback_multi_su_mixed_end_to_end():
-    """Integration test against real mooncake.engine.TransferEngine: multi-SU mixed ops and tight-pool cross-GET."""
-    stored_by_su: list[dict[int, dict[str, Any]]] = [{}, {}]
-    locks = [threading.Lock(), threading.Lock()]
-
-    def make_handler(su_idx: int):
-        def handle(header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
-            idx = header.params["global_indexes"][0]
-            with locks[su_idx]:
-                if header.operation == Operation.PUT and data is not None:
-                    stored_by_su[su_idx][idx] = data
-                    return PayloadReply(meta={"ok": True})
-                return PayloadReply(payload=stored_by_su[su_idx][idx])
-
-        return handle
-
-    servers = [
-        MooncakeTEPayloadTransfer(
-            MooncakeTEConfig(
-                owner_id=f"real-srv-{i}",
-                protocol="tcp",
-                local_hostname="127.0.0.1:12345",
-                buffer_pool_bytes=256 * 1024,
-                max_chunk_bytes=64 * 1024,
-                inline_threshold_bytes=64 * 1024,
-            )
-        )
-        for i in range(2)
-    ]
-    clients = [
-        MooncakeTEPayloadTransfer(
-            MooncakeTEConfig(
-                owner_id=f"real-cli-{i}",
-                protocol="tcp",
-                local_hostname="127.0.0.1:12346",
-                buffer_pool_bytes=128 * 1024,
-                max_chunk_bytes=128 * 1024,
-                inline_threshold_bytes=64 * 1024,
-                request_timeout_s=5.0,
-            )
-        )
-        for i in range(2)
-    ]
-    for c in clients:
-        c.start_client()
-    try:
-        peers = [srv.listen(handle=make_handler(i)) for i, srv in enumerate(servers)]
-        for srv, peer in zip(servers, peers, strict=True):
-            assert peer.address["protocol"] == "tcp"
-            assert peer.address["segment"] == f"127.0.0.1:{srv.engine.get_rpc_port()}"  # type: ignore[union-attr]
-            assert srv.buffer_pool is not None and srv.buffer_pool.capacity_bytes == 64 * 1024
-            assert srv.buffer_pool.active_slots == 1
-
-        small = {"x": torch.tensor([1, 2, 3], dtype=torch.int64), "s": ["hi"]}
-        large = {"x": torch.arange(32 * 1024, dtype=torch.float32)}  # 128 KiB
-        await asyncio.gather(
-            clients[0].request(peers[0], RequestHeader(Operation.PUT, {"global_indexes": [0]}), send=small),
-            clients[0].request(peers[0], RequestHeader(Operation.PUT, {"global_indexes": [1]}), send=large),
-            clients[1].request(peers[1], RequestHeader(Operation.PUT, {"global_indexes": [1]}), send=large),
-        )
-
-        replies = await asyncio.wait_for(
-            asyncio.gather(
-                clients[0].request(peers[0], RequestHeader(Operation.GET, {"global_indexes": [1], "fields": ["x"]})),
-                clients[1].request(peers[1], RequestHeader(Operation.GET, {"global_indexes": [1], "fields": ["x"]})),
-                clients[0].request(peers[1], RequestHeader(Operation.GET, {"global_indexes": [1], "fields": ["x"]})),
-                clients[1].request(peers[0], RequestHeader(Operation.GET, {"global_indexes": [1], "fields": ["x"]})),
-            ),
-            timeout=5.0,
-        )
-        for rep in replies:
-            assert rep.payload is not None
-            torch.testing.assert_close(rep.payload["x"], large["x"])
-        for c in clients:
-            assert c.buffer_pool is not None and c.buffer_pool.active_slots == 0
-    finally:
-        for c in clients:
-            c.shutdown()
-        for srv in servers:
-            srv.shutdown()

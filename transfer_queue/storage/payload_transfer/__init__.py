@@ -15,12 +15,12 @@
 
 """SimpleStorage payload transport contracts and backend implementations."""
 
-from ._mooncake_common import MooncakeTEConfig
 from .base import (
     Operation,
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
+    PayloadTransferFactory,
     RequestHeader,
     StorageHandler,
 )
@@ -35,7 +35,6 @@ from .errors import (
     TransferError,
     TransferTimeout,
 )
-from .factory import create_payload_transfer
 from .mooncake_te import MooncakeTEPayloadTransfer
 from .zmq import ZmqPayloadTransfer
 
@@ -43,12 +42,12 @@ __all__ = [
     "BufferLease",
     "BufferPoolClosedError",
     "BufferPoolPoisonedError",
-    "MooncakeTEConfig",
     "MooncakeTEPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",
     "PayloadReply",
     "PayloadTransfer",
+    "PayloadTransferFactory",
     "RegisteredBufferPool",
     "RequestHeader",
     "StorageHandler",
@@ -56,5 +55,4 @@ __all__ = [
     "TransferError",
     "TransferTimeout",
     "ZmqPayloadTransfer",
-    "create_payload_transfer",
 ]
