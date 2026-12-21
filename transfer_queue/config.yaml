@@ -36,32 +36,28 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
-    # Payload transfer backend for SimpleStorage data plane (PUT / UPDATE / GET).
-    # Choose from: zmq (default), mooncake_te (one-sided RDMA/TCP via Mooncake TransferEngine).
+    # Data-plane transport backend: zmq (default) or mooncake_te.
     payload_transfer:
       backend: zmq
       mooncake_te:
-        # Transport protocol: "auto" (use RDMA when active HCAs exist, else warn & fall back to TCP),
-        # "rdma" (require RDMA; fail fast if no active HCA is available), or "tcp".
+        # Transport protocol: auto, rdma, or tcp.
         protocol: auto
-        # Metadata coordination mode ("P2PHANDSHAKE" requires no external master/etcd).
-        metadata_server: P2PHANDSHAKE
-        # Optional explicit bind/segment host override (defaults to node IP or RoCE IPv4 on IPv6-only mgmt hosts).
+        # Local bind/segment host override (null = auto-detect).
         local_hostname: null
-        # Optional comma-separated RDMA HCA whitelist (e.g. "mlx5_0,mlx5_1" or "mlx5_0:1").
-        # Defaults to null (auto-discover active high-speed RDMA HCAs; also honors TQ_RDMA_DEVICES).
+        # Comma-separated RDMA HCA whitelist, e.g. "mlx5_0,mlx5_1" (null = auto-discover).
         devices: null
-        # Pre-registered client staging buffer pool budget in bytes (default: 512 MiB).
+        # Client pre-registered staging pool size in bytes (default: 512 MiB).
         client_buffer_pool_bytes: 536870912
-        # Maximum bytes per RDMA window / StorageUnit fixed staging window (default: 64 MiB).
-        max_chunk_bytes: 67108864
-        # Payloads at or below this threshold are sent inline over TCP signaling in 1 RTT (default: 64 KiB).
-        inline_threshold_bytes: 65536
-        # Maximum replacement windows per StorageUnit after unconfirmed client disconnects (default: 8).
+        # A null slot size follows server_buffer_bytes, capped by client_buffer_pool_bytes.
+        client_buffer_slot_bytes: null
+        # Pre-registered staging window per StorageUnit (32 MiB).
+        server_buffer_bytes: 33554432
+        # Encoded payloads up to this size per StorageUnit travel inline over TCP (160 KiB).
+        inline_threshold_bytes: 163840
+        # Max isolated window replacements per StorageUnit before failing (default: 8).
         max_isolated_windows: 8
 
-    # On Linux, spread same-host StorageUnits across NUMA nodes and align CPUs + RDMA NICs.
-    # "auto" (default) disables affinity for ZMQ and enables NUMA + NIC alignment for RDMA backends.
+    # Linux StorageUnit NUMA CPU & RDMA NIC affinity: auto (RDMA only), true, or false.
     affinity:
       enabled: auto
 

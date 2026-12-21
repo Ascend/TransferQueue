@@ -24,8 +24,8 @@ from omegaconf import OmegaConf
 
 from transfer_queue.storage import simple_storage
 from transfer_queue.storage.bootstrap import simple_storage_bootstrap
-from transfer_queue.storage.payload_transfer import mooncake_te
 from transfer_queue.storage.payload_transfer.base import PayloadPeerInfo, PayloadTransferFactory
+from transfer_queue.storage.payload_transfer.mooncake_te import transfer as mooncake_te_transfer
 from transfer_queue.utils import affinity_utils as au
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
@@ -382,7 +382,7 @@ def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
     def _fail_probe(*_a, **_kw):
         raise AssertionError("probe_rdma_devices must not be called when affinity.enabled is False")
 
-    monkeypatch.setattr(mooncake_te, "probe_rdma_devices", _fail_probe)
+    monkeypatch.setattr(mooncake_te_transfer, "probe_rdma_devices", _fail_probe)
     assert (
         PayloadTransferFactory.plan_server_affinity(
             {"affinity": {"enabled": False}, "payload_transfer": {"backend": "mooncake_te"}}

@@ -17,7 +17,7 @@
 
 - Client initiates all RDMA operations (``transfer_sync_write`` for PUT/UPDATE,
   ``transfer_sync_read`` for GET) and never exposes local memory addresses to StorageUnits.
-- Per-SU requests serialize across event loops via ``_AsyncPeerSlot`` over simple 1-in-1-out
+- Per-SU requests serialize per event loop via ``asyncio.Lock`` over simple 1-in-1-out
   persistent TCP connections (no connection multiplexing or background reader tasks).
 - Each per-SU request uses a straightforward single-slot loop over the fixed-slot pre-registered
   buffer pool; ``AsyncSimpleStorageManager`` naturally overlaps CPU staging and RDMA across
@@ -30,7 +30,6 @@
 from __future__ import annotations
 
 import asyncio
-import collections
 import concurrent.futures
 import functools
 import threading
@@ -50,8 +49,6 @@ from transfer_queue.storage.payload_transfer.buffer_pool import (
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     PayloadPlan,
-    decode_control_object,
-    encode_control_object,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
@@ -68,148 +65,24 @@ from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     configure_tcp_socket,
 )
 from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    MooncakeTESettings,
     TransferEngineProtocol,
-    _init_engine_and_pool,
-    _MooncakeTESettings,
-    _parse_bind_host_and_engine_host,
-    _resolve_endpoint_host,
+    init_engine_and_pool,
+    parse_bind_host_and_engine_host,
     resolve_effective_protocol,
+    resolve_endpoint_host,
 )
 from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.rdma_utils import discover_rdma_devices
+from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
 from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
 
-_RDMA_EXECUTOR_WORKERS = 32
 _COPY_EXECUTOR_WORKERS = 8
-
-
-def _resolve_fut_noop(fut: asyncio.Future[None]) -> None:
-    if not fut.done():
-        fut.set_result(None)
-
-
-def _resolve_bool_fut(fut: asyncio.Future[bool], result: bool | None, exc: BaseException | None) -> None:
-    if fut.done():
-        return
-    if exc is not None:
-        fut.set_exception(exc)
-    else:
-        assert result is not None
-        fut.set_result(result)
-
-
-class _SlotWaiter:
-    __slots__ = ("loop", "future", "granted")
-
-    def __init__(self, loop: asyncio.AbstractEventLoop, future: asyncio.Future[None]) -> None:
-        self.loop = loop
-        self.future = future
-        self.granted = False
-
-
-class _AsyncPeerSlot:
-    """Cross-loop FIFO gate serializing requests from this client to one StorageUnit."""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._busy = False
-        self._closed = False
-        self._waiters: collections.deque[_SlotWaiter] = collections.deque()
-
-    def _handoff_locked(self) -> _SlotWaiter | None:
-        while self._waiters:
-            nxt = self._waiters.popleft()
-            if nxt.loop.is_closed():
-                continue
-            nxt.granted = True
-            return nxt
-        self._busy = False
-        return None
-
-    def _dispatch_grant(self, waiter: _SlotWaiter | None) -> None:
-        while waiter is not None:
-            try:
-                waiter.loop.call_soon_threadsafe(_resolve_fut_noop, waiter.future)
-                return
-            except RuntimeError:
-                with self._lock:
-                    if not waiter.granted:
-                        return
-                    waiter.granted = False
-                    waiter = self._handoff_locked()
-
-    async def acquire(self, deadline: float) -> None:
-        """Acquire this SU slot asynchronously within ``deadline``."""
-        loop = asyncio.get_running_loop()
-        with self._lock:
-            if self._closed:
-                raise TransferError("MooncakeTE client is shut down", transient=False)
-            if not self._busy:
-                self._busy = True
-                return
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise TransferTimeout("Timed out waiting for per-SU request slot", transient=True)
-            waiter = _SlotWaiter(loop, loop.create_future())
-            self._waiters.append(waiter)
-
-        try:
-            rem = deadline - time.monotonic()
-            if rem <= 0:
-                raise asyncio.TimeoutError
-            await asyncio.wait_for(waiter.future, timeout=rem)
-        except BaseException as exc:
-            handoff: _SlotWaiter | None = None
-            with self._lock:
-                if waiter.granted:
-                    waiter.granted = False
-                    if isinstance(exc, asyncio.TimeoutError) and not self._closed:
-                        return
-                    handoff = self._handoff_locked()
-                else:
-                    try:
-                        self._waiters.remove(waiter)
-                    except ValueError:
-                        pass
-            if handoff is not None:
-                self._dispatch_grant(handoff)
-            if isinstance(exc, asyncio.TimeoutError):
-                raise TransferTimeout("Timed out waiting for per-SU request slot", transient=True) from exc
-            raise
-
-        handoff = None
-        with self._lock:
-            was_granted = waiter.granted
-            waiter.granted = False
-            closed_now = self._closed
-            if closed_now and was_granted:
-                handoff = self._handoff_locked()
-        if handoff is not None:
-            self._dispatch_grant(handoff)
-        if closed_now:
-            raise TransferError("MooncakeTE client is shut down", transient=False)
-
-    def release(self) -> None:
-        """Release the slot and hand ownership directly to the next queued coroutine."""
-        with self._lock:
-            nxt = self._handoff_locked()
-        if nxt is not None:
-            self._dispatch_grant(nxt)
-
-    def close(self) -> None:
-        """Close the slot and wake all queued waiters immediately."""
-        with self._lock:
-            self._closed = True
-            waiters = list(self._waiters)
-            self._waiters.clear()
-        for w in waiters:
-            try:
-                w.loop.call_soon_threadsafe(_resolve_fut_noop, w.future)
-            except RuntimeError:
-                pass
+# Cap per-worker PyTorch OpenMP threads on client copy workers to avoid 8x8=64-thread oversubscription
+# across concurrent StorageUnits and co-located ranks while preserving multi-MB torch.copy_ throughput.
+_CLIENT_COPY_TORCH_THREADS = 2
 
 
 async def _run_copy_on_lease(
@@ -230,7 +103,7 @@ async def _run_copy_on_lease(
     finished = False
     abandoned = False
 
-    def _run() -> None:
+    def run() -> None:
         nonlocal finished
         try:
             with lock:
@@ -247,7 +120,7 @@ async def _run_copy_on_lease(
                 if on_cancel_finish is not None:
                     on_cancel_finish()
 
-    fut = loop.run_in_executor(executor, _run)
+    fut = loop.run_in_executor(executor, run)
     try:
         await asyncio.shield(fut)
     except asyncio.CancelledError:
@@ -267,46 +140,41 @@ async def _run_copy_on_lease(
 class _LoopClientState:
     loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop]
     conns: dict[tuple[str, int], ClientSignalingConnection] = field(default_factory=dict)
+    locks: dict[tuple[str, int], asyncio.Lock] = field(default_factory=dict)
 
 
-class _MooncakeTEClient:
+class MooncakeTEClient:
     """Dedicated client-side Mooncake TE + 1-in-1-out TCP signaling endpoint."""
 
-    def __init__(self, cfg: _MooncakeTESettings) -> None:
+    def __init__(self, cfg: MooncakeTESettings) -> None:
         self._cfg = cfg
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
-        self._fatal_error: TransferError | None = None
+        self._fatal_reason: str | None = None
 
-        device_hint = cfg.devices or ""
-        probed_protocol = resolve_effective_protocol(cfg.protocol, device_hint)
-        if probed_protocol == "rdma":
-            if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices:
-                device_str = ",".join(cfg.affinity_plan.nic_devices)
-                numa_node = cfg.affinity_plan.numa_node
-            else:
-                # Pass all active high-speed HCAs to Mooncake TE so its native topology matrix
-                # handles NVIDIA GPU, K8s GPU UUID, Ascend NPU, and CPU-only hosts uniformly.
-                discovered = discover_rdma_devices(allowed_devices=cfg.devices)
-                device_str = ",".join(d.name for d in discovered) if discovered else device_hint
-                numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
-        else:
-            device_str = ""
-            numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
+        # When affinity_plan is unset (default for clients), pass all matching active high-speed HCAs to
+        # Mooncake TE so its native topology matrix handles NVIDIA GPU, K8s GPU UUID, Ascend NPU, and CPU hosts.
+        device_hint = (
+            ",".join(cfg.affinity_plan.nic_devices)
+            if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices
+            else (cfg.devices or "")
+        )
+        probed_protocol, device_str = resolve_effective_protocol(cfg.protocol, device_hint)
+        numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
 
         has_explicit_host = bool(cfg.local_hostname and cfg.local_hostname.strip())
-        raw_host = _resolve_endpoint_host(
+        raw_host = resolve_endpoint_host(
             explicit_host=cfg.local_hostname,
             default_host="" if has_explicit_host else get_node_ip_address(),
             protocol=probed_protocol,
             device_name=device_str,
         )
-        bind_host, engine_host, has_explicit_port = _parse_bind_host_and_engine_host(raw_host)
+        bind_host, engine_host, has_explicit_port = parse_bind_host_and_engine_host(raw_host)
 
         self._engine: TransferEngineProtocol | None = None
         self._pool: RegisteredBufferPool | None = None
-        self._engine, self._segment_name, self._actual_protocol, self._pool = _init_engine_and_pool(
+        self._engine, self._segment_name, self._actual_protocol, self._pool = init_engine_and_pool(
             cfg,
             role="client",
             bind_host=bind_host,
@@ -322,10 +190,10 @@ class _MooncakeTEClient:
         )
 
         self._rdma_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_RDMA_EXECUTOR_WORKERS,
+            max_workers=max(4, self._pool.num_slots),
             thread_name_prefix=f"tq-te-cli-rdma-{cfg.owner_id}",
         )
-        copy_threads = min(TQ_NUM_THREADS, CPU_COUNT)
+        copy_threads = min(_CLIENT_COPY_TORCH_THREADS, TQ_NUM_THREADS, CPU_COUNT)
         if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
             copy_threads = min(copy_threads, len(cfg.affinity_plan.cpu_set))
         self._copy_executor = concurrent.futures.ThreadPoolExecutor(
@@ -337,8 +205,6 @@ class _MooncakeTEClient:
                 info=f"[{cfg.owner_id}] te_cli_copy",
             ),
         )
-        self._peer_lock = threading.Lock()
-        self._peer_slots: dict[tuple[str, int], _AsyncPeerSlot] = {}
         self._loop_lock = threading.Lock()
         self._loop_states: dict[int, _LoopClientState] = {}
 
@@ -358,13 +224,18 @@ class _MooncakeTEClient:
         return self._segment_name
 
     @property
+    def actual_protocol(self) -> str:
+        """Return the verified active transport protocol (``'rdma'`` or ``'tcp'``)."""
+        return self._actual_protocol
+
+    @property
     def fatal_error(self) -> TransferError | None:
-        """Return the terminal error if this client entered fatal state."""
-        return self._fatal_error
+        """Return a fresh terminal error if this client entered fatal state."""
+        return TransferError(self._fatal_reason, transient=False) if self._fatal_reason is not None else None
 
     def _check_usable(self) -> None:
-        if self._fatal_error is not None:
-            raise self._fatal_error
+        if self._fatal_reason is not None:
+            raise TransferError(self._fatal_reason, transient=False)
         if self._closed:
             raise TransferError("MooncakeTE client is shut down", transient=False)
 
@@ -380,27 +251,26 @@ class _MooncakeTEClient:
             raise TransferError("MooncakeTE client is shut down", transient=False)
         return self._engine
 
+    def _check_deadline(self, deadline: float, label: str, *, wire_bytes: int = 0) -> None:
+        if time.monotonic() >= deadline:
+            raise TransferTimeout(label, wire_bytes=wire_bytes, transient=(self._fatal_reason is None))
+
     def _trigger_fatal(self, reason: str, *, isolate_lease: BufferLease | None = None) -> TransferError:
         if isolate_lease is not None:
             isolate_lease.isolate()
         first = False
         with self._state_lock:
-            if self._fatal_error is None:
-                self._fatal_error = TransferError(
-                    f"[{self._cfg.owner_id}] MooncakeTE client fatal: {reason}", transient=False
-                )
+            if self._fatal_reason is None:
+                self._fatal_reason = f"[{self._cfg.owner_id}] MooncakeTE client fatal: {reason}"
                 self._closed = True
                 first = True
-            err = self._fatal_error
+            msg = self._fatal_reason
         if first:
             logger.critical("[%s]: MooncakeTE client entering fatal state: %s", self._cfg.owner_id, reason)
             if self._pool is not None:
                 self._pool.close()
-            with self._peer_lock:
-                for slot in self._peer_slots.values():
-                    slot.close()
             self._close_all_connections()
-        return err
+        return TransferError(msg, transient=False)
 
     def _close_all_connections(self) -> None:
         with self._loop_lock:
@@ -418,16 +288,6 @@ class _MooncakeTEClient:
                     except RuntimeError:
                         pass
                 conn.close()
-
-    def _get_peer_slot(self, peer_key: tuple[str, int]) -> _AsyncPeerSlot:
-        with self._peer_lock:
-            slot = self._peer_slots.get(peer_key)
-            if slot is None:
-                slot = _AsyncPeerSlot()
-                if self._closed or self._fatal_error is not None:
-                    slot.close()
-                self._peer_slots[peer_key] = slot
-            return slot
 
     def _get_loop_state(self) -> _LoopClientState:
         loop = asyncio.get_running_loop()
@@ -509,11 +369,12 @@ class _MooncakeTEClient:
         wire_bytes: int = 0,
         label: str = "MooncakeTE send timed out",
         transient_after_wire: bool = True,
+        retry_disconnect_after_wire: bool | None = None,
         on_wire: Callable[[], None] | None = None,
     ) -> None:
         wrote = False
 
-        def _mark() -> None:
+        def mark() -> None:
             nonlocal wrote
             wrote = True
             if on_wire is not None:
@@ -521,21 +382,24 @@ class _MooncakeTEClient:
 
         rem = deadline - time.monotonic()
         if rem <= 0:
-            raise TransferTimeout(label, wire_bytes=wire_bytes, transient=(self._fatal_error is None))
+            raise TransferTimeout(label, wire_bytes=wire_bytes, transient=(self._fatal_reason is None))
         try:
-            await asyncio.wait_for(conn.send(msg, on_wire=_mark), timeout=rem)
+            await asyncio.wait_for(conn.send(msg, on_wire=mark), timeout=rem)
         except asyncio.TimeoutError as exc:
             if wrote:
                 conn.close()
             raise TransferTimeout(
                 label,
                 wire_bytes=wire_bytes,
-                transient=(self._fatal_error is None) and ((not wrote) or transient_after_wire),
+                transient=(self._fatal_reason is None) and ((not wrote) or transient_after_wire),
             ) from exc
         except TransferError as exc:
             if wrote:
                 conn.close()
-            if ((wrote and not transient_after_wire) or self._fatal_error is not None) and exc.transient:
+            allow_disconnect = (
+                transient_after_wire if retry_disconnect_after_wire is None else retry_disconnect_after_wire
+            )
+            if ((wrote and not allow_disconnect) or self._fatal_reason is not None) and exc.transient:
                 raise TransferError(str(exc), transient=False) from exc
             raise
 
@@ -547,6 +411,7 @@ class _MooncakeTEClient:
         wire_bytes: int = 0,
         label: str = "MooncakeTE reply timed out",
         transient: bool = True,
+        retry_disconnect: bool | None = None,
         close_on_pre_timeout: bool = True,
     ) -> SignalingMessage:
         rem = deadline - time.monotonic()
@@ -560,7 +425,8 @@ class _MooncakeTEClient:
             conn.close()
             raise TransferTimeout(label, wire_bytes=wire_bytes, transient=transient) from exc
         except TransferError as exc:
-            if not transient and exc.transient:
+            allow_disconnect = transient if retry_disconnect is None else retry_disconnect
+            if (not allow_disconnect or self._fatal_reason is not None) and exc.transient:
                 raise TransferError(str(exc), transient=False) from exc
             raise
         if isinstance(msg, ErrorResp):
@@ -579,7 +445,9 @@ class _MooncakeTEClient:
     ) -> None:
         if conn is None or conn.closed:
             return
-        if isinstance(exc, asyncio.CancelledError):
+        # When cancelled or client RDMA state is indeterminate (fatal), closing TCP immediately
+        # signals the SU to isolate the exposed window with no extra round-trip.
+        if isinstance(exc, asyncio.CancelledError) or self._fatal_reason is not None:
             conn.close()
             return
         if lease_id is None and awaiting_next_ready:
@@ -599,14 +467,9 @@ class _MooncakeTEClient:
         if lease_id is None:
             conn.close()
             return
-        abort_flag = self._fatal_error is not None
+        # Clean early abort (no indeterminate DMA): settle the window so SU keeps it reusable.
         try:
-            await asyncio.wait_for(
-                conn.send(WindowAck(lease_id=lease_id, written_len=0, is_last=True, abort=abort_flag)),
-                timeout=2.0,
-            )
-            if abort_flag:
-                conn.close()
+            await asyncio.wait_for(conn.send(WindowAck(lease_id=lease_id, written_len=0, is_last=True)), timeout=2.0)
         except Exception:
             conn.close()
 
@@ -624,18 +487,17 @@ class _MooncakeTEClient:
     ) -> None:
         """Execute one native ``transfer_sync_write`` / ``transfer_sync_read`` with two-layer timeout."""
         self._check_usable()
-        if time.monotonic() >= deadline:
-            raise TransferTimeout(
-                f"MooncakeTE RDMA {kind.upper()} timed out before submission (seg={server_seg})",
-                wire_bytes=wire_bytes,
-                transient=(self._fatal_error is None),
-            )
+        self._check_deadline(
+            deadline,
+            f"MooncakeTE RDMA {kind.upper()} timed out before submission (seg={server_seg})",
+            wire_bytes=wire_bytes,
+        )
         engine = self._require_engine()
         loop = asyncio.get_running_loop()
         fn = engine.transfer_sync_write if kind == "write" else engine.transfer_sync_read
 
-        def _do_native() -> bool:
-            if self._closed or self._fatal_error is not None or time.monotonic() >= deadline:
+        def do_native() -> bool:
+            if self._closed or self._fatal_reason is not None or time.monotonic() >= deadline:
                 return False
             try:
                 rc = fn(server_seg, local_ptr, remote_addr, length)
@@ -652,20 +514,12 @@ class _MooncakeTEClient:
             return True
 
         try:
-            raw_fut = self._rdma_executor.submit(_do_native)
+            raw_fut = self._rdma_executor.submit(do_native)
         except RuntimeError as exc:
             self._check_usable()
             raise TransferError("MooncakeTE client is shut down", transient=False) from exc
 
-        done_fut: asyncio.Future[bool] = loop.create_future()
-
-        def _bridge(f: concurrent.futures.Future[bool]) -> None:
-            if f.cancelled() or loop.is_closed():
-                return
-            exc = f.exception()
-            loop.call_soon_threadsafe(_resolve_bool_fut, done_fut, None if exc is not None else f.result(), exc)
-
-        raw_fut.add_done_callback(_bridge)
+        done_fut = asyncio.wrap_future(raw_fut, loop=loop)
 
         try:
             try:
@@ -678,7 +532,7 @@ class _MooncakeTEClient:
                     raise TransferTimeout(
                         f"MooncakeTE RDMA {kind.upper()} timed out in queue before TE (seg={server_seg})",
                         wire_bytes=wire_bytes,
-                        transient=(self._fatal_error is None),
+                        transient=(self._fatal_reason is None),
                     ) from None
                 # Already entered native TE: await native completion without outer Python wait_for.
                 executed = await asyncio.shield(done_fut)
@@ -696,7 +550,7 @@ class _MooncakeTEClient:
             raise TransferTimeout(
                 f"MooncakeTE RDMA {kind.upper()} expired before entering TE (seg={server_seg})",
                 wire_bytes=wire_bytes,
-                transient=(self._fatal_error is None),
+                transient=(self._fatal_reason is None),
             )
 
     async def request(
@@ -705,17 +559,35 @@ class _MooncakeTEClient:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_key``."""
         self._check_usable()
         deadline = time.monotonic() + self._cfg.request_timeout_s
-        slot = self._get_peer_slot(peer_key)
-        await slot.acquire(deadline)
+        state = self._get_loop_state()
+        lock = state.locks.setdefault(peer_key, asyncio.Lock())
+        acquired = False
+
+        async def acquire_lock() -> None:
+            nonlocal acquired
+            await lock.acquire()
+            acquired = True
+
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise TransferTimeout("Timed out waiting for per-SU request lock", transient=True)
+        try:
+            await asyncio.wait_for(acquire_lock(), timeout=rem)
+        except BaseException as exc:
+            if acquired:
+                lock.release()
+            if isinstance(exc, asyncio.TimeoutError):
+                raise TransferTimeout("Timed out waiting for per-SU request lock", transient=True) from exc
+            raise
+
         try:
             self._check_usable()
-            state = self._get_loop_state()
             if header.operation == Operation.GET:
                 return await self._do_get(state, peer_key, header, deadline)
             assert send is not None
             return await self._do_put(state, peer_key, header, send, deadline)
         finally:
-            slot.release()
+            lock.release()
 
     async def _do_inline_put(
         self,
@@ -732,7 +604,7 @@ class _MooncakeTEClient:
         conn = await self._get_connection(state, peer_key, deadline)
         sent = False
 
-        def _mark_sent() -> None:
+        def mark_sent() -> None:
             nonlocal sent
             sent = True
 
@@ -752,7 +624,7 @@ class _MooncakeTEClient:
                 wire_bytes=wire_bytes,
                 label=f"MooncakeTE {op_name} timed out (inline)",
                 transient_after_wire=False,
-                on_wire=_mark_sent,
+                on_wire=mark_sent,
             )
             reply = await self._recv_msg(
                 conn,
@@ -768,7 +640,7 @@ class _MooncakeTEClient:
         if not isinstance(reply, FinalResp):
             conn.close()
             raise TransferError(f"Unexpected inline PUT reply: {type(reply).__name__}", transient=False)
-        return PayloadReply(meta=decode_control_object(reply.meta), payload=None, wire_bytes=wire_bytes)
+        return PayloadReply(meta=decode_bytes(reply.meta), payload=None, wire_bytes=wire_bytes)
 
     async def _do_put(
         self,
@@ -783,7 +655,7 @@ class _MooncakeTEClient:
         op_name = header.operation.value
         params_bytes, built_plan = await loop.run_in_executor(
             self._copy_executor,
-            lambda: (encode_control_object(header.params), prepare_payload_plan(send)),
+            lambda: (encode_bytes(header.params), prepare_payload_plan(send)),
         )
         plan: PayloadPlan | None = built_plan
         wire_bytes = built_plan.total_bytes + len(params_bytes)
@@ -798,7 +670,7 @@ class _MooncakeTEClient:
             put_conn: ClientSignalingConnection | None = None
             active_lease_id: int | None = None
 
-            def _clear_lease() -> None:
+            def clear_lease() -> None:
                 nonlocal active_lease_id
                 active_lease_id = None
 
@@ -840,12 +712,9 @@ class _MooncakeTEClient:
                     su_written = 0
 
                     while su_written < su_win and stream_offset < built_plan.total_bytes:
-                        if time.monotonic() >= deadline:
-                            raise TransferTimeout(
-                                f"MooncakeTE {op_name} timed out before chunk write",
-                                wire_bytes=wire_bytes,
-                                transient=(self._fatal_error is None),
-                            )
+                        self._check_deadline(
+                            deadline, f"MooncakeTE {op_name} timed out before chunk write", wire_bytes=wire_bytes
+                        )
                         assert lease is not None
                         take = min(lease.size, su_win - su_written, built_plan.total_bytes - stream_offset)
                         try:
@@ -860,12 +729,6 @@ class _MooncakeTEClient:
                             lease = None
                             plan = None
                             raise
-                        if time.monotonic() >= deadline:
-                            raise TransferTimeout(
-                                f"MooncakeTE {op_name} timed out after local staging",
-                                wire_bytes=wire_bytes,
-                                transient=(self._fatal_error is None),
-                            )
 
                         await self._rdma_transfer(
                             kind="write",
@@ -880,13 +743,6 @@ class _MooncakeTEClient:
                         su_written += take
                         stream_offset += take
 
-                        if time.monotonic() >= deadline:
-                            raise TransferTimeout(
-                                f"MooncakeTE {op_name} timed out after chunk write settled",
-                                wire_bytes=wire_bytes,
-                                transient=(self._fatal_error is None),
-                            )
-
                     is_last = stream_offset >= built_plan.total_bytes
                     if is_last and lease is not None:
                         lease.release()
@@ -896,12 +752,12 @@ class _MooncakeTEClient:
                     commit_id = active_lease_id
                     await self._send_msg(
                         put_conn,
-                        WindowAck(lease_id=commit_id, written_len=su_written, is_last=is_last, abort=False),
+                        WindowAck(lease_id=commit_id, written_len=su_written, is_last=is_last),
                         deadline,
                         wire_bytes=wire_bytes,
                         label=f"MooncakeTE {op_name} timed out sending WindowAck",
                         transient_after_wire=(not is_last),
-                        on_wire=_clear_lease,
+                        on_wire=clear_lease,
                     )
                     reply = await self._recv_msg(
                         put_conn,
@@ -914,7 +770,7 @@ class _MooncakeTEClient:
                         if not isinstance(reply, FinalResp):
                             put_conn.close()
                             raise TransferError(f"Unexpected final PUT reply: {type(reply).__name__}", transient=False)
-                        return PayloadReply(meta=decode_control_object(reply.meta), payload=None, wire_bytes=wire_bytes)
+                        return PayloadReply(meta=decode_bytes(reply.meta), payload=None, wire_bytes=wire_bytes)
                     if not isinstance(reply, WindowReady) or reply.lease_id <= commit_id:
                         put_conn.close()
                         raise TransferError(f"Unexpected PUT continuation reply: {reply!r}", transient=False)
@@ -940,7 +796,7 @@ class _MooncakeTEClient:
         if len(resp.inline) > 0:
             with memoryview(resp.inline) as mv:
                 asm.consume_slice(mv, 0, len(resp.inline))
-        return decode_control_object(resp.meta), asm.finish()
+        return decode_bytes(resp.meta), asm.finish()
 
     async def _do_get(
         self,
@@ -952,9 +808,9 @@ class _MooncakeTEClient:
         self._require_pool()
         loop = asyncio.get_running_loop()
         if header.params.get("data_parser") is not None or header.params.get("parser_args") is not None:
-            params_bytes = await loop.run_in_executor(self._copy_executor, encode_control_object, header.params)
+            params_bytes = await loop.run_in_executor(self._copy_executor, encode_bytes, header.params)
         else:
-            params_bytes = encode_control_object(header.params)
+            params_bytes = encode_bytes(header.params)
 
         # Acquire a local staging slot before sending GetReq so a saturated client pool never stalls
         # an SU after it has exposed its single fixed window (preventing cross-SU deadlock).
@@ -963,7 +819,7 @@ class _MooncakeTEClient:
         active_lease_id: int | None = None
         awaiting_next_ready = False
 
-        def _mark_ack_sent(*, expect_next: bool) -> None:
+        def mark_ack_sent(*, expect_next: bool) -> None:
             nonlocal active_lease_id, awaiting_next_ready
             active_lease_id = None
             awaiting_next_ready = expect_next
@@ -1002,7 +858,7 @@ class _MooncakeTEClient:
             meta, assembler = await loop.run_in_executor(
                 self._copy_executor,
                 lambda: (
-                    decode_control_object(meta_bytes),
+                    decode_bytes(meta_bytes),
                     PayloadAssembler(stream_meta, expected_total_bytes=total_bytes),
                 ),
             )
@@ -1023,11 +879,12 @@ class _MooncakeTEClient:
                         raise TransferError(f"GET length mismatch: {stream_offset} != {total_bytes}", transient=False)
                     await self._send_msg(
                         conn,
-                        WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last, abort=False),
+                        WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last),
                         deadline,
                         label="MooncakeTE GET timed out sending WindowAck",
                         transient_after_wire=False,
-                        on_wire=functools.partial(_mark_ack_sent, expect_next=not msg.is_last),
+                        retry_disconnect_after_wire=True,
+                        on_wire=functools.partial(mark_ack_sent, expect_next=not msg.is_last),
                     )
                 else:
                     pulled = 0
@@ -1043,11 +900,7 @@ class _MooncakeTEClient:
                             length=take,
                             deadline=deadline,
                         )
-                        if time.monotonic() >= deadline:
-                            raise TransferTimeout(
-                                "MooncakeTE GET timed out after chunk read settled",
-                                transient=(self._fatal_error is None),
-                            )
+                        self._check_deadline(deadline, "MooncakeTE GET timed out after chunk read settled")
 
                         is_last_slice_of_chunk = (pulled + take) >= chunk_len
                         if is_last_slice_of_chunk:
@@ -1060,11 +913,12 @@ class _MooncakeTEClient:
                             # client) in parallel with our local unpack of this final slice.
                             await self._send_msg(
                                 conn,
-                                WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last, abort=False),
+                                WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last),
                                 deadline,
                                 label="MooncakeTE GET timed out sending WindowAck",
                                 transient_after_wire=False,
-                                on_wire=functools.partial(_mark_ack_sent, expect_next=not msg.is_last),
+                                retry_disconnect_after_wire=True,
+                                on_wire=functools.partial(mark_ack_sent, expect_next=not msg.is_last),
                             )
 
                         try:
@@ -1094,6 +948,7 @@ class _MooncakeTEClient:
                     deadline,
                     label="MooncakeTE GET timed out waiting for next chunk",
                     transient=False,
+                    retry_disconnect=True,
                     close_on_pre_timeout=False,
                 )
                 awaiting_next_ready = False
@@ -1116,9 +971,6 @@ class _MooncakeTEClient:
                 return
             self._closed = True
             pool = self._pool
-            with self._peer_lock:
-                for slot in self._peer_slots.values():
-                    slot.close()
             self._close_all_connections()
 
             self._copy_executor.shutdown(wait=True, cancel_futures=False)

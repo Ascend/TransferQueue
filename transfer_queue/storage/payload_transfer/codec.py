@@ -343,7 +343,7 @@ def _build_tensor_list_slabs(
     slab_elems = 0
     total_bytes = 0
 
-    def _flush() -> None:
+    def flush() -> None:
         nonlocal cursor, slab_shapes, slab_elems
         if not slab_shapes:
             return
@@ -362,11 +362,11 @@ def _build_tensor_list_slabs(
             raise ValueError(f"Invalid negative dimension in tensor_list {name!r}: {shape}")
         numel = math.prod(shape)
         if slab_elems > 0 and numel > 0 and slab_elems + numel > max_slab_elems:
-            _flush()
+            flush()
         slab_shapes.append(shape)
         slab_elems += numel
         total_bytes += numel * itemsize
-    _flush()
+    flush()
 
     if int(raw_len) != total_bytes:
         raise ValueError(f"Tensor list {name!r} byte mismatch: {raw_len} != {total_bytes}")
@@ -477,26 +477,3 @@ class PayloadAssembler:
                 result[name] = rows
             self._tensor_list_slabs.clear()
         return result
-
-
-def encode_control_object(obj: Any) -> bytes:
-    """Encode control-plane metadata or callables (e.g. ``params``, ``meta``) via ``serial_utils``."""
-    items = serial_utils.encode(obj)
-    try:
-        out = bytearray(serial_utils.calc_packed_size(items))
-        serial_utils.pack_into(out, items)
-        return bytes(out)
-    finally:
-        for item in items:
-            if isinstance(item, memoryview):
-                item.release()
-
-
-def decode_control_object(raw: bytes | bytearray | memoryview) -> Any:
-    """Decode bytes produced by ``encode_control_object``."""
-    views = serial_utils.unpack_from(raw)
-    try:
-        return serial_utils.decode(views)
-    finally:
-        for v in views:
-            v.release()

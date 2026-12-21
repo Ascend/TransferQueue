@@ -64,19 +64,19 @@ All options live under `backend.SimpleStorage.payload_transfer.mooncake_te`:
 | Key | Default | Description |
 |-----|---------|-------------|
 | `protocol` | `"auto"` | `"auto"` selects RDMA when active HCAs exist and falls back to Mooncake TCP with a warning; `"rdma"` fails fast on startup if no matching active HCA is discovered or Mooncake topology reports 0 HCAs; `"tcp"` forces Mooncake TCP. |
-| `metadata_server` | `"P2PHANDSHAKE"` | Mooncake metadata handshake mode. `"P2PHANDSHAKE"` requires no external master service. |
 | `local_hostname` | `null` | Optional local bind/segment host override. When unset on IPv6-only management hosts with RDMA, automatically resolves the RoCE netdev's IPv4 address for Mooncake P2P compatibility. |
 | `devices` | `null` | Optional comma-separated RDMA HCA whitelist (also honors `TQ_RDMA_DEVICES`). Optional `:port` suffixes (e.g. `mlx5_0:1`) are stripped automatically. When unset, active high-speed HCAs are auto-discovered and slow management NICs (< 50% of >= 100 Gb/s fabric speed) are excluded. |
-| `client_buffer_pool_bytes` | `536870912` (512 MiB) | Total pre-registered client staging pool size. Carved into fixed slots (`max(16 MiB, pool // 16)`, capped at `max_chunk_bytes`) so 16 concurrent StorageUnits can transfer in parallel. |
-| `max_chunk_bytes` | `67108864` (64 MiB) | Fixed registered staging window size per StorageUnit and max bytes per RDMA chunk. |
-| `inline_threshold_bytes` | `65536` (64 KiB) | Payloads at or below this size are sent inline over the persistent TCP signaling channel in 1 RTT without RDMA staging. |
+| `client_buffer_pool_bytes` | `536870912` (512 MiB) | Total pre-registered client staging pool size per client. |
+| `client_buffer_slot_bytes` | `null` | By default each slot matches `server_buffer_bytes`, capped by `client_buffer_pool_bytes`. The default pool holds 16 × 32 MiB. An explicit slot size must be positive and fit both the pool and the window. |
+| `server_buffer_bytes` | `33554432` (32 MiB) | Size of the registered staging window per StorageUnit. A smaller client slot splits each window into multiple transfers. |
+| `inline_threshold_bytes` | `163840` (160 KiB) | Each StorageUnit payload whose encoded size is at or below this limit travels inline over the TCP signaling channel. |
 | `max_isolated_windows` | `8` | Maximum replacement staging windows a StorageUnit may allocate after unconfirmed client disconnects before failing visibly. |
 
 StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`) defaults to `"auto"`: it stays disabled for ZMQ and automatically enables NUMA CPU + RDMA NIC affinity for RDMA backends.
 
 ## Architecture Overview
 
-- **Client-driven one-sided RDMA**: Only the StorageUnit exposes a single fixed pre-registered staging window (`min(max_chunk_bytes, buffer_pool_bytes)`). Clients initiate all `transfer_sync_write` (`PUT`/`UPDATE`) and `transfer_sync_read` (`GET`) calls and never expose local memory addresses to peers.
+- **Client-driven one-sided RDMA**: Only the StorageUnit exposes a single fixed pre-registered staging window (`server_buffer_bytes`). Clients initiate all `transfer_sync_write` (`PUT`/`UPDATE`) and `transfer_sync_read` (`GET`) calls and never expose local memory addresses to peers.
 - **1-in-1-out TCP signaling**: Each client serializes requests per StorageUnit over a persistent TCP connection (`PutReq` / `GetReq` -> `WindowReady` -> RDMA -> `WindowAck` -> `FinalResp`), eliminating connection multiplexing and orphan-reply routing.
 - **Single-slot streaming**: Payloads larger than `inline_threshold_bytes` stream via `serial_utils` with general zero-copy streaming for row-contiguous strided CPU tensors (`field[su::N]`) and coalesced zero-copy slabs for homogeneous CPU tensor lists. Each per-SU request uses a straightforward single-slot loop while `AsyncSimpleStorageManager` overlaps CPU staging and RDMA naturally across concurrent StorageUnits; on GET, the client still sends `WindowAck` immediately after RDMA READ so the StorageUnit stages the next chunk while the client unpacks the current slice.
 - **DMA memory safety**: Both client and server back their staging memory with `RegisteredBufferPool`.
@@ -94,3 +94,9 @@ StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`
 - `TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT`: Default per-attempt timeout in seconds (default `200`).
 - `MC_TRANSFER_TIMEOUT`: Mooncake TransferEngine native timeout in seconds (used to size the server confirmation grace window).
 - `MC_FORCE_TCP` / `MC_FORCE_HCA`: Standard Mooncake transport overrides respected during protocol probing.
+
+## Related Docs
+
+- [SimpleStorage RDMA Hyperparameter & Tuning Guide](rdma_tuning_guide.md)
+- [Streaming Payload Codec Design](payload_codec.md)
+- [RegisteredBufferPool Usage Guide](registered_buffer_pool.md)

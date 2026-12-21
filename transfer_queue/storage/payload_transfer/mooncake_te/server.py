@@ -15,15 +15,15 @@
 
 """Server-side Mooncake TransferEngine endpoint for one SimpleStorageUnit.
 
-- Pre-registers ONE fixed staging window (``min(max_chunk_bytes, buffer_pool_bytes)``, 64 MiB
-  default) and serves PUT/UPDATE/GET requests serially over that window.
+- Pre-registers one fixed staging window (``server_buffer_bytes``) and serves
+  PUT/UPDATE/GET requests serially over that window.
 - Only clients initiate one-sided RDMA WRITE (PUT/UPDATE) and READ (GET).
 - Every exposed chunk carries a fresh monotonically increasing ``lease_id`` bound to the active
   TCP connection; stale or foreign ``WindowAck`` frames receive ``ErrorResp``.
-- If confirmation is lost after exposing the window (client disconnect, ``abort=True``, or grace
-  timeout), the server permanently isolates that window (keeping it mapped and registered until
-  process exit) and allocates a fresh replacement window (up to ``max_isolated_windows``) so one
-  crashing client never takes down the StorageUnit.
+- If confirmation is lost after exposing the window (client disconnect or grace timeout), the
+  server permanently isolates that window (keeping it mapped and registered until process exit)
+  and allocates a fresh replacement window (up to ``max_isolated_windows``) so one crashing
+  client never takes down the StorageUnit.
 """
 
 from __future__ import annotations
@@ -49,8 +49,6 @@ from transfer_queue.storage.payload_transfer.buffer_pool import BufferLease, Reg
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     PayloadPlan,
-    decode_control_object,
-    encode_control_object,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError
@@ -68,24 +66,21 @@ from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     write_signaling_frame,
 )
 from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    DEFAULT_TE_MAX_PENDING_REQUESTS,
+    MooncakeTESettings,
     TransferEngineProtocol,
-    _create_registered_pool,
-    _init_engine_and_pool,
-    _MooncakeTESettings,
-    _parse_bind_host_and_engine_host,
-    _resolve_endpoint_host,
+    create_registered_pool,
+    init_engine_and_pool,
+    parse_bind_host_and_engine_host,
     resolve_effective_protocol,
+    resolve_endpoint_host,
 )
 from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.rdma_utils import discover_rdma_devices
+from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
 from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
-
-
-class _PreWireExpired(Exception):
-    """Internal sentinel raised before a WindowReady frame enters the TCP socket."""
 
 
 class _ExposeStatus(enum.Enum):
@@ -118,41 +113,36 @@ class _ActiveLease:
     wait_fut: asyncio.Future[WindowAck | None] | None = None
 
 
-class _MooncakeTEServer:
+class MooncakeTEServer:
     """Single-lane passive Mooncake TE server with one fixed pre-registered window."""
 
-    def __init__(self, cfg: _MooncakeTESettings, *, handle: StorageHandler, address: Any = None) -> None:
+    def __init__(self, cfg: MooncakeTESettings, *, handle: StorageHandler, address: Any = None) -> None:
         self._cfg = cfg
         self._handle = handle
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
-        self._fatal_error: TransferError | None = None
+        self._fatal_reason: str | None = None
 
-        if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices:
-            device_hint = ",".join(cfg.affinity_plan.nic_devices)
-        else:
-            device_hint = cfg.devices or ""
-
-        probed_protocol = resolve_effective_protocol(cfg.protocol, device_hint)
-        if probed_protocol == "rdma" and not device_hint:
-            discovered = discover_rdma_devices(allowed_devices=cfg.devices)
-            device_str = ",".join(d.name for d in discovered) if discovered else ""
-        else:
-            device_str = device_hint if probed_protocol == "rdma" else ""
+        device_hint = (
+            ",".join(cfg.affinity_plan.nic_devices)
+            if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices
+            else (cfg.devices or "")
+        )
+        probed_protocol, device_str = resolve_effective_protocol(cfg.protocol, device_hint)
         numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
 
         raw_host = self._resolve_host(address, probed_protocol, device_str)
-        bind_host, engine_host, has_explicit_port = _parse_bind_host_and_engine_host(raw_host)
+        bind_host, engine_host, has_explicit_port = parse_bind_host_and_engine_host(raw_host)
 
-        self._window_bytes = cfg.su_window_bytes
+        self._window_bytes = cfg.server_buffer_bytes
         self._numa_node = numa_node
         self._engine: TransferEngineProtocol | None = None
         self._pool: RegisteredBufferPool | None = None
         self._window_lease: BufferLease | None = None
         self._isolated_window_count = 0
 
-        self._engine, self._segment_name, self._actual_protocol, self._pool = _init_engine_and_pool(
+        self._engine, self._segment_name, self._actual_protocol, self._pool = init_engine_and_pool(
             cfg,
             role="server",
             bind_host=bind_host,
@@ -227,9 +217,14 @@ class _MooncakeTEServer:
         return self._segment_name
 
     @property
+    def actual_protocol(self) -> str:
+        """Return the verified active transport protocol (``'rdma'`` or ``'tcp'``)."""
+        return self._actual_protocol
+
+    @property
     def fatal_error(self) -> TransferError | None:
-        """Return the sticky fatal error if this server failed permanently."""
-        return self._fatal_error
+        """Return a fresh sticky fatal error if this server failed permanently."""
+        return TransferError(self._fatal_reason, transient=False) if self._fatal_reason is not None else None
 
     @property
     def window_address(self) -> int:
@@ -249,7 +244,7 @@ class _MooncakeTEServer:
         if self._cfg.local_hostname and self._cfg.local_hostname.strip():
             return self._cfg.local_hostname.strip()
         if isinstance(address, str) and address.strip():
-            return _resolve_endpoint_host(
+            return resolve_endpoint_host(
                 explicit_host=address.strip(),
                 default_host=address.strip(),
                 protocol=protocol,
@@ -257,7 +252,7 @@ class _MooncakeTEServer:
             )
         addr_ip = getattr(address, "ip", None)
         default_host = addr_ip.strip() if isinstance(addr_ip, str) and addr_ip.strip() else get_node_ip_address()
-        return _resolve_endpoint_host(
+        return resolve_endpoint_host(
             explicit_host=None,
             default_host=default_host,
             protocol=protocol,
@@ -272,15 +267,25 @@ class _MooncakeTEServer:
             except RuntimeError:
                 pass
 
+    def _wake_queue(self) -> None:
+        loop, queue_event = self._loop, self._queue_event
+        if loop is not None and queue_event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(queue_event.set)
+            except RuntimeError:
+                pass
+
     def _trigger_fatal(self, reason: str) -> TransferError:
         with self._state_lock:
-            if self._fatal_error is not None:
-                return self._fatal_error
-            err = TransferError(f"[{self._cfg.owner_id}]: MooncakeTE server fatal: {reason}", transient=False)
-            self._fatal_error = err
+            if self._fatal_reason is not None:
+                return TransferError(self._fatal_reason, transient=False)
+            self._fatal_reason = f"[{self._cfg.owner_id}]: MooncakeTE server fatal: {reason}"
+            msg = self._fatal_reason
         logger.error("[%s]: MooncakeTE server entering FATAL state: %s", self._cfg.owner_id, reason)
-        self._signal_loop_stop()
-        return err
+        # Keep the TCP listener alive until shutdown() so queued and subsequent client requests receive
+        # a non-transient ErrorResp with the exact fatal cause in 1 RTT instead of ConnectionRefusedError.
+        self._wake_queue()
+        return TransferError(msg, transient=False)
 
     def _fail_window_unconfirmed(self, conn: _ServerConn, reason: str) -> None:
         """Close ``conn``, isolate the unconfirmed window, and allocate a fresh window if under cap."""
@@ -289,8 +294,8 @@ class _MooncakeTEServer:
         old_lease: BufferLease | None = None
         isolated_count = 0
         with self._state_lock:
-            should_fatal_quiet = self._closed and self._fatal_error is None
-            already_stopping = self._closed or self._fatal_error is not None
+            should_fatal_quiet = self._closed and self._fatal_reason is None
+            already_stopping = self._closed or self._fatal_reason is not None
             old_pool, old_lease = self._pool, self._window_lease
             self._pool = None
             self._window_lease = None
@@ -307,7 +312,7 @@ class _MooncakeTEServer:
         if should_fatal_quiet:
             self._trigger_fatal(reason)
             return
-        if self._closed or self._fatal_error is not None:
+        if self._closed or self._fatal_reason is not None:
             return
         if isolated_count > self._cfg.max_isolated_windows:
             self._trigger_fatal(
@@ -320,7 +325,7 @@ class _MooncakeTEServer:
             self._trigger_fatal(f"{reason}; TransferEngine unavailable for replacement")
             return
         try:
-            new_pool = _create_registered_pool(
+            new_pool = create_registered_pool(
                 engine,
                 capacity_bytes=self._window_bytes,
                 slot_bytes=self._window_bytes,
@@ -336,7 +341,7 @@ class _MooncakeTEServer:
             return
 
         with self._state_lock:
-            if self._closed or self._fatal_error is not None:
+            if self._closed or self._fatal_reason is not None:
                 new_lease.release()
                 new_pool.close()
                 return
@@ -355,11 +360,10 @@ class _MooncakeTEServer:
 
     @staticmethod
     def _force_close_conn(conn: _ServerConn) -> None:
-        if conn.closed:
-            return
+        # close() waits for queued writes even when the peer has stopped reading.
         conn.closed = True
         try:
-            conn.writer.close()
+            conn.writer.transport.abort()
         except Exception:
             pass
 
@@ -368,14 +372,14 @@ class _MooncakeTEServer:
         startup_err: list[BaseException] = []
         bound_port: list[int] = []
 
-        def _thread_main() -> None:
+        def thread_main() -> None:
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             self._loop = loop
             self._stop_event = asyncio.Event()
             self._queue_event = asyncio.Event()
 
-            async def _serve() -> None:
+            async def serve() -> None:
                 server = await asyncio.start_server(
                     self._handle_connection,
                     host=self._bind_host,
@@ -389,10 +393,8 @@ class _MooncakeTEServer:
                     await self._stop_event.wait()  # type: ignore[union-attr]
                 finally:
                     server.close()
-                    msg = str(self._fatal_error) if self._fatal_error is not None else "MooncakeTE server shutting down"
-                    for item in list(self._queue):
-                        await self._send_error(item.conn, msg)
-                    self._queue.clear()
+                    msg = self._fatal_reason if self._fatal_reason is not None else "MooncakeTE server shutting down"
+                    await self._drain_queue_with_error(msg)
                     if (
                         self._active is not None
                         and self._active.wait_fut is not None
@@ -409,7 +411,7 @@ class _MooncakeTEServer:
                     await server.wait_closed()
 
             try:
-                loop.run_until_complete(_serve())
+                loop.run_until_complete(serve())
             except BaseException as exc:
                 if not ready.is_set():
                     startup_err.append(exc)
@@ -419,23 +421,34 @@ class _MooncakeTEServer:
             finally:
                 loop.close()
 
-        self._thread = threading.Thread(target=_thread_main, name=f"tq-te-srv-sig-{self._cfg.owner_id}", daemon=True)
+        self._thread = threading.Thread(target=thread_main, name=f"tq-te-srv-sig-{self._cfg.owner_id}", daemon=True)
         self._thread.start()
         ready.wait()
         if startup_err:
             raise startup_err[0]
         return bound_port[0]
 
-    async def _try_send(self, conn: _ServerConn, msg: SignalingMessage, *, close_on_fail: bool = False) -> bool:
+    async def _try_send(
+        self,
+        conn: _ServerConn,
+        msg: SignalingMessage,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         if conn.closed:
             return False
-        try:
+        cap_s = min(self._cfg.request_timeout_s, 5.0)
+        timeout_s = cap_s if deadline is None else min(max(deadline - time.monotonic(), 0.05), cap_s)
+
+        async def locked_write() -> None:
             async with conn.write_lock:
                 await write_signaling_frame(conn.writer, msg)
+
+        try:
+            await asyncio.wait_for(locked_write(), timeout=timeout_s)
             return True
         except Exception:
-            if close_on_fail:
-                self._force_close_conn(conn)
+            self._force_close_conn(conn)
             return False
 
     async def _send_error(
@@ -450,7 +463,6 @@ class _MooncakeTEServer:
         await self._try_send(
             conn,
             ErrorResp(message=message, rejected=rejected, missing_key=missing_key, transient=transient),
-            close_on_fail=True,
         )
 
     async def _send_exc_error(self, conn: _ServerConn, exc: Exception) -> None:
@@ -485,7 +497,10 @@ class _MooncakeTEServer:
                 if active.wait_fut is not None and not active.wait_fut.done():
                     active.wait_fut.set_result(None)
             try:
-                writer.close()
+                if self._closed:
+                    self._force_close_conn(conn)
+                else:
+                    writer.close()
                 await writer.wait_closed()
             except Exception:
                 pass
@@ -493,14 +508,14 @@ class _MooncakeTEServer:
                 self._conn_tasks.discard(current_task)
 
     async def _on_message(self, conn: _ServerConn, msg: SignalingMessage) -> None:
-        if self._fatal_error is not None:
-            await self._send_error(conn, str(self._fatal_error))
+        if self._fatal_reason is not None:
+            await self._send_error(conn, self._fatal_reason)
             return
 
         if isinstance(msg, PutReq | GetReq):
-            if len(self._queue) >= self._cfg.max_pending_requests:
+            if len(self._queue) >= DEFAULT_TE_MAX_PENDING_REQUESTS:
                 await self._send_error(
-                    conn, f"Server pending queue full ({self._cfg.max_pending_requests})", transient=True
+                    conn, f"Server pending queue full ({DEFAULT_TE_MAX_PENDING_REQUESTS})", transient=True
                 )
                 return
             timeout_s = (
@@ -527,18 +542,27 @@ class _MooncakeTEServer:
 
         await self._send_error(conn, f"Unsupported signaling message: {type(msg).__name__}")
 
+    async def _drain_queue_with_error(self, message: str) -> None:
+        while self._queue:
+            item = self._queue.popleft()
+            if not item.conn.closed:
+                await self._send_error(item.conn, message)
+
     async def _processor_loop(self) -> None:
         assert self._queue_event is not None
-        while not self._closed and self._fatal_error is None:
+        while not self._closed and self._fatal_reason is None:
             if not self._queue:
                 self._queue_event.clear()
-                if not self._queue:
+                if not self._queue and not self._closed and self._fatal_reason is None:
                     await self._queue_event.wait()
                 continue
 
             item = self._queue.popleft()
-            if item.conn.closed or self._closed or self._fatal_error is not None:
+            if item.conn.closed:
                 continue
+            if self._closed or self._fatal_reason is not None:
+                self._queue.appendleft(item)
+                break
             if time.monotonic() >= item.deadline:
                 await self._send_error(item.conn, "Request expired while queued on server")
                 continue
@@ -554,21 +578,13 @@ class _MooncakeTEServer:
             finally:
                 self._active = None
 
+        if self._fatal_reason is not None:
+            await self._drain_queue_with_error(self._fatal_reason)
+
     def _next_lease(self) -> int:
         lid = self._next_lease_id
         self._next_lease_id += 1
         return lid
-
-    def _classify_ack(
-        self, conn: _ServerConn, ack: WindowAck | None, ctx: str
-    ) -> tuple[_ExposeStatus, WindowAck | None]:
-        if ack is None:
-            self._fail_window_unconfirmed(conn, f"Client disconnected or server stopped while {ctx} was exposed")
-            return _ExposeStatus.LOST_PROOF, None
-        if ack.abort:
-            self._fail_window_unconfirmed(conn, f"Client reported indeterminate RDMA state (abort=True) for {ctx}")
-            return _ExposeStatus.LOST_PROOF, None
-        return _ExposeStatus.CONFIRMED, ack
 
     async def _expose_and_wait_ack(
         self,
@@ -582,92 +598,79 @@ class _MooncakeTEServer:
         assert self._loop is not None
         ctx = f"WindowReady(conn={conn.conn_id}, lease={lease_id})"
 
-        def _unavailable(*, check_deadline: bool = False) -> bool:
+        def unavailable(*, check_deadline: bool = False) -> bool:
             return (
                 conn.closed
                 or self._closed
-                or self._fatal_error is not None
+                or self._fatal_reason is not None
                 or (check_deadline and time.monotonic() >= deadline)
             )
 
-        if _unavailable(check_deadline=True):
+        if unavailable(check_deadline=True):
             return _ExposeStatus.NOT_EXPOSED, None
 
         wait_fut: asyncio.Future[WindowAck | None] = self._loop.create_future()
         active = _ActiveLease(conn=conn, lease_id=lease_id, wait_fut=wait_fut)
         self._active = active
         exposed = False
+        fail_reason = f"Client disconnected or server stopped while {ctx} was exposed"
 
-        def _check_before_wire() -> None:
-            if _unavailable(check_deadline=True):
-                raise _PreWireExpired()
+        def check_before_wire() -> None:
+            if unavailable(check_deadline=True):
+                raise asyncio.TimeoutError
 
-        def _mark_exposed() -> None:
+        def mark_exposed() -> None:
             nonlocal exposed
             exposed = True
 
-        def _done_result() -> tuple[_ExposeStatus, WindowAck | None] | None:
-            if wait_fut.done() and not wait_fut.cancelled():
-                return self._classify_ack(conn, wait_fut.result(), ctx)
-            return None
-
         try:
+            write_failed = False
             try:
                 send_rem = deadline - time.monotonic()
                 if send_rem <= 0:
                     return _ExposeStatus.NOT_EXPOSED, None
 
-                async def _locked_write() -> None:
+                async def locked_write() -> None:
                     async with conn.write_lock:
                         await write_signaling_frame(
                             conn.writer,
                             ready_msg,
-                            check_before_wire=_check_before_wire,
-                            on_wire=_mark_exposed,
+                            check_before_wire=check_before_wire,
+                            on_wire=mark_exposed,
                         )
 
-                await asyncio.wait_for(_locked_write(), timeout=send_rem)
-            except _PreWireExpired:
-                return _ExposeStatus.NOT_EXPOSED, None
-            except asyncio.TimeoutError:
-                if not exposed:
-                    return _ExposeStatus.NOT_EXPOSED, None
+                await asyncio.wait_for(locked_write(), timeout=send_rem)
             except BaseException as exc:
                 if not exposed:
                     return _ExposeStatus.NOT_EXPOSED, None
-                settled = _done_result()
-                if settled is not None:
-                    return settled
-                self._fail_window_unconfirmed(conn, f"{ctx} send failed after exposing address: {exc}")
-                return _ExposeStatus.LOST_PROOF, None
+                if not isinstance(exc, asyncio.TimeoutError):
+                    write_failed = True
+                    fail_reason = f"{ctx} send failed after exposing address: {exc}"
 
-            settled = _done_result()
-            if settled is not None:
-                return settled
-            if _unavailable():
-                self._fail_window_unconfirmed(conn, f"Connection closed or server stopped after exposing {ctx}")
-                return _ExposeStatus.LOST_PROOF, None
-
-            grace_deadline = deadline + max(self._cfg.confirm_grace_timeout_s, confirm_grace_s)
-            try:
+            if not write_failed and not wait_fut.done() and not unavailable():
+                grace_deadline = deadline + max(self._cfg.confirm_grace_timeout_s, confirm_grace_s)
                 wait_rem = grace_deadline - time.monotonic()
-                if wait_rem <= 0:
-                    raise asyncio.TimeoutError
-                ack = await asyncio.wait_for(wait_fut, timeout=wait_rem)
-            except asyncio.TimeoutError:
-                settled = _done_result()
-                if settled is not None:
-                    return settled
-                self._fail_window_unconfirmed(conn, f"Timed out past confirmation grace window for {ctx}")
-                return _ExposeStatus.LOST_PROOF, None
+                try:
+                    if wait_rem <= 0:
+                        raise asyncio.TimeoutError
+                    await asyncio.wait_for(wait_fut, timeout=wait_rem)
+                except asyncio.TimeoutError:
+                    fail_reason = f"Timed out past confirmation grace window for {ctx}"
 
-            return self._classify_ack(conn, ack, ctx)
+            if wait_fut.done() and not wait_fut.cancelled():
+                ack = wait_fut.result()
+                if ack is not None:
+                    return _ExposeStatus.CONFIRMED, ack
+            self._fail_window_unconfirmed(conn, fail_reason)
+            return _ExposeStatus.LOST_PROOF, None
         finally:
             active.wait_fut = None
             self._active = None
 
     def _invoke_handler(self, header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
-        if self._closed or self._fatal_error is not None:
+        if self._fatal_reason is not None:
+            raise TransferError(self._fatal_reason, transient=False)
+        if self._closed:
             raise TransferError("MooncakeTE server is shut down", transient=False)
         return self._handle(header, data)
 
@@ -680,9 +683,9 @@ class _MooncakeTEServer:
             with memoryview(msg.inline) as mv:
                 assembler.consume_slice(mv, 0, msg.total_bytes)
         reply = self._invoke_handler(
-            RequestHeader(Operation(msg.operation), decode_control_object(msg.params)), assembler.finish()
+            RequestHeader(Operation(msg.operation), decode_bytes(msg.params)), assembler.finish()
         )
-        return FinalResp(meta=encode_control_object(reply.meta))
+        return FinalResp(meta=encode_bytes(reply.meta))
 
     @staticmethod
     def _consume_put_window(assembler: PayloadAssembler, lease: BufferLease, offset: int, length: int) -> None:
@@ -703,11 +706,14 @@ class _MooncakeTEServer:
             except Exception as exc:
                 await self._send_exc_error(conn, exc)
                 return
-            await self._try_send(conn, resp, close_on_fail=True)
+            await self._try_send(conn, resp, deadline=deadline)
             return
 
+        if self._fatal_reason is not None:
+            await self._send_error(conn, self._fatal_reason)
+            return
         window_lease = self._window_lease
-        if window_lease is None or window_lease.isolated or self._fatal_error is not None:
+        if window_lease is None or window_lease.isolated:
             await self._send_error(conn, "MooncakeTE server fixed window is unavailable")
             return
 
@@ -716,7 +722,7 @@ class _MooncakeTEServer:
             params, assembler = await self._loop.run_in_executor(
                 self._worker_executor,
                 lambda: (
-                    decode_control_object(msg.params),
+                    decode_bytes(msg.params),
                     PayloadAssembler(msg.stream_meta, expected_total_bytes=msg.total_bytes),
                 ),
             )
@@ -726,9 +732,6 @@ class _MooncakeTEServer:
 
         received = 0
         while True:
-            if time.monotonic() >= deadline:
-                await self._send_error(conn, "PUT timed out before exposing write window")
-                return
             remaining = msg.total_bytes - received
             win_len = min(self._window_bytes, remaining) if remaining > 0 else 0
             lease_id = self._next_lease()
@@ -749,7 +752,7 @@ class _MooncakeTEServer:
                 return
             assert ack is not None
 
-            # Clean early abort (abort=False, written_len=0, is_last=True before total_bytes).
+            # Clean early abort (written_len=0, is_last=True before total_bytes).
             if ack.is_last and ack.written_len == 0 and received < msg.total_bytes:
                 return
 
@@ -786,15 +789,15 @@ class _MooncakeTEServer:
                 try:
                     header = RequestHeader(op, params)
 
-                    def _commit(hdr: RequestHeader = header, asm: PayloadAssembler = assembler) -> PayloadReply:
+                    def commit(hdr: RequestHeader = header, asm: PayloadAssembler = assembler) -> PayloadReply:
                         return self._invoke_handler(hdr, asm.finish())
 
-                    storage_reply = await self._loop.run_in_executor(self._worker_executor, _commit)
-                    resp_meta = encode_control_object(storage_reply.meta)
+                    storage_reply = await self._loop.run_in_executor(self._worker_executor, commit)
+                    resp_meta = encode_bytes(storage_reply.meta)
                 except Exception as exc:
                     await self._send_exc_error(conn, exc)
                     return
-                await self._try_send(conn, FinalResp(meta=resp_meta), close_on_fail=True)
+                await self._try_send(conn, FinalResp(meta=resp_meta), deadline=deadline)
                 return
 
             if received >= msg.total_bytes:
@@ -802,10 +805,10 @@ class _MooncakeTEServer:
                 return
 
     def _exec_get_prepare(self, msg: GetReq) -> tuple[PayloadPlan | None, dict[str, Any], bytes, bytes | None]:
-        reply = self._invoke_handler(RequestHeader(Operation("GET"), decode_control_object(msg.params)), None)
+        reply = self._invoke_handler(RequestHeader(Operation("GET"), decode_bytes(msg.params)), None)
         plan = prepare_payload_plan(reply.payload or {})
         try:
-            meta_bytes = encode_control_object(reply.meta)
+            meta_bytes = encode_bytes(reply.meta)
             layout = plan.layout
             if plan.total_bytes <= self._cfg.inline_threshold_bytes:
                 inline = bytearray(plan.total_bytes)
@@ -839,13 +842,18 @@ class _MooncakeTEServer:
         try:
             if inline_bytes is not None:
                 await self._try_send(
-                    conn, FinalResp(meta=meta_bytes, inline=inline_bytes, stream_meta=layout), close_on_fail=True
+                    conn,
+                    FinalResp(meta=meta_bytes, inline=inline_bytes, stream_meta=layout),
+                    deadline=deadline,
                 )
                 return
 
             assert plan is not None
+            if self._fatal_reason is not None:
+                await self._send_error(conn, self._fatal_reason)
+                return
             window_lease = self._window_lease
-            if window_lease is None or window_lease.isolated or self._fatal_error is not None:
+            if window_lease is None or window_lease.isolated:
                 await self._send_error(conn, "MooncakeTE server fixed window is unavailable")
                 return
 
@@ -865,9 +873,6 @@ class _MooncakeTEServer:
                     except Exception as exc:
                         await self._send_exc_error(conn, exc)
                         return
-                if time.monotonic() >= deadline:
-                    await self._send_error(conn, "GET timed out before exposing read window")
-                    return
 
                 lease_id = self._next_lease()
                 ready_msg = WindowReady(
@@ -893,9 +898,6 @@ class _MooncakeTEServer:
                 if is_last:
                     await self._send_error(conn, "Received non-final WindowAck after final GET chunk")
                     return
-                if time.monotonic() >= deadline:
-                    await self._send_error(conn, "GET timed out before next chunk")
-                    return
                 offset += chunk_len
                 first = False
         finally:
@@ -920,7 +922,7 @@ class _MooncakeTEServer:
         self._worker_executor.shutdown(wait=True, cancel_futures=True)
 
         with self._state_lock:
-            can_release = thread_exited and self._fatal_error is None and self._active is None
+            can_release = thread_exited and self._fatal_reason is None and self._active is None
             lease = self._window_lease
             pool = self._pool
             self._window_lease = None

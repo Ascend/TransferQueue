@@ -311,4 +311,4 @@ class PayloadTransferFactory:
             backend = advertised or "zmq"
 
         backend_cls = cls._get_backend_class(backend)
-        return backend_cls.from_client_config(owner_id=owner_id, config=config, **kwargs)
+        return backend_cls.from_client_config(owner_id=owner_id, config=config, peers=peers, **kwargs)

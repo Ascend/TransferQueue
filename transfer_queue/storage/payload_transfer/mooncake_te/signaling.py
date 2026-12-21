@@ -17,7 +17,7 @@
 
 Wire frame format: 4-byte magic (``b"TQRD"``) + 4-byte unsigned big-endian payload length +
 MessagePack-encoded tagged array ``[tag, field_0, ...]``. Each client-to-SU TCP connection carries
-at most one active request at a time (serialized by ``_AsyncPeerSlot``), so no connection-level
+at most one active request at a time (serialized by a per-loop ``asyncio.Lock``), so no connection-level
 multiplexing, background reader task, or orphan-reply routing table is needed.
 """
 
@@ -78,12 +78,11 @@ class WindowReady:
 
 @dataclass(slots=True)
 class WindowAck:
-    """Client -> Server settlement for one exposed chunk (PUT commit, GET next/done, or abort)."""
+    """Client -> Server settlement for one exposed chunk (PUT commit, GET next/done, or clean abort)."""
 
     lease_id: int
     written_len: int = 0
     is_last: bool = True
-    abort: bool = False
 
 
 @dataclass(slots=True)
@@ -147,7 +146,7 @@ def _encode_message(msg: SignalingMessage) -> bytes:
             msg.meta,
         )
     elif isinstance(msg, WindowAck):
-        wire = (4, msg.lease_id, msg.written_len, msg.is_last, msg.abort)
+        wire = (4, msg.lease_id, msg.written_len, msg.is_last)
     elif isinstance(msg, FinalResp):
         wire = (5, msg.meta, msg.inline, msg.stream_meta)
     elif isinstance(msg, ErrorResp):
@@ -264,14 +263,14 @@ class ClientSignalingConnection:
             raise TransferError("Signaling connection is closed", transient=True)
         wrote = False
 
-        def _mark() -> None:
+        def mark() -> None:
             nonlocal wrote
             wrote = True
             if on_wire is not None:
                 on_wire()
 
         try:
-            await write_signaling_frame(self.writer, msg, on_wire=_mark)
+            await write_signaling_frame(self.writer, msg, on_wire=mark)
         except (OSError, ConnectionError, RuntimeError) as exc:
             self.close()
             raise TransferError(f"Signaling send failed: {exc}", transient=True) from exc

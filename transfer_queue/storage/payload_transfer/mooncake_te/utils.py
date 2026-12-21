@@ -49,12 +49,13 @@ _ENGINE_INIT_LOCK = threading.Lock()
 
 # Default tuning parameters.
 DEFAULT_TE_BUFFER_POOL_BYTES = 512 * 1024 * 1024  # 512 MiB client pool
-DEFAULT_TE_MAX_CHUNK_BYTES = 64 * 1024 * 1024  # 64 MiB chunk / SU single fixed window
-DEFAULT_TE_INLINE_THRESHOLD_BYTES = 64 * 1024  # 64 KiB
+DEFAULT_TE_SERVER_BUFFER_BYTES = 32 * 1024 * 1024  # 32 MiB SU staging window
+DEFAULT_TE_INLINE_THRESHOLD_BYTES = 160 * 1024  # 160 KiB
 DEFAULT_TE_MAX_PENDING_REQUESTS = 256
 DEFAULT_TE_MAX_ISOLATED_WINDOWS = 8  # Max replacement windows per SU on unconfirmed client disconnects
 _DEFAULT_MC_TRANSFER_TIMEOUT_S = 30.0
 _CONFIRM_GRACE_SLACK_S = 5.0
+_P2P_METADATA_SERVER = "P2PHANDSHAKE"
 
 
 def extract_mooncake_te_config(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
@@ -111,19 +112,22 @@ def _topology_json_has_hca(topo_json: str) -> bool:
     return False
 
 
-def resolve_effective_protocol(requested_protocol: str, device_name: str = "") -> str:
-    """Probe host RDMA availability for ``auto`` / ``rdma`` / ``tcp`` before engine initialization.
+def resolve_effective_protocol(requested_protocol: str, device_name: str = "") -> tuple[str, str]:
+    """Probe host RDMA availability and return ``(effective_protocol, effective_device_str)``.
 
-    - ``tcp``: always returns ``"tcp"``.
+    - ``tcp``: always returns ``("tcp", "")``.
     - ``rdma``: requires matching active RDMA HCA(s) and forbids ``MC_FORCE_TCP``; raises
       ``RuntimeError`` rather than degrading to TCP.
-    - ``auto``: returns ``"rdma"`` when matching active RDMA HCA(s) are discovered and
-      ``MC_FORCE_TCP`` is unset; otherwise warns and falls back to ``"tcp"``.
+    - ``auto``: returns ``("rdma", devices)`` when matching active RDMA HCA(s) are discovered and
+      ``MC_FORCE_TCP`` is unset; otherwise warns and falls back to ``("tcp", "")``.
     """
     norm = requested_protocol.strip().lower()
     if norm == "tcp":
-        return "tcp"
-    has_rdma, force_tcp, _ = probe_rdma_devices(device_name)
+        return "tcp", ""
+    has_rdma, force_tcp, discovered = probe_rdma_devices(device_name)
+    effective_devices = (
+        ",".join(d.name for d in discovered) if discovered else (normalize_device_filter(device_name) or "")
+    )
     if norm == "rdma":
         if force_tcp:
             raise RuntimeError(
@@ -136,10 +140,10 @@ def resolve_effective_protocol(requested_protocol: str, device_name: str = "") -
                 "active RDMA devices were found on this host. Mount RDMA devices (/dev/infiniband) or set "
                 "protocol='auto' / 'tcp'."
             )
-        return "rdma"
+        return "rdma", effective_devices
     if norm == "auto":
         if has_rdma:
-            return "rdma"
+            return "rdma", effective_devices
         if force_tcp:
             logger.warning(
                 "payload_transfer.mooncake_te.protocol='auto' detected MC_FORCE_TCP; using Mooncake TE TCP transport."
@@ -150,7 +154,7 @@ def resolve_effective_protocol(requested_protocol: str, device_name: str = "") -
                 "falling back to Mooncake TE TCP transport.",
                 device_name,
             )
-        return "tcp"
+        return "tcp", ""
     raise ValueError(f"Unsupported MooncakeTE protocol {requested_protocol!r}; expected 'auto', 'rdma', or 'tcp'")
 
 
@@ -198,23 +202,21 @@ EngineFactory = Callable[[], TransferEngineProtocol]
 
 
 @dataclass(frozen=True)
-class _MooncakeTESettings:
+class MooncakeTESettings:
     """Internal validated settings parsed from a ``payload_transfer.mooncake_te`` config dict."""
 
     owner_id: str
     protocol: str = "auto"
-    metadata_server: str = "P2PHANDSHAKE"
     local_hostname: str | None = None
     devices: str | None = None
     affinity_plan: LocalAffinityPlan | None = None
     client_buffer_pool_bytes: int = DEFAULT_TE_BUFFER_POOL_BYTES
-    max_chunk_bytes: int = DEFAULT_TE_MAX_CHUNK_BYTES
+    client_buffer_slot_bytes: int | None = None
+    server_buffer_bytes: int = DEFAULT_TE_SERVER_BUFFER_BYTES
     inline_threshold_bytes: int = DEFAULT_TE_INLINE_THRESHOLD_BYTES
     request_timeout_s: float = 200.0
     confirm_grace_timeout_s: float = _DEFAULT_MC_TRANSFER_TIMEOUT_S + _CONFIRM_GRACE_SLACK_S
     max_isolated_windows: int = DEFAULT_TE_MAX_ISOLATED_WINDOWS
-    max_frame_bytes: int = DEFAULT_MAX_FRAME_BYTES
-    max_pending_requests: int = DEFAULT_TE_MAX_PENDING_REQUESTS
     engine_factory: EngineFactory | None = None
 
     @classmethod
@@ -225,7 +227,7 @@ class _MooncakeTESettings:
         config: Mapping[str, Any] | None = None,
         affinity_plan: LocalAffinityPlan | None = None,
         engine_factory: EngineFactory | None = None,
-    ) -> _MooncakeTESettings:
+    ) -> MooncakeTESettings:
         """Parse and validate a ``payload_transfer.mooncake_te`` config dict in one pass."""
         if config is not None and not isinstance(config, Mapping):
             raise TypeError(f"MooncakeTEPayloadTransfer config must be a mapping or None, got {type(config)!r}")
@@ -237,11 +239,11 @@ class _MooncakeTESettings:
 
         raw_pool = te_conf.get("client_buffer_pool_bytes")
         pool_bytes = DEFAULT_TE_BUFFER_POOL_BYTES if raw_pool is None else int(raw_pool)
-        max_chunk_bytes = int(te_conf.get("max_chunk_bytes", DEFAULT_TE_MAX_CHUNK_BYTES))
+        raw_slot = te_conf.get("client_buffer_slot_bytes")
+        slot_bytes = None if raw_slot is None else int(raw_slot)
+        server_buffer_bytes = int(te_conf.get("server_buffer_bytes", DEFAULT_TE_SERVER_BUFFER_BYTES))
         inline_threshold_bytes = int(te_conf.get("inline_threshold_bytes", DEFAULT_TE_INLINE_THRESHOLD_BYTES))
         max_isolated_windows = int(te_conf.get("max_isolated_windows", DEFAULT_TE_MAX_ISOLATED_WINDOWS))
-        max_frame_bytes = int(te_conf.get("max_frame_bytes", DEFAULT_MAX_FRAME_BYTES))
-        max_pending_requests = int(te_conf.get("max_pending_requests", DEFAULT_TE_MAX_PENDING_REQUESTS))
 
         raw_timeout = te_conf.get("request_timeout_s")
         timeout = (
@@ -254,9 +256,7 @@ class _MooncakeTESettings:
 
         for name, val in (
             ("client_buffer_pool_bytes", pool_bytes),
-            ("max_chunk_bytes", max_chunk_bytes),
-            ("max_frame_bytes", max_frame_bytes),
-            ("max_pending_requests", max_pending_requests),
+            ("server_buffer_bytes", server_buffer_bytes),
             ("request_timeout_s", timeout),
             ("confirm_grace_timeout_s", grace),
         ):
@@ -268,36 +268,45 @@ class _MooncakeTESettings:
         ):
             if val < 0:
                 raise ValueError(f"{name} must be >= 0, got {val}")
+        if slot_bytes is not None:
+            if slot_bytes <= 0:
+                raise ValueError(f"client_buffer_slot_bytes must be > 0, got {slot_bytes}")
+            if slot_bytes > pool_bytes:
+                raise ValueError(
+                    f"client_buffer_slot_bytes ({slot_bytes}) must be <= client_buffer_pool_bytes ({pool_bytes})"
+                )
+            if slot_bytes > server_buffer_bytes:
+                raise ValueError(
+                    f"client_buffer_slot_bytes ({slot_bytes}) must be <= server_buffer_bytes ({server_buffer_bytes})"
+                )
 
         return cls(
             owner_id=owner_id,
             protocol=protocol,
-            metadata_server=_normalize_metadata_server(str(te_conf.get("metadata_server", "P2PHANDSHAKE"))),
             local_hostname=te_conf.get("local_hostname"),
             devices=normalize_device_filter(te_conf.get("devices")),
             affinity_plan=affinity_plan,
             client_buffer_pool_bytes=pool_bytes,
-            max_chunk_bytes=max_chunk_bytes,
+            client_buffer_slot_bytes=slot_bytes,
+            server_buffer_bytes=server_buffer_bytes,
             inline_threshold_bytes=inline_threshold_bytes,
             request_timeout_s=timeout,
             confirm_grace_timeout_s=grace,
             max_isolated_windows=max_isolated_windows,
-            max_frame_bytes=max_frame_bytes,
-            max_pending_requests=max_pending_requests,
             engine_factory=engine_factory,
         )
 
     @property
-    def su_window_bytes(self) -> int:
-        """Return the StorageUnit's single fixed registered window size in bytes."""
-        return min(self.max_chunk_bytes, self.client_buffer_pool_bytes)
+    def max_frame_bytes(self) -> int:
+        """Return the signaling frame cap, auto-scaling above ``inline_threshold_bytes``."""
+        return max(DEFAULT_MAX_FRAME_BYTES, self.inline_threshold_bytes + 16 * 1024 * 1024)
 
     @property
     def client_slot_bytes(self) -> int:
-        """Return the Client's fixed slot size in bytes (supports 16-SU concurrency at 512 MiB)."""
-        if self.client_buffer_pool_bytes < 32 * 1024 * 1024:
-            return min(self.max_chunk_bytes, self.client_buffer_pool_bytes)
-        return min(self.max_chunk_bytes, max(16 * 1024 * 1024, self.client_buffer_pool_bytes // 16))
+        """Match the SU window by default, capped by the client pool capacity."""
+        if self.client_buffer_slot_bytes is not None:
+            return self.client_buffer_slot_bytes
+        return min(self.server_buffer_bytes, self.client_buffer_pool_bytes)
 
 
 def _is_ipv6_literal(host: str) -> bool:
@@ -307,7 +316,7 @@ def _is_ipv6_literal(host: str) -> bool:
         return False
 
 
-def _parse_bind_host_and_engine_host(raw_host: str) -> tuple[str, str, bool]:
+def parse_bind_host_and_engine_host(raw_host: str) -> tuple[str, str, bool]:
     """Split a host or ``host:port`` string into ``(tcp_bind_host, engine_hostname, has_explicit_port)``."""
     text = raw_host.strip()
     if text.startswith("["):
@@ -335,11 +344,9 @@ def _format_segment_name(
     engine_host: str,
     rpc_port: int,
     has_explicit_port: bool = False,
-    *,
-    metadata_server: str = "P2PHANDSHAKE",
 ) -> str:
     """Format the peer-addressable Mooncake ``segment_name`` (IPv4 and IPv6 safe)."""
-    if has_explicit_port and (rpc_port <= 0 or metadata_server.upper() != "P2PHANDSHAKE"):
+    if has_explicit_port and rpc_port <= 0:
         return engine_host
     return f"[{bind_host}]:{rpc_port}" if _is_ipv6_literal(bind_host) else f"{bind_host}:{rpc_port}"
 
@@ -360,7 +367,7 @@ def _get_rdma_device_ipv4(
     return None
 
 
-def _resolve_endpoint_host(
+def resolve_endpoint_host(
     *,
     explicit_host: str | None,
     default_host: str,
@@ -383,13 +390,6 @@ def _resolve_endpoint_host(
             )
             return rdma_ipv4
     return candidate
-
-
-def _normalize_metadata_server(metadata_server: str) -> str:
-    text = metadata_server.strip()
-    if text.upper() == "P2PHANDSHAKE":
-        return "P2PHANDSHAKE"
-    return text
 
 
 def _verify_engine_protocol(
@@ -436,12 +436,12 @@ def _memlock_hint(requested_bytes: int) -> str:
         return (
             f" (RLIMIT_MEMLOCK soft={soft} B / hard={hard} B < requested {requested_bytes} B; "
             "configure `ulimit -l unlimited`, grant container IPC_LOCK, or lower client_buffer_pool_bytes / "
-            "max_chunk_bytes)"
+            "server_buffer_bytes)"
         )
     return ""
 
 
-def _create_registered_pool(
+def create_registered_pool(
     engine: TransferEngineProtocol,
     *,
     capacity_bytes: int,
@@ -451,11 +451,11 @@ def _create_registered_pool(
 ) -> RegisteredBufferPool:
     """Allocate and register one fixed-slot ``RegisteredBufferPool`` with memlock diagnostics.
 
-    The ``_unregister`` closure retains ``engine`` so ``RegisteredBufferPool`` automatically pins
+    The ``unregister`` closure retains ``engine`` so ``RegisteredBufferPool`` automatically pins
     both the ``mmap`` arena and ``TransferEngine`` until process exit whenever a slot is isolated.
     """
 
-    def _register(ptr: int, size: int) -> None:
+    def register(ptr: int, size: int) -> None:
         rc = engine.register_memory(ptr, size)
         if rc != 0:
             raise RuntimeError(
@@ -463,7 +463,7 @@ def _create_registered_pool(
                 f"{_memlock_hint(size)}"
             )
 
-    def _unregister(ptr: int) -> None:
+    def unregister(ptr: int) -> None:
         rc = engine.unregister_memory(ptr)
         if rc != 0:
             raise RuntimeError(f"Mooncake TransferEngine.unregister_memory failed (code={rc}, ptr={hex(ptr)})")
@@ -471,15 +471,15 @@ def _create_registered_pool(
     return RegisteredBufferPool(
         capacity_bytes=capacity_bytes,
         slot_bytes=slot_bytes,
-        register_fn=_register,
-        unregister_fn=_unregister,
+        register_fn=register,
+        unregister_fn=unregister,
         numa_node=numa_node,
         max_isolated_slots=max_isolated_slots,
     )
 
 
-def _init_engine_and_pool(
-    cfg: _MooncakeTESettings,
+def init_engine_and_pool(
+    cfg: MooncakeTESettings,
     *,
     role: str,
     bind_host: str,
@@ -504,7 +504,7 @@ def _init_engine_and_pool(
         if set_force_tcp:
             os.environ["MC_FORCE_TCP"] = "1"
         try:
-            ret = engine.initialize(engine_host, cfg.metadata_server, probed_protocol, effective_device)
+            ret = engine.initialize(engine_host, _P2P_METADATA_SERVER, probed_protocol, effective_device)
         finally:
             if set_force_tcp:
                 os.environ.pop("MC_FORCE_TCP", None)
@@ -527,9 +527,8 @@ def _init_engine_and_pool(
         engine_host,
         rpc_port,
         has_explicit_port=has_explicit_port,
-        metadata_server=cfg.metadata_server,
     )
-    pool = _create_registered_pool(
+    pool = create_registered_pool(
         engine,
         capacity_bytes=pool_capacity_bytes,
         slot_bytes=slot_bytes,
@@ -538,7 +537,8 @@ def _init_engine_and_pool(
     )
     logger.info(
         "[%s]: initialized MooncakeTE %s (segment=%s, requested_protocol=%s, probed_protocol=%s, "
-        "verified_protocol=%s, devices=%r, numa=%s, registered_mb=%.1f, chunk_mb=%.1f, inline_kb=%.1f)",
+        "verified_protocol=%s, devices=%r, numa=%s, registered_mb=%.1f, slots=%d, slot_mb=%.1f, "
+        "server_buf_mb=%.1f, inline_kb=%.1f)",
         cfg.owner_id,
         role,
         segment,
@@ -548,7 +548,9 @@ def _init_engine_and_pool(
         effective_device,
         numa_node,
         pool_capacity_bytes / (1024 * 1024),
-        cfg.max_chunk_bytes / (1024 * 1024),
+        pool.num_slots,
+        pool.slot_bytes / (1024 * 1024),
+        cfg.server_buffer_bytes / (1024 * 1024),
         cfg.inline_threshold_bytes / 1024,
     )
     return engine, segment, verified_protocol, pool

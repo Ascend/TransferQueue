@@ -70,7 +70,7 @@ BACKEND_CONFIGS = {
                         "protocol": "tcp",
                         "local_hostname": "127.0.0.1",
                         "client_buffer_pool_bytes": 8 * 1024 * 1024,
-                        "max_chunk_bytes": 256 * 1024,
+                        "server_buffer_bytes": 256 * 1024,
                         "inline_threshold_bytes": 4 * 1024,
                     },
                 },

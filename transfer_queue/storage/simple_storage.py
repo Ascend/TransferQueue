@@ -1299,32 +1299,28 @@ class SimpleStorageUnit:
         operation = request_msg.request_type
 
         try:
-            zmq_payload = (
-                self.payload_transfer
-                if isinstance(self.payload_transfer, ZmqPayloadTransfer) and self.payload_transfer.can_handle(operation)
-                else None
-            )
-            if zmq_payload is None:
-                self._record_arrival(operation.name)
             logger.debug(f"[{self.storage_unit_id}]: worker received operation: {operation}")
-
-            if zmq_payload is not None:
-                response_msg = zmq_payload.handle_request(request_msg)
-            elif operation in (ZMQRequestType.CLEAR_DATA, ZMQRequestType.DUMP_ROWS, ZMQRequestType.LOAD_ROWS):
-                with monitor.measure(op_type=operation.name):
-                    response_msg = self._handle_storage_request(request_msg)
-            elif operation == ZMQRequestType.GET_METRICS:
-                response_msg = self._handle_get_metrics()
-            elif operation in (ZMQRequestType.SAVE_STORAGE_CHECKPOINT, ZMQRequestType.LOAD_STORAGE_CHECKPOINT):
-                response_msg = self._handle_storage_request(request_msg)
+            if isinstance(self.payload_transfer, ZmqPayloadTransfer) and self.payload_transfer.can_handle(operation):
+                response_msg = self.payload_transfer.handle_request(request_msg)
             else:
-                response_msg = ZMQMessage.create(
-                    request_type=ZMQRequestType.PUT_GET_OPERATION_ERROR,  # type: ignore[arg-type]
-                    sender_id=self.storage_unit_id,
-                    body={
-                        "message": f"Storage unit id #{self.storage_unit_id} receive invalid operation: {operation}."
-                    },
-                )
+                self._record_arrival(operation.name)
+                if operation in (ZMQRequestType.CLEAR_DATA, ZMQRequestType.DUMP_ROWS, ZMQRequestType.LOAD_ROWS):
+                    with monitor.measure(op_type=operation.name):
+                        response_msg = self._handle_storage_request(request_msg)
+                elif operation == ZMQRequestType.GET_METRICS:
+                    response_msg = self._handle_get_metrics()
+                elif operation in (ZMQRequestType.SAVE_STORAGE_CHECKPOINT, ZMQRequestType.LOAD_STORAGE_CHECKPOINT):
+                    response_msg = self._handle_storage_request(request_msg)
+                else:
+                    response_msg = ZMQMessage.create(
+                        request_type=ZMQRequestType.PUT_GET_OPERATION_ERROR,  # type: ignore[arg-type]
+                        sender_id=self.storage_unit_id,
+                        body={
+                            "message": (
+                                f"Storage unit id #{self.storage_unit_id} receive invalid operation: {operation}."
+                            )
+                        },
+                    )
         except Exception as e:
             logger.error(
                 f"[{self.storage_unit_id}]: worker error during {operation} "

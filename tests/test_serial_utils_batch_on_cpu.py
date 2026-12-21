@@ -22,6 +22,9 @@
 * ``batch_decode_from``
 """
 
+import gc
+import weakref
+
 import numpy as np
 import pytest
 import torch
@@ -75,6 +78,33 @@ def test_pack_into_releases_views_on_error():
     # Resizing both buffers catches any view still held by the traceback frame.
     target.clear()
     source.clear()
+
+
+@pytest.mark.parametrize("kind", ["tensor", "numpy"])
+def test_encode_decode_bytes_keeps_backing_buffer_alive(kind):
+    """``decode_bytes`` keeps the source buffer alive independently for Tensor and NumPy views."""
+
+    class _TrackableBytearray(bytearray):
+        pass
+
+    value = torch.arange(128, dtype=torch.float32) if kind == "tensor" else np.arange(64, dtype=np.int64)
+    raw = _TrackableBytearray(serial_utils.encode_bytes({"v": value, "meta": {"ok": True}}))
+    raw_ref = weakref.ref(raw)
+
+    decoded = serial_utils.decode_bytes(raw)
+    del raw
+    gc.collect()
+
+    assert raw_ref() is not None
+    if kind == "tensor":
+        assert torch.equal(decoded["v"], value)
+    else:
+        assert np.array_equal(decoded["v"], value)
+    assert decoded["meta"] == {"ok": True}
+
+    del decoded
+    gc.collect()
+    assert raw_ref() is None
 
 
 # ============================================================================
