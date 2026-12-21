@@ -111,7 +111,11 @@ def test_load_results_drops_worst_and_validates_columns(tmp_path):
 def test_draw_figure_cli_renders_multi_workload_and_compare(tmp_path, monkeypatch, capsys):
     mod = _load_draw_figure()
     for wk in ("Simple", "Complex"):
-        for grp, sz, gb in (("Single Client", "Medium", 7.5), ("4 Clients", "4x Medium", 30.0)):
+        for grp, sz, gb in (
+            ("Single Client", "Medium", 7.5),
+            ("4 Clients", "4x Large", 219.7),
+            ("4 Clients", "4x Medium", 30.0),
+        ):
             _write_csv(
                 tmp_path / f"zmq_{wk}_{sz}.csv",
                 label="SimpleStorage (ZMQ)",
@@ -154,6 +158,7 @@ def test_draw_figure_cli_renders_multi_workload_and_compare(tmp_path, monkeypatc
     captured = capsys.readouterr().out
     assert "| Workload | Group | Size | Backend | PUT (Gbps) | GET (Gbps) | Total (Gbps) |" in captured
     assert "SimpleStorage (MooncakeTE RDMA)" in captured
+    assert captured.index("4x Medium") < captured.index("4x Large")
 
     monkeypatch.setattr(
         "sys.argv",

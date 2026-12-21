@@ -111,6 +111,15 @@ def format_badge(target: float, baseline: float) -> tuple[str, bool]:
     return f"{pct:+.0f}%", False
 
 
+def _ordered_sizes(df_group: pd.DataFrame) -> list[str]:
+    """Order sizes by ``SIZE_ORDER`` first, then ascending ``total_data_size_gb``."""
+    present = list(dict.fromkeys(df_group["size_label"].tolist()))
+    known = [s for s in SIZE_ORDER if s in present]
+    custom = [s for s in present if s not in known]
+    custom.sort(key=lambda s: float(df_group[df_group["size_label"] == s]["total_data_size_gb"].max()))
+    return known + custom
+
+
 def _ordered_unique(values: list[str], preferred: list[str]) -> list[str]:
     present = list(dict.fromkeys(values))
     ordered = [v for v in preferred if v in present]
@@ -177,7 +186,7 @@ def _plot_panel(
     x_keys: list[tuple[str, str]] = []
     for grp in groups:
         sub = df_row[df_row["group"] == grp]
-        for sz in _ordered_unique(sub["size_label"].tolist(), SIZE_ORDER):
+        for sz in _ordered_sizes(sub):
             x_keys.append((grp, sz))
 
     # Build x positions with extra breathing room between groups when multi-group.
@@ -335,7 +344,7 @@ def print_markdown_summary(df: pd.DataFrame, workloads: list[str], labels: list[
         sub_wk = df[df["workload"] == wk]
         for grp in _ordered_unique(sub_wk["group"].tolist(), []):
             sub_g = sub_wk[sub_wk["group"] == grp]
-            for sz in _ordered_unique(sub_g["size_label"].tolist(), SIZE_ORDER):
+            for sz in _ordered_sizes(sub_g):
                 size_gb = float(sub_g[sub_g["size_label"] == sz]["total_data_size_gb"].max())
                 sz_disp = f"{sz} ({format_size(size_gb)})"
                 for lbl in labels:
