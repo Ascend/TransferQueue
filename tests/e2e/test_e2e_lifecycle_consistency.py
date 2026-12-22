@@ -58,6 +58,25 @@ BACKEND_CONFIGS = {
             },
         },
     },
+    "SimpleStorage_MooncakeTE": {
+        "backend": {
+            "storage_backend": "SimpleStorage",
+            "SimpleStorage": {
+                "total_storage_size": 200,
+                "num_data_storage_units": 2,
+                "payload_transfer": {
+                    "backend": "mooncake_te",
+                    "mooncake_te": {
+                        "protocol": "tcp",
+                        "local_hostname": "127.0.0.1",
+                        "client_buffer_pool_bytes": 8 * 1024 * 1024,
+                        "server_buffer_bytes": 256 * 1024,
+                        "inline_threshold_bytes": 4 * 1024,
+                    },
+                },
+            },
+        },
+    },
     "MooncakeStore": {
         "backend": {
             "storage_backend": "MooncakeStore",
@@ -117,10 +136,12 @@ def backend_name():
     """Get the backend name from environment variable.
 
     Environment variables:
-        TQ_TEST_BACKEND: Backend name (SimpleStorage, MooncakeStore, Yuanrong, or MooncakeStore_GDR)
+        TQ_TEST_BACKEND: Backend name (SimpleStorage, SimpleStorage_MooncakeTE, MooncakeStore,
+            Yuanrong, or MooncakeStore_GDR)
 
     To run tests for a specific backend:
         TQ_TEST_BACKEND=SimpleStorage pytest tests/e2e/test_e2e_lifecycle_consistency.py
+        TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=MooncakeStore pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=Yuanrong pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=MooncakeStore_GDR pytest tests/e2e/test_e2e_lifecycle_consistency.py
@@ -156,7 +177,7 @@ def e2e_client(ray_cluster, backend_name):
 
 @pytest.mark.parametrize("operation", ["get", "clear"])
 def test_async_storage_wait_allows_other_coroutines(e2e_client, backend_name, monkeypatch, operation):
-    if backend_name == "SimpleStorage":
+    if backend_name.startswith("SimpleStorage"):
         pytest.skip("Requires a synchronous KV SDK")
     manager = e2e_client.storage_manager
     partition = f"async-storage-{uuid4().hex}"
@@ -214,7 +235,7 @@ def test_cancelled_clear_finishes_before_keys_are_reused(e2e_client, backend_nam
         metadata = await client.async_kv_retrieve_meta([key], partition)
 
         with monkeypatch.context() as patch:
-            if backend_name == "SimpleStorage":
+            if backend_name.startswith("SimpleStorage"):
                 storage_clear = manager.clear_data
 
                 async def wait_then_clear(*args, **kwargs):

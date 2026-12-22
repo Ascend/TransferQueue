@@ -77,6 +77,25 @@ BACKEND_CONFIGS = {
             },
         },
     },
+    "SimpleStorage_MooncakeTE": {
+        "backend": {
+            "storage_backend": "SimpleStorage",
+            "SimpleStorage": {
+                "total_storage_size": 200,
+                "num_data_storage_units": 2,
+                "payload_transfer": {
+                    "backend": "mooncake_te",
+                    "mooncake_te": {
+                        "protocol": "tcp",
+                        "local_hostname": "127.0.0.1",
+                        "client_buffer_pool_bytes": 8 * 1024 * 1024,
+                        "server_buffer_bytes": 256 * 1024,
+                        "inline_threshold_bytes": 4 * 1024,
+                    },
+                },
+            },
+        },
+    },
     "MooncakeStore": {
         "backend": {
             "storage_backend": "MooncakeStore",
@@ -118,10 +137,11 @@ def backend_name():
     """Get the backend name from environment variable.
 
     Environment variables:
-        TQ_TEST_BACKEND: Backend name (SimpleStorage, MooncakeStore, or Yuanrong)
+        TQ_TEST_BACKEND: Backend name (SimpleStorage, SimpleStorage_MooncakeTE, MooncakeStore, or Yuanrong)
 
     To run tests for a specific backend:
         TQ_TEST_BACKEND=SimpleStorage pytest tests/e2e/test_kv_interface_e2e.py
+        TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_kv_interface_e2e.py
         TQ_TEST_BACKEND=MooncakeStore pytest tests/e2e/test_kv_interface_e2e.py
         TQ_TEST_BACKEND=Yuanrong pytest tests/e2e/test_kv_interface_e2e.py
     """
@@ -488,7 +508,7 @@ class TestKVPutE2E:
         tq_api.kv_clear(keys=["float_x", "int_x"], partition_id=partition_id)
 
     def test_rejected_overwrite_stays_readable_until_corrected(self, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("Reading the overwritten value with stale dtype metadata depends on the backend")
 
         partition_id = "test_partition"
@@ -836,7 +856,7 @@ class TestKVGetE2E:
         tq_api.kv_clear(keys=keys, partition_id=partition_id)
 
     def test_kv_batch_get_data_parser_parses_each_field_with_per_key_args(self, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("kv_batch_get data_parser is implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1420,7 +1440,7 @@ class TestKVUpdateE2E:
     """SimpleStorage merge behavior through sync and async public APIs."""
 
     def test_batch_update_rejects_duplicate_keys_before_merging(self, controller, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1439,7 +1459,7 @@ class TestKVUpdateE2E:
         tq_api.kv_clear(keys=key, partition_id=partition_id)
 
     def test_update_then_clear_field_keeps_partition_field_metadata(self, controller, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1487,7 +1507,7 @@ class TestKVUpdateE2E:
         assert partition.field_metadata["tokens"].is_nested is True
 
     def test_batch_update_multiple_fields_across_storage_units(self, controller, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1543,7 +1563,7 @@ class TestKVUpdateE2E:
         assert set(tq_api.kv_list(partition_id=partition_id)[partition_id]) == set(keys)
 
     def test_metadata_update_repeated_rows_describes_last_written_values(self, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed metadata updates are implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1583,7 +1603,7 @@ class TestKVUpdateE2E:
         assert_tensor_equal(retrieved["score"], torch.stack([scores[2], scores[1], scores[2]]))
 
     def test_unfinalized_updates_stay_hidden_until_finalize(self, controller, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         partition_id = "test_partition"
@@ -1624,7 +1644,7 @@ class TestKVUpdateE2E:
         tq_api.kv_clear(keys=key, partition_id=partition_id)
 
     def test_creates_missing_key_and_field_and_rejects_incompatible_result(self, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         def fail(_old, _new):
@@ -1653,7 +1673,7 @@ class TestKVUpdateE2E:
         assert_tensor_equal(unchanged["tokens"][0], torch.tensor([1, 2]))
 
     def test_new_row_must_match_column_type_held_by_other_keys(self, tq_api, backend_name):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         def fail(_old, _new):
@@ -1674,7 +1694,7 @@ class TestKVUpdateE2E:
         tq_api.kv_clear(keys=["k1", "k2"], partition_id=partition_id)
 
     def test_storage_values_the_controller_does_not_hold_are_overwritten(self, tq_api, backend_name, monkeypatch):
-        if backend_name != "SimpleStorage":
+        if not backend_name.startswith("SimpleStorage"):
             pytest.skip("merge-backed kv_update is implemented only for SimpleStorage")
 
         from transfer_queue import interface
@@ -1709,7 +1729,7 @@ class TestKVUpdateE2E:
         tq_api.kv_clear(keys=["k", "r"], partition_id=partition_id)
 
     def test_kv_backend_rejects(self, tq_api, backend_name):
-        if backend_name == "SimpleStorage":
+        if backend_name.startswith("SimpleStorage"):
             pytest.skip("rejection is the KV-backend contract")
 
         tq_api.kv_put(key="k", partition_id="test_partition", fields={"tokens": torch.tensor([1])})

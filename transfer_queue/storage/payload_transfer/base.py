@@ -18,9 +18,15 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from typing import Any, Callable, TypeAlias
+from typing import Any, TypeAlias
 
+from transfer_queue.utils.affinity_utils import (
+    LocalAffinityPlan,
+    plan_storage_unit_affinity,
+    resolve_affinity_enabled,
+)
 from transfer_queue.utils.enum_utils import ExplicitEnum
 
 
@@ -159,3 +165,150 @@ class PayloadTransfer(ABC):
         - Host-supplied listeners (passed via ``address``) and shared socket pools remain owned
           and closed by their creator rather than by ``shutdown()``.
         """
+
+    # ==================== Optional Hooks (Discovery / Affinity / Diagnostics) ====================
+
+    @classmethod
+    def plan_server_affinity(cls, config: Mapping[str, Any] | None) -> LocalAffinityPlan | None:
+        """Plan StorageUnit NUMA CPU (and optional RDMA NIC) affinity before backend threads start."""
+        if not isinstance(config, Mapping):
+            return None
+        if not resolve_affinity_enabled(config.get("affinity"), is_rdma_backend=False):
+            return None
+        run_id = config.get("_run_id")
+        return plan_storage_unit_affinity(
+            local_rank=int(config.get("_local_rank", 0)),
+            local_world_size=int(config.get("_local_world_size", 1)),
+            run_id=str(run_id) if run_id else None,
+        )
+
+    @classmethod
+    def from_server_config(
+        cls,
+        *,
+        owner_id: str,
+        config: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> PayloadTransfer:
+        """Instantiate a server-side adapter for a ``SimpleStorageUnit``."""
+        raise NotImplementedError(f"{cls.__name__} does not implement from_server_config")
+
+    @classmethod
+    def from_client_config(
+        cls,
+        *,
+        owner_id: str,
+        config: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> PayloadTransfer:
+        """Instantiate a client-side adapter for an ``AsyncSimpleStorageManager``."""
+        raise NotImplementedError(f"{cls.__name__} does not implement from_client_config")
+
+    def describe_peer(self, peer_info: PayloadPeerInfo) -> str | None:
+        """Return optional transport-specific endpoint details for error diagnostics."""
+        return None
+
+    async def diagnose_peer(self, peer_info: PayloadPeerInfo) -> str | None:
+        """Return optional transport-specific reachability info for timeout diagnostics."""
+        return None
+
+
+class PayloadTransferFactory:
+    """Decorator-based registry factory for SimpleStorage ``PayloadTransfer`` backends."""
+
+    _registry: dict[str, type[PayloadTransfer]] = {}
+
+    @classmethod
+    def register(cls, backend: str) -> Callable[[type[PayloadTransfer]], type[PayloadTransfer]]:
+        """Register a ``PayloadTransfer`` implementation under ``backend``."""
+        name = backend.strip().lower()
+
+        def decorator(transfer_cls: type[PayloadTransfer]) -> type[PayloadTransfer]:
+            if not issubclass(transfer_cls, PayloadTransfer):
+                raise TypeError(f"{transfer_cls!r} must be a subclass of PayloadTransfer")
+            cls._registry[name] = transfer_cls
+            return transfer_cls
+
+        return decorator
+
+    @staticmethod
+    def _configured_backend(config: Mapping[str, Any] | None) -> str | None:
+        if not isinstance(config, Mapping):
+            return None
+        raw_payload = config.get("payload_transfer")
+        if not isinstance(raw_payload, Mapping):
+            return None
+        raw_backend = raw_payload.get("backend")
+        if raw_backend is None or not str(raw_backend).strip():
+            return None
+        return str(raw_backend).strip().lower()
+
+    @staticmethod
+    def _resolve_peer_backend(peers: Mapping[str, PayloadPeerInfo] | None) -> str | None:
+        if not peers:
+            return None
+        backends = {peer.backend.strip().lower() for peer in peers.values()}
+        if len(backends) > 1:
+            raise ValueError(
+                f"Mixed payload_transfer backends across storage units are not supported: {sorted(backends)}"
+            )
+        return next(iter(backends))
+
+    @classmethod
+    def _get_backend_class(cls, backend: str) -> type[PayloadTransfer]:
+        backend_cls = cls._registry.get(backend)
+        if backend_cls is None:
+            raise ValueError(f"Unsupported SimpleStorage payload_transfer backend: {backend!r}")
+        return backend_cls
+
+    @classmethod
+    def plan_server_affinity(cls, config: Mapping[str, Any] | None) -> LocalAffinityPlan | None:
+        """Plan StorageUnit affinity using the configured backend without hardcoding backend names."""
+        backend = cls._configured_backend(config) or "zmq"
+        backend_cls = cls._registry.get(backend)
+        if backend_cls is None:
+            return PayloadTransfer.plan_server_affinity(config)
+        return backend_cls.plan_server_affinity(config)
+
+    @classmethod
+    def create_server(
+        cls,
+        *,
+        owner_id: str,
+        config: Mapping[str, Any] | None = None,
+        **kwargs: Any,
+    ) -> PayloadTransfer:
+        """Instantiate the configured server-side ``PayloadTransfer`` for one StorageUnit."""
+        backend = cls._configured_backend(config) or "zmq"
+        backend_cls = cls._get_backend_class(backend)
+        return backend_cls.from_server_config(owner_id=owner_id, config=config, **kwargs)
+
+    @classmethod
+    def create_client(
+        cls,
+        *,
+        owner_id: str,
+        config: Mapping[str, Any] | None = None,
+        peers: Mapping[str, PayloadPeerInfo] | None = None,
+        **kwargs: Any,
+    ) -> PayloadTransfer:
+        """Instantiate the client-side ``PayloadTransfer`` matching ``config`` and advertised ``peers``."""
+        configured = cls._configured_backend(config)
+        advertised = cls._resolve_peer_backend(peers)
+        if configured is not None:
+            if configured != "zmq" and advertised is None:
+                raise ValueError(
+                    f"Configured payload_transfer.backend={configured!r} requires "
+                    "'payload_peers' discovery info from storage units."
+                )
+            if advertised is not None and configured != advertised:
+                raise ValueError(
+                    f"Configured payload_transfer.backend={configured!r} conflicts with "
+                    f"storage units advertising backend={advertised!r}."
+                )
+            backend = configured
+        else:
+            backend = advertised or "zmq"
+
+        backend_cls = cls._get_backend_class(backend)
+        return backend_cls.from_client_config(owner_id=owner_id, config=config, peers=peers, **kwargs)

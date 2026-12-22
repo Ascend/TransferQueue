@@ -1,5 +1,5 @@
 # Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
-# Copyright 2025 The TransferQueue Team
+# Copyright 2026 The TransferQueue Team
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -20,13 +20,14 @@ from .base import (
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
+    PayloadTransferFactory,
     RequestHeader,
     StorageHandler,
 )
 from .buffer_pool import (
     BufferLease,
     BufferPoolClosedError,
-    BufferPoolPoisonedError,
+    BufferPoolIsolatedError,
     RegisteredBufferPool,
 )
 from .errors import (
@@ -34,16 +35,19 @@ from .errors import (
     TransferError,
     TransferTimeout,
 )
+from .mooncake_te import MooncakeTEPayloadTransfer
 from .zmq import ZmqPayloadTransfer
 
 __all__ = [
     "BufferLease",
     "BufferPoolClosedError",
-    "BufferPoolPoisonedError",
+    "BufferPoolIsolatedError",
+    "MooncakeTEPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",
     "PayloadReply",
     "PayloadTransfer",
+    "PayloadTransferFactory",
     "RegisteredBufferPool",
     "RequestHeader",
     "StorageHandler",

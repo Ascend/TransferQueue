@@ -13,8 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import logging
 import os
+from collections.abc import Callable
 from contextlib import contextmanager
+from typing import Any
 
 import psutil
 import ray
@@ -27,6 +30,7 @@ logger = get_logger(__name__)
 
 DEFAULT_TORCH_NUM_THREADS = torch.get_num_threads()
 CPU_COUNT = psutil.cpu_count(logical=False) or psutil.cpu_count(logical=True) or os.cpu_count() or 1
+TQ_NUM_THREADS = int(os.environ.get("TQ_NUM_THREADS", 8))
 
 
 def get_placement_group(num_ray_actors: int, num_cpus_per_actor: int = 1):
@@ -153,7 +157,14 @@ TQ_STORAGE_SLOW_REQUEST_SECONDS = float(os.environ.get("TQ_STORAGE_SLOW_REQUEST_
 TQ_STORAGE_LARGE_PAYLOAD_MB = float(os.environ.get("TQ_STORAGE_LARGE_PAYLOAD_MB", 256))
 
 
-def log_heavy_operation(component_id: str, operation: str, elapsed: float, payload_bytes: int, detail: str) -> None:
+def log_heavy_operation(
+    component_id: str,
+    operation: str,
+    elapsed: float,
+    payload_bytes: int,
+    detail: str | Callable[..., str],
+    *detail_args: Any,
+) -> None:
     """Warn about one slow or unusually large request; stay silent otherwise.
 
     Args:
@@ -161,11 +172,16 @@ def log_heavy_operation(component_id: str, operation: str, elapsed: float, paylo
         operation: Operation name, e.g. ``put`` or ``get``.
         elapsed: Wall time spent on the request, in seconds.
         payload_bytes: Serialized size of the payload on the wire.
-        detail: Request shape, appended to the message verbatim.
+        detail: Request description or a formatter called only when logging a warning.
+        *detail_args: Arguments for the formatter, avoiding a closure per request.
     """
     payload_mb = payload_bytes / 2**20
     if elapsed < TQ_STORAGE_SLOW_REQUEST_SECONDS and payload_mb < TQ_STORAGE_LARGE_PAYLOAD_MB:
         return
+    if not logger.isEnabledFor(logging.WARNING):
+        return
+    if callable(detail):
+        detail = detail(*detail_args)
     logger.warning(
         f"[{component_id}]: heavy {operation} {detail} serialized_mb={payload_mb:.1f} elapsed={elapsed:.2f}s"
     )

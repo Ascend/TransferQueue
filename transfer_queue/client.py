@@ -31,7 +31,7 @@ from transfer_queue.storage import StorageManagerFactory
 from transfer_queue.storage.managers.base import KVStorageManager
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
 from transfer_queue.utils import serial_utils
-from transfer_queue.utils.common import limit_pytorch_auto_parallel_threads
+from transfer_queue.utils.common import TQ_NUM_THREADS, limit_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
@@ -43,7 +43,6 @@ from transfer_queue.utils.zmq_utils import (
 
 logger = get_logger(__name__)
 
-TQ_NUM_THREADS = int(os.environ.get("TQ_NUM_THREADS", 8))
 # Size of the client context's native I/O-thread pool, shared by all controller RPCs and,
 # for SimpleStorage, storage-unit requests -- so this knob is client- not backend-scoped.
 TQ_CLIENT_ZMQ_IO_THREADS = int(os.environ.get("TQ_CLIENT_ZMQ_IO_THREADS", 8))
