@@ -34,11 +34,12 @@ from transfer_queue.storage.payload_transfer import (
     Operation,
     PayloadPeerInfo,
     PayloadReply,
+    PayloadTransfer,
+    PayloadTransferFactory,
     RequestHeader,
     StorageRejected,
     TransferError,
     TransferTimeout,
-    ZmqPayloadTransfer,
 )
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
@@ -95,6 +96,11 @@ class StorageUnitTimeout(RuntimeError):
     Distinct from an error the unit reported: only a missing answer or transient transport
     failure is worth retrying on a fresh connection.
     """
+
+
+def _request_context(params: dict[str, Any], data: dict[str, Any] | None) -> str:
+    fields = list(data) if data is not None else list(params.get("fields", ()))
+    return f"samples={len(params['global_indexes'])} fields={fields}"
 
 
 def _describe_unit_state(body: dict[str, Any]) -> str:
@@ -201,36 +207,46 @@ class AsyncSimpleStorageManager(StorageManager):
         zmq_context: zmq.asyncio.Context | None = None,
     ):
         super().__init__(controller_info, config, zmq_context=zmq_context)
-        # Storage-unit RPC, on whichever context the base class settled on.
-        self.storage_rpc_pool = ZMQSocketPool(
-            self.zmq_context,
-            self.storage_manager_id,
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT,
-        )
-        self.storage_probe_pool = ZMQSocketPool(
-            self.zmq_context,
-            f"{self.storage_manager_id}_probe",
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_PROBE_TIMEOUT,
-            maxsize=1,
-        )
-        self.storage_dump_pool = ZMQSocketPool(
-            self.zmq_context,
-            f"{self.storage_manager_id}_dump",
-            "put_get_socket",
-            timeout=TQ_SIMPLE_STORAGE_DUMP_TIMEOUT,
-        )
+        try:
+            # Storage-unit RPC, on whichever context the base class settled on.
+            self.storage_rpc_pool = ZMQSocketPool(
+                self.zmq_context,
+                self.storage_manager_id,
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT,
+            )
+            self.storage_probe_pool = ZMQSocketPool(
+                self.zmq_context,
+                f"{self.storage_manager_id}_probe",
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_PROBE_TIMEOUT,
+                maxsize=1,
+            )
+            self.storage_dump_pool = ZMQSocketPool(
+                self.zmq_context,
+                f"{self.storage_manager_id}_dump",
+                "put_get_socket",
+                timeout=TQ_SIMPLE_STORAGE_DUMP_TIMEOUT,
+            )
 
-        self.config = config
-        server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
-        if server_infos is None:
-            raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
+            self.config = config
+            server_infos: ZMQServerInfo | dict[str, ZMQServerInfo] | None = config.get("zmq_info", None)
+            if server_infos is None:
+                raise ValueError("AsyncSimpleStorageManager requires non-empty 'zmq_info' in config.")
 
-        self.storage_unit_infos = self._register_servers(server_infos)
-        self._payload_peers = self._resolve_payload_peers(config.get("payload_peers"))
-        self.payload_transfer = ZmqPayloadTransfer(owner_id=self.storage_manager_id, pool=self.storage_rpc_pool)
-        self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
+            self.storage_unit_infos = self._register_servers(server_infos)
+            raw_peers = config.get("payload_peers")
+            self._payload_peers = self._resolve_payload_peers(raw_peers)
+            self.payload_transfer = PayloadTransferFactory.create_client(
+                owner_id=self.storage_manager_id,
+                config=config,
+                peers=self._payload_peers if raw_peers is not None else None,
+                pool=self.storage_rpc_pool,
+            )
+            self._warn_if_pool_can_exhaust_context(len(self.storage_unit_infos))
+        except BaseException:
+            self.close()
+            raise
 
     def _resolve_payload_peers(self, raw_peers: Any) -> dict[str, PayloadPeerInfo]:
         """Normalize peer discovery descriptors once during manager initialization."""
@@ -311,16 +327,23 @@ class AsyncSimpleStorageManager(StorageManager):
         return {key: RoutingGroup(gi_lists[key], pos_lists[key]) for key in gi_lists}
 
     def _describe_storage_unit(self, storage_unit_id: str) -> str:
-        """Return ``ip:port`` for a storage unit, for use in diagnostics.
+        """Return ``ip:port`` (plus optional transport peer details) for diagnostics.
 
         The unit id is a random uuid4 fragment that carries no location, so a bare id in an
-        error message cannot be traced back to a node. Never raises: it is only ever called
-        while reporting another failure, and must not mask it.
+        error message cannot be traced back to a node. Diagnostics must not mask a failure.
         """
         info = self.storage_unit_infos.get(storage_unit_id)
         if info is None:
             return "endpoint unknown (unit not registered with this manager)"
-        return f"{info.ip}:{info.ports.get('put_get_socket')}"
+        desc = f"{info.ip}:{info.ports.get('put_get_socket')}"
+        peers = getattr(self, "_payload_peers", None)
+        peer = peers.get(storage_unit_id) if isinstance(peers, Mapping) else None
+        transfer = getattr(self, "payload_transfer", None)
+        if isinstance(transfer, PayloadTransfer) and peer is not None:
+            extra = transfer.describe_peer(peer)
+            if extra:
+                desc = f"{desc}, {extra}"
+        return desc
 
     async def _probe_storage_unit(self, target_storage_unit: str) -> dict[str, Any]:
         """Read the unit's counters through the dedicated probe pool.
@@ -359,6 +382,14 @@ class AsyncSimpleStorageManager(StorageManager):
             tcp = "tcp=up"
         except Exception as e:
             tcp = f"tcp=down({type(e).__name__})"
+
+        peers = getattr(self, "_payload_peers", None)
+        peer = peers.get(target_storage_unit) if isinstance(peers, Mapping) else None
+        transfer = getattr(self, "payload_transfer", None)
+        if isinstance(transfer, PayloadTransfer) and peer is not None:
+            extra = await transfer.diagnose_peer(peer)
+            if extra:
+                tcp = f"{tcp} {extra}"
 
         try:
             body = await self._probe_storage_unit(target_storage_unit=target_storage_unit)
@@ -590,6 +621,10 @@ class AsyncSimpleStorageManager(StorageManager):
             )
         return field_schema
 
+    def _describe_payload_request(self, target: str, header: RequestHeader, data: dict[str, Any] | None) -> str:
+        direction = "from" if header.operation == Operation.GET else "to"
+        return f"{direction} {target} at {self._describe_storage_unit(target)} {_request_context(header.params, data)}"
+
     async def _request_payload(
         self,
         target: str,
@@ -601,9 +636,6 @@ class AsyncSimpleStorageManager(StorageManager):
     ) -> PayloadReply:
         """Send one payload request to ``target``, retrying transient transport errors up to ``max_attempts``."""
         op_name = operation.value.lower()
-        endpoint = self._describe_storage_unit(target)
-        fields = list(data) if data is not None else list(params.get("fields", ()))
-        request_context = f"samples={len(params['global_indexes'])} fields={fields}"
         header = RequestHeader(operation, params)
         # Floored at one: a nonpositive count would skip the request and report success, which for
         # put would publish metadata for data that was never sent.
@@ -616,15 +648,18 @@ class AsyncSimpleStorageManager(StorageManager):
                 reply = await self.payload_transfer.request(peer, header, send=data)
                 break
             except StorageRejected as exc:
+                endpoint = self._describe_storage_unit(target)
                 error_type = StorageKeyNotFoundError if operation == Operation.GET and exc.missing_key else RuntimeError
                 raise error_type(f"Failed to {op_name} data on storage unit {target} ({endpoint}): {exc}") from exc
             except TransferError as exc:
+                endpoint = self._describe_storage_unit(target)
+                request_context = _request_context(params, data)
                 request_error: RuntimeError
                 if isinstance(exc, TransferTimeout):
                     size = f"; serialized_mb={exc.wire_bytes / 2**20:.1f}" if operation != Operation.GET else ""
+                    detail = str(exc) or f"no answer in {TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT}s"
                     request_error = StorageUnitTimeout(
-                        f"no answer in {TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT}s during {op_name} "
-                        f"at storage unit {target} ({endpoint}){size}"
+                        f"{detail} during {op_name} at storage unit {target} ({endpoint}){size}"
                     )
                 else:
                     request_error = RuntimeError(
@@ -649,17 +684,20 @@ class AsyncSimpleStorageManager(StorageManager):
                     )
                 raise request_error from exc
             except Exception as exc:
+                endpoint = self._describe_storage_unit(target)
                 raise RuntimeError(
                     f"Failed to {op_name} data on storage unit {target} ({endpoint}): {type(exc).__name__}: {exc}"
                 ) from exc
 
-        direction = "from" if operation == Operation.GET else "to"
         log_heavy_operation(
             self.storage_manager_id,
             op_name,
             time.perf_counter() - started,
             reply.wire_bytes,
-            f"{direction} {target} at {endpoint} {request_context}",
+            self._describe_payload_request,
+            target,
+            header,
+            data,
         )
         return reply
 

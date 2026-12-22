@@ -688,6 +688,24 @@ def unpack_from(source_buffer: bytestr) -> list[memoryview]:
     return result
 
 
+def encode_bytes(obj: Any) -> bytes:
+    """Encode a single object into one packed ``bytes`` buffer via ``encode`` and ``pack_into``."""
+    items = encode(obj)
+    try:
+        out = bytearray(calc_packed_size(items))
+        pack_into(out, items)
+        return bytes(out)
+    finally:
+        for item in items:
+            if isinstance(item, memoryview):
+                item.release()
+
+
+def decode_bytes(raw: bytestr) -> Any:
+    """Decode a packed buffer produced by ``encode_bytes``."""
+    return decode(unpack_from(raw))
+
+
 def batch_encode_into(
     objs: list[Any],
     alloc_buff_func: Callable[[list[int]], list[Any]],
