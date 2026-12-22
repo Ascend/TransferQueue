@@ -28,6 +28,12 @@ from tensordict import NonTensorStack, TensorDict
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+STANDARD_SIZE_LABELS: dict[tuple[int, int, int], str] = {
+    (1024, 9, 8192): "Small",
+    (4096, 15, 32768): "Medium",
+    (8192, 18, 100000): "Large",
+}
+
 
 def create_test_case(
     batch_size: int | None = None,
@@ -225,6 +231,9 @@ class RayBaselineTester:
         worker_node_ip: str | None = None,
         output_csv: str | None = None,
         use_complex_case: bool = False,
+        label: str = "Ray",
+        size_label: str | None = None,
+        group: str = "",
     ):
         """Initialize the Ray baseline tester.
 
@@ -237,6 +246,9 @@ class RayBaselineTester:
             worker_node_ip: Worker node IP address
             output_csv: Path to output CSV file (optional)
             use_complex_case: Whether to use complex test case (nested + nontensor fields)
+            label: Display label written to the CSV ``label`` column
+            size_label: Optional size label written to the CSV ``size_label`` column
+            group: Optional group label written to the CSV ``group`` column
         """
         self.global_batch_size = global_batch_size
         self.field_num = field_num
@@ -246,6 +258,9 @@ class RayBaselineTester:
         self.worker_node_ip = worker_node_ip
         self.output_csv = output_csv
         self.use_complex_case = use_complex_case
+        self.label = label
+        self.size_label = size_label
+        self.group = group
 
         # Initialize remote store on worker node
         self._initialize_remote_store()
@@ -327,7 +342,16 @@ class RayBaselineTester:
         logger.info(f"Total Throughput (round-trip): {total_gbit_per_sec:.8f} Gb/s")
         logger.info("=" * 60)
 
+        size_label = (
+            self.size_label
+            or STANDARD_SIZE_LABELS.get((self.global_batch_size, self.field_num, self.seq_len))
+            or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
+        )
         return {
+            "label": self.label,
+            "workload": "Complex" if self.use_complex_case else "Simple",
+            "size_label": size_label,
+            "group": self.group,
             "backend": "RayBaseline",
             "device": "cpu",
             "total_data_size_gb": self.total_data_size_gb,
@@ -406,6 +430,24 @@ def main() -> None:
         help="Path to output CSV file (optional)",
     )
     parser.add_argument(
+        "--label",
+        type=str,
+        default="Ray",
+        help="Display label recorded in CSV for plotting (default: Ray)",
+    )
+    parser.add_argument(
+        "--size_label",
+        type=str,
+        default=None,
+        help="Workload size label recorded in CSV for plotting (e.g. Small, Medium, Large)",
+    )
+    parser.add_argument(
+        "--group",
+        type=str,
+        default="",
+        help="Optional group header recorded in CSV for multi-section plotting",
+    )
+    parser.add_argument(
         "--use_complex_case",
         action="store_true",
         default=False,
@@ -424,6 +466,9 @@ def main() -> None:
         worker_node_ip=args.worker_node_ip,
         output_csv=args.output_csv,
         use_complex_case=args.use_complex_case,
+        label=args.label,
+        size_label=args.size_label,
+        group=args.group,
     )
 
     # Run test multiple times
