@@ -67,6 +67,7 @@ class FakeStore:
         self.transfer_error: Exception | None = None
         self.on_transfer = None
         self.put_calls: list[tuple[list[str], list[int], list[int]]] = []
+        self.get_calls: list[list[str]] = []
 
     def setup(self, *args):
         return 0
@@ -80,6 +81,7 @@ class FakeStore:
         return 0
 
     def batch_get_into(self, keys, ptrs, sizes):
+        self.get_calls.append(list(keys))
         if self.transfer_error is not None:
             raise self.transfer_error
         if self.on_transfer is not None:
@@ -346,7 +348,7 @@ def test_pool_is_disabled_on_tcp(store, monkeypatch):
 
 def test_batch_larger_than_share_is_read_in_rounds(store, monkeypatch):
     # Small local buffer: each thread's share holds only part of the batch.
-    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096)
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=512)
 
     tensors = read_all(client)
 
@@ -797,9 +799,9 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
     keys = ["big", "small0", "small1", "small2", "object"]
     values = [
         torch.arange(256, dtype=torch.float32),
-        torch.arange(4),
-        torch.arange(5),
-        torch.arange(6),
+        torch.arange(24),
+        torch.arange(28),
+        torch.arange(32),
         {"text": "x" * 1024},
     ]
 
@@ -812,6 +814,24 @@ def test_put_splits_groups_and_registers_only_oversized_values(store, monkeypatc
         assert store.objects[key] == value.numpy().tobytes()
     assert meta[4] == {"packed_size": len(store.objects["object"])}
     assert pool.active == {} and pool.returned == len(pool.acquired)
+
+
+def test_interleaved_oversized_tensors_do_not_split_pooled_transfers(store, monkeypatch):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=8192, use_put_buffer_pool=True)
+    keys = ["small0", "big0", "small1", "big1", "small2"]
+    # Views of one allocation guarantee alternating 256 B and 2048 B rows in address order.
+    lengths = [64, 512, 64, 512, 64]
+    rows = list(torch.arange(sum(lengths), dtype=torch.float32).split(lengths))
+
+    client.put(keys, rows)
+    result = client.get(keys, [row.shape for row in rows], [row.dtype for row in rows])
+
+    expected = [["small0", "small1", "small2"], ["big0", "big1"]]
+    assert [batch_keys for batch_keys, _, _ in store.put_calls] == expected
+    assert store.get_calls == expected
+    assert pool.acquired == [768, 768] and pool.returned == 2
+    for got, want in zip(result, rows, strict=True):
+        assert torch.equal(got, want)
 
 
 def test_tightly_packed_variable_length_roundtrip(store, monkeypatch):
@@ -911,7 +931,7 @@ def test_put_keeps_the_same_lease_during_partial_retry(store, monkeypatch):
         return [-1, 0] if len(store.put_calls) == 1 else results
 
     monkeypatch.setattr(store, "batch_upsert_from", retry_once)
-    tensors = [torch.arange(4), torch.arange(5)]
+    tensors = list(torch.arange(9).split([4, 5]))
 
     client._put_tensors_thread_worker(["retry", "done"], tensors)
 
