@@ -51,6 +51,8 @@ SIZE_ORDER = ["Small", "Medium", "Large"]
 PREFERRED_LABEL_ORDER = [
     "Ray",
     "SimpleStorage (ZMQ)",
+    "SimpleStorage (MooncakeTE TCP)",
+    "SimpleStorage (MooncakeTE RDMA)",
     "openYuanrong",
     "MooncakeStore (TCP)",
     "MooncakeStore (RDMA)",
@@ -487,6 +489,13 @@ def main() -> None:
     workloads = _ordered_unique(df["workload"].tolist(), WORKLOAD_ORDER)
     labels = _ordered_unique(df["label"].tolist(), PREFERRED_LABEL_ORDER)
     group_order = list(args.group_order) if args.group_order else []
+    if group_order:
+        present_groups = set(df["group"].tolist())
+        missing_groups = [grp for grp in group_order if grp not in present_groups]
+        if missing_groups:
+            raise ValueError(
+                f"--group_order group(s) {missing_groups} not found in CSV groups: {sorted(present_groups)}"
+            )
 
     compare_pair = tuple(args.compare) if args.compare else None
     if compare_pair is not None:

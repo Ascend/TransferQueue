@@ -43,8 +43,8 @@ python perftest.py \
 | `--head_node_ip` | Head node IP address | - | Yes |
 | `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
-| `--override` | Repeatable validated OmegaConf dotlist config override (e.g. `backend.MooncakeStore.protocol=tcp` or `backend.SimpleStorage.num_data_storage_units=8`) | None | No |
-| `--label` | Display label recorded in CSV for plotting (auto-derived from config if omitted) | Auto | No |
+| `--override` | Repeatable validated OmegaConf dotlist config override (e.g. `backend.SimpleStorage.payload_transfer.backend=mooncake_te` or `backend.MooncakeStore.protocol=tcp`) | None | No |
+| `--label` | Display label recorded in CSV for plotting (auto-derived from config and verified runtime transport if omitted) | Auto | No |
 | `--size_label` | Workload size label recorded in CSV for plotting (auto-maps standard `Small`/`Medium`/`Large` triplets if omitted) | Auto | No |
 | `--group` | Optional group label recorded in CSV for multi-section plots | `""` | No |
 | `--use_complex_case` / `--no-use_complex_case` | Explicitly select Complex or Simple | Simple for throughput, Verification with `--verify` | No |
@@ -161,10 +161,10 @@ Configure via environment variables:
 | `VERIFY` | Run the mixed-dtype verification case once per backend on CPU (ignores `DEVICE` and `USE_COMPLEX_CASE`) and skip the Ray baseline and charts | `false` |
 | `DROP_WORST` | Number of lowest `total_gbit_per_sec` iterations excluded per config group when plotting | `1` |
 | `BACKENDS` | Space-separated storage backends to benchmark | `SimpleStorage Yuanrong MooncakeStore` |
-| `OVERRIDES` | Space-separated `--override` dotlist entries (e.g. `backend.MooncakeStore.protocol=tcp`) | `""` |
-| `LABEL` | Optional `--label` recorded in CSV (also slugified into CSV filename when `RUN_TAG` is unset) | `""` |
-| `GROUP` | Optional `--group` section label recorded in CSV | `""` |
-| `RUN_TAG` | Optional CSV filename suffix to keep multiple variants of the same backend separate | `""` |
+| `OVERRIDES` | Space-separated `--override` dotlist entries (e.g. `backend.SimpleStorage.payload_transfer.backend=mooncake_te`; for values containing spaces, invoke `perftest.py --override ...` directly) | `""` |
+| `LABEL` | Optional `--label` recorded in CSV (requires a single entry in `BACKENDS`) | `""` |
+| `GROUP` | Optional `--group` section label recorded in CSV (also tagged into backend and Ray baseline CSV filenames) | `""` |
+| `RUN_TAG` | Optional CSV filename suffix (falls back to slugified `LABEL` or `OVERRIDES` to prevent overwriting) | `""` |
 | `RUN_RAY_BASELINE` | Whether to run `ray_perftest_baseline.py` (`true` / `false`) | `true` |
 
 Example:
@@ -176,8 +176,8 @@ Example:
 USE_COMPLEX_CASE=true ./run_perf_test.sh
 
 # Compare an extra transport variant without overwriting previous CSVs or re-running Ray baseline
-BACKENDS="MooncakeStore" OVERRIDES="backend.MooncakeStore.protocol=tcp" \
-  LABEL="MooncakeStore (TCP)" RUN_RAY_BASELINE=false ./run_perf_test.sh
+BACKENDS="SimpleStorage" OVERRIDES="backend.SimpleStorage.payload_transfer.backend=mooncake_te" \
+  RUN_RAY_BASELINE=false ./run_perf_test.sh
 
 # With specific node IPs & use NPU
 HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.sh

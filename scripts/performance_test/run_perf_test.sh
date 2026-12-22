@@ -21,9 +21,9 @@ USE_COMPLEX_CASE="${USE_COMPLEX_CASE:-false}"
 DROP_WORST="${DROP_WORST:-1}"
 # Space-separated backends to test (passed via --backend to perftest.py)
 BACKENDS="${BACKENDS:-SimpleStorage Yuanrong MooncakeStore}"
-# Optional space-separated OmegaConf dotlist overrides (e.g. "backend.MooncakeStore.protocol=tcp")
+# Optional space-separated OmegaConf dotlist overrides (for values containing spaces, invoke perftest.py directly)
 OVERRIDES="${OVERRIDES:-}"
-# Optional CSV metadata / filename tag for comparing multiple transport variants of the same backend
+# Optional CSV metadata / filename tag for comparing multiple transport variants or groups without overwriting CSVs
 LABEL="${LABEL:-}"
 GROUP="${GROUP:-}"
 RUN_TAG="${RUN_TAG:-}"
@@ -31,6 +31,15 @@ RUN_RAY_BASELINE="${RUN_RAY_BASELINE:-true}"
 # ========================================
 
 read -ra BACKEND_LIST <<< "${BACKENDS}"
+
+if [[ -n "${LABEL}" && "${#BACKEND_LIST[@]}" -gt 1 ]]; then
+    echo "Error: LABEL='${LABEL}' cannot be combined with multiple BACKENDS ('${BACKENDS}'). Specify a single backend or unset LABEL." >&2
+    exit 1
+fi
+
+slugify() {
+    printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/_/g; s/^_+|_+$//g'
+}
 
 OVERRIDE_ARGS=()
 if [[ -n "${OVERRIDES}" ]]; then
@@ -48,10 +57,25 @@ if [[ -n "${GROUP}" ]]; then
     EXTRA_META_ARGS+=("--group=${GROUP}")
 fi
 
-# Derive an optional filename suffix so multiple variants of the same backend do not overwrite each other.
-FILE_TAG="${RUN_TAG}"
-if [[ -z "${FILE_TAG}" && -n "${LABEL}" ]]; then
-    FILE_TAG="$(printf '%s' "${LABEL}" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/_/g; s/^_+|_+$//g')"
+# Derive collision-free filename tags from GROUP and RUN_TAG / LABEL / OVERRIDES.
+GROUP_TAG=""
+if [[ -n "${GROUP}" ]]; then
+    GROUP_TAG="$(slugify "${GROUP}")"
+fi
+
+VARIANT_TAG=""
+if [[ -n "${RUN_TAG}" ]]; then
+    VARIANT_TAG="$(slugify "${RUN_TAG}")"
+elif [[ -n "${LABEL}" ]]; then
+    VARIANT_TAG="$(slugify "${LABEL}")"
+elif [[ -n "${OVERRIDES}" ]]; then
+    _ov_slug="$(slugify "${OVERRIDES}")"
+    if [[ "${#_ov_slug}" -gt 48 ]]; then
+        _ov_hash="$(printf '%s' "${OVERRIDES}" | sha256sum | cut -c1-8)"
+        VARIANT_TAG="${_ov_slug:0:40}_${_ov_hash}"
+    else
+        VARIANT_TAG="${_ov_slug}"
+    fi
 fi
 
 # Test settings: global_batch_size, field_num, seq_len, name
@@ -94,8 +118,11 @@ for backend in "${BACKEND_LIST[@]}"; do
     for setting in "${SETTINGS[@]}"; do
         IFS=',' read -r batch_size field_num seq_len name <<< "$setting"
         file_prefix="${backend,,}"
-        if [[ -n "${FILE_TAG}" ]]; then
-            file_prefix="${file_prefix}_${FILE_TAG}"
+        if [[ -n "${GROUP_TAG}" ]]; then
+            file_prefix="${file_prefix}_${GROUP_TAG}"
+        fi
+        if [[ -n "${VARIANT_TAG}" ]]; then
+            file_prefix="${file_prefix}_${VARIANT_TAG}"
         fi
         output_csv="${RESULTS_DIR}/${file_prefix}_${WORKLOAD_TAG}_${name,,}.csv"
 
@@ -123,12 +150,14 @@ if [[ "${RUN_RAY_BASELINE}" == "true" ]]; then
     echo "Testing backend: Ray (baseline)"
     echo "=========================================="
     RAY_GROUP_ARGS=()
+    ray_prefix="ray_baseline"
     if [[ -n "${GROUP}" ]]; then
         RAY_GROUP_ARGS+=("--group=${GROUP}")
+        ray_prefix="${ray_prefix}_${GROUP_TAG}"
     fi
     for setting in "${SETTINGS[@]}"; do
         IFS=',' read -r batch_size field_num seq_len name <<< "$setting"
-        output_csv="${RESULTS_DIR}/ray_baseline_${WORKLOAD_TAG}_${name,,}.csv"
+        output_csv="${RESULTS_DIR}/${ray_prefix}_${WORKLOAD_TAG}_${name,,}.csv"
 
         echo "  Setting: ${name} (batch=${batch_size}, fields=${field_num}, seq=${seq_len})"
 

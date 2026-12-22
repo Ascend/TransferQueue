@@ -41,6 +41,22 @@ STANDARD_SIZE_LABELS: dict[tuple[int, int, int], str] = {
     (8192, 18, 100000): "Large",
 }
 
+# Valid runtime keys parsed by storage backends that are intentionally omitted from default config.yaml.
+_OPTIONAL_RUNTIME_SCHEMA: dict[str, Any] = {
+    "backend": {
+        "SimpleStorage": {
+            "payload_transfer": {
+                "mooncake_te": {
+                    "request_timeout_s": None,
+                    "confirm_grace_timeout_s": None,
+                },
+            },
+        },
+        "MooncakeStore": {"client_name": None},
+        "Yuanrong": {"client_name": None},
+    },
+}
+
 
 def create_test_case(
     batch_size: int | None = None,
@@ -259,11 +275,23 @@ class TQClientActor:
         self.total_data_size_gb = 0.0
         self.test_keys = None
 
-    def initialize(self) -> None:
-        """Initialize transfer_queue with the config."""
+    def initialize(self) -> dict[str, Any]:
+        """Initialize transfer_queue with the config and report verified runtime transport metadata."""
         if self.use_gdr:
             torch.cuda.set_device(self.gdr_device)
         tq.init(OmegaConf.create(self.config))
+        info: dict[str, Any] = {}
+        try:
+            sm = getattr(tq.get_client(), "storage_manager", None)
+            pt = getattr(sm, "payload_transfer", None)
+            if pt is not None:
+                info["payload_transfer_class"] = type(pt).__name__
+                actual_proto = getattr(pt, "actual_protocol", None)
+                if actual_proto:
+                    info["actual_protocol"] = str(actual_proto).lower()
+        except Exception:
+            pass
+        return info
 
     def create_test_case(
         self,
@@ -432,6 +460,7 @@ class TQThroughputTester:
 
         # GDR is configured via backend.MooncakeStore.use_gdr (no separate CLI flag).
         self.use_gdr = bool(self.full_config["backend"].get("MooncakeStore", {}).get("use_gdr", False))
+        self._explicit_label = label
         self.label = label or self._default_label()
 
         # Yuanrong always runs inter-node; MooncakeStore runs inter-node when worker_node_ip is provided.
@@ -463,10 +492,22 @@ class TQThroughputTester:
                     f"(CUDA tensors are needed for the GDR path), got '{self.device}'."
                 )
 
-    def _default_label(self) -> str:
-        """Derive a descriptive display label from the resolved backend configuration."""
+    def _default_label(self, runtime_info: dict[str, Any] | None = None) -> str:
+        """Derive a descriptive display label from the resolved config and runtime transport info."""
         if self.backend == "SimpleStorage":
-            return "SimpleStorage (ZMQ)"
+            pt_cfg = self.full_config["backend"].get("SimpleStorage", {}).get("payload_transfer") or {}
+            pt_backend = str(pt_cfg.get("backend", "zmq")).strip().lower()
+            pt_cls = (runtime_info or {}).get("payload_transfer_class")
+            if pt_cls == "MooncakeTEPayloadTransfer" or pt_backend == "mooncake_te":
+                runtime_proto = str((runtime_info or {}).get("actual_protocol") or "").strip().upper()
+                cfg_proto = str((pt_cfg.get("mooncake_te") or {}).get("protocol") or "").strip().upper()
+                proto = runtime_proto if runtime_proto in {"RDMA", "TCP"} else cfg_proto
+                if proto in {"RDMA", "TCP"}:
+                    return f"SimpleStorage (MooncakeTE {proto})"
+                return "SimpleStorage (MooncakeTE)"
+            if pt_backend == "zmq":
+                return "SimpleStorage (ZMQ)"
+            return f"SimpleStorage ({pt_backend})"
         if self.backend == "MooncakeStore":
             if self.use_gdr:
                 return "MooncakeStore (GDR)"
@@ -485,7 +526,11 @@ class TQThroughputTester:
 
         override_cfg = OmegaConf.from_dotlist(overrides)
         default_cfg_path = Path(tq.__file__).resolve().parent / "config.yaml"
-        schema_cfg = OmegaConf.merge(OmegaConf.load(default_cfg_path), config) if default_cfg_path.is_file() else config
+        schema_parts = [_OPTIONAL_RUNTIME_SCHEMA]
+        if default_cfg_path.is_file():
+            schema_parts.append(OmegaConf.load(default_cfg_path))
+        schema_parts.append(config)
+        schema_cfg = OmegaConf.merge(*schema_parts)
         schema_cfg = OmegaConf.create(OmegaConf.to_container(schema_cfg, resolve=False))
         OmegaConf.set_struct(schema_cfg, True)
         # Allow arbitrary key/value entries inside free-form env-var maps (e.g. Yuanrong.ucx_env_vars).
@@ -590,8 +635,10 @@ class TQThroughputTester:
         logger.info(f"Using {self.backend} as storage backend.")
 
         # Writer first: ensures storage bootstrap binds to the head address before reader attaches.
-        ray.get(self.writer.initialize.remote())
+        writer_info = ray.get(self.writer.initialize.remote())
         ray.get(self.reader.initialize.remote())
+        if not self._explicit_label:
+            self.label = self._default_label(writer_info)
 
     def run_verification(self, *, use_verify_case: bool = True) -> None:
         """Verify one untimed CPU round trip by comparing per-row SHA-256 digests."""
@@ -830,8 +877,8 @@ def main() -> None:
         default=[],
         help=(
             "Validated OmegaConf dotlist config override "
-            "(repeatable, e.g. backend.MooncakeStore.protocol=tcp or "
-            "backend.SimpleStorage.num_data_storage_units=8)"
+            "(repeatable, e.g. backend.SimpleStorage.payload_transfer.backend=mooncake_te or "
+            "backend.MooncakeStore.protocol=tcp)"
         ),
     )
     parser.add_argument(
