@@ -28,6 +28,12 @@ from tensordict import NonTensorStack, TensorDict
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
 
+STANDARD_SIZE_LABELS: dict[tuple[int, int, int], str] = {
+    (1024, 9, 8192): "Small",
+    (4096, 15, 32768): "Medium",
+    (8192, 18, 100000): "Large",
+}
+
 
 def create_test_case(
     batch_size: int | None = None,
@@ -336,7 +342,11 @@ class RayBaselineTester:
         logger.info(f"Total Throughput (round-trip): {total_gbit_per_sec:.8f} Gb/s")
         logger.info("=" * 60)
 
-        size_label = self.size_label or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
+        size_label = (
+            self.size_label
+            or STANDARD_SIZE_LABELS.get((self.global_batch_size, self.field_num, self.seq_len))
+            or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
+        )
         return {
             "label": self.label,
             "workload": "Complex" if self.use_complex_case else "Simple",

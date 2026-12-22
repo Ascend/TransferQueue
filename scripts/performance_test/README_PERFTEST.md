@@ -43,9 +43,9 @@ python perftest.py \
 | `--head_node_ip` | Head node IP address | - | Yes |
 | `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
-| `--override` | Repeatable OmegaConf dotlist config override (e.g. `backend.SimpleStorage.payload_transfer.backend=mooncake_te`) | None | No |
+| `--override` | Repeatable validated OmegaConf dotlist config override (e.g. `backend.MooncakeStore.protocol=tcp` or `backend.SimpleStorage.num_data_storage_units=8`) | None | No |
 | `--label` | Display label recorded in CSV for plotting (auto-derived from config if omitted) | Auto | No |
-| `--size_label` | Workload size label recorded in CSV for plotting (`Small`, `Medium`, `Large`, etc.) | Auto | No |
+| `--size_label` | Workload size label recorded in CSV for plotting (auto-maps standard `Small`/`Medium`/`Large` triplets if omitted) | Auto | No |
 | `--group` | Optional group label recorded in CSV for multi-section plots | `""` | No |
 | `--use_complex_case` / `--no-use_complex_case` | Explicitly select Complex or Simple | Simple for throughput, Verification with `--verify` | No |
 | `--verify` | Verify every row in one untimed CPU round trip | False | No |
@@ -159,8 +159,13 @@ Configure via environment variables:
 | `NUM_TEST_ITERATIONS` | Number of iterations per test | `4` |
 | `USE_COMPLEX_CASE` | Use the complex case for throughput | `false` |
 | `VERIFY` | Run the mixed-dtype verification case once per backend on CPU (ignores `DEVICE` and `USE_COMPLEX_CASE`) and skip the Ray baseline and charts | `false` |
-| `DROP_WORST` | Number of lowest-throughput iterations excluded when plotting | `1` |
+| `DROP_WORST` | Number of lowest `total_gbit_per_sec` iterations excluded per config group when plotting | `1` |
 | `BACKENDS` | Space-separated storage backends to benchmark | `SimpleStorage Yuanrong MooncakeStore` |
+| `OVERRIDES` | Space-separated `--override` dotlist entries (e.g. `backend.MooncakeStore.protocol=tcp`) | `""` |
+| `LABEL` | Optional `--label` recorded in CSV (also slugified into CSV filename when `RUN_TAG` is unset) | `""` |
+| `GROUP` | Optional `--group` section label recorded in CSV | `""` |
+| `RUN_TAG` | Optional CSV filename suffix to keep multiple variants of the same backend separate | `""` |
+| `RUN_RAY_BASELINE` | Whether to run `ray_perftest_baseline.py` (`true` / `false`) | `true` |
 
 Example:
 ```bash
@@ -169,6 +174,10 @@ Example:
 
 # Complex case (nested tensors + nontensor strings)
 USE_COMPLEX_CASE=true ./run_perf_test.sh
+
+# Compare an extra transport variant without overwriting previous CSVs or re-running Ray baseline
+BACKENDS="MooncakeStore" OVERRIDES="backend.MooncakeStore.protocol=tcp" \
+  LABEL="MooncakeStore (TCP)" RUN_RAY_BASELINE=false ./run_perf_test.sh
 
 # With specific node IPs & use NPU
 HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.sh
@@ -190,7 +199,31 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 ### draw_figure.py
 
-After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`), generates a 3-column (`PUT`, `GET`, `Total`) grouped bar chart (1 row per `workload` present in the directory; `.png` and `.pdf`), and prints a Markdown summary table. Pass `--drop_worst=1` to exclude the slowest iteration per CSV, `--title` / `--subtitle` to annotate hardware and methodology, and `--compare BASELINE TARGET` to draw speedup badges between two labels.
+After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`), generates a 3-column (`PUT`, `GET`, `Total`) grouped bar chart (1 row per `workload` present in the directory; saved as 300-DPI `.png` and vector `.pdf`), and prints a Markdown `Mean ± SD` summary table.
+
+| Argument | Description | Default |
+|----------|-------------|---------|
+| `--results_dir` | Directory containing perftest CSV files | `./results` |
+| `--drop_worst` | Exclude the `N` iterations with lowest `total_gbit_per_sec` per `(workload, group, size_label, label)` group when rows `> N` | `0` |
+| `--output_name` | Output filename stem without extension (`.png` + `.pdf`) | `performance_comparison` |
+| `--title` | Main figure title | `TransferQueue Storage Throughput Comparison` |
+| `--subtitle` | Subtitle describing hardware, topology, and aggregation | Auto |
+| `--palette` | Palette name: `npg` (Nature scientific palette) or any matplotlib/seaborn palette | `npg` |
+| `--compare BASELINE TARGET` | Annotate `TARGET` bars with speedup badges vs `BASELINE` (quote labels containing spaces) | None |
+| `--group_order G1 G2 ...` | Explicit left-to-right order for multi-group section headers | Encounter order |
+| `--show` | Display the plot interactively after saving | False |
+
+Example:
+```bash
+python draw_figure.py \
+  --results_dir=results \
+  --drop_worst=1 \
+  --compare "SimpleStorage (ZMQ)" "MooncakeStore (RDMA)" \
+  --title "TransferQueue Storage Throughput (2-Node RoCE)" \
+  --subtitle "CPU Tensors | 4 iters, Drop-Worst-1 (by Total) Mean ± SD"
+```
+
+*(Note: `--drop_worst` selects iterations to exclude by `total_gbit_per_sec` so PUT, GET, and Total statistics always come from the same set of iterations.)*
 
 ## Examples
 
@@ -227,7 +260,7 @@ python perftest.py --backend_config=perftest_config.yaml --backend=Yuanrong --de
 ### Output to CSV
 ```bash
 python perftest.py --backend_config=perftest_config.yaml --backend=SimpleStorage \
-  --head_node_ip=192.168.0.1 --output_csv=results.csv
+  --head_node_ip=192.168.0.1 --size_label=Small --output_csv=results/simplestorage_simple_small.csv
 ```
 
 ## Output Format
@@ -257,4 +290,3 @@ Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per s
 | `put_gbit_per_sec` | PUT throughput (Gbps) |
 | `get_gbit_per_sec` | GET throughput (Gbps) |
 | `total_gbit_per_sec` | Round-trip total throughput (Gbps) |
-| `total_gbit_per_sec` | Round-trip throughput (Gbps) |

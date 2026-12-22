@@ -20,18 +20,26 @@ import hashlib
 import logging
 import os
 import time
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
 import ray
 import torch
 from omegaconf import OmegaConf
+from omegaconf.errors import ConfigAttributeError, ConfigKeyError
 from tensordict import NonTensorStack, TensorDict
 
 import transfer_queue as tq
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 logger = logging.getLogger(__name__)
+
+STANDARD_SIZE_LABELS: dict[tuple[int, int, int], str] = {
+    (1024, 9, 8192): "Small",
+    (4096, 15, 32768): "Medium",
+    (8192, 18, 100000): "Large",
+}
 
 
 def create_test_case(
@@ -458,16 +466,7 @@ class TQThroughputTester:
     def _default_label(self) -> str:
         """Derive a descriptive display label from the resolved backend configuration."""
         if self.backend == "SimpleStorage":
-            pt_cfg = self.full_config["backend"].get("SimpleStorage", {}).get("payload_transfer") or {}
-            pt_backend = str(pt_cfg.get("backend", "zmq")).lower()
-            if pt_backend == "zmq":
-                return "SimpleStorage (ZMQ)"
-            if pt_backend == "mooncake_te":
-                proto = str((pt_cfg.get("mooncake_te") or {}).get("protocol", "auto")).upper()
-                if proto in {"RDMA", "TCP"}:
-                    return f"SimpleStorage (MooncakeTE {proto})"
-                return "SimpleStorage (MooncakeTE)"
-            return f"SimpleStorage ({pt_backend})"
+            return "SimpleStorage (ZMQ)"
         if self.backend == "MooncakeStore":
             if self.use_gdr:
                 return "MooncakeStore (GDR)"
@@ -476,6 +475,29 @@ class TQThroughputTester:
         if self.backend == "Yuanrong":
             return "openYuanrong"
         return self.backend
+
+    @staticmethod
+    def _validate_and_merge_overrides(config: Any, overrides: list[str]) -> Any:
+        """Validate dotlist overrides against the known config schema and merge into ``config``."""
+        for item in overrides:
+            if "=" not in item:
+                raise ValueError(f"Invalid --override {item!r}: expected 'key=value' format")
+
+        override_cfg = OmegaConf.from_dotlist(overrides)
+        default_cfg_path = Path(tq.__file__).resolve().parent / "config.yaml"
+        schema_cfg = OmegaConf.merge(OmegaConf.load(default_cfg_path), config) if default_cfg_path.is_file() else config
+        schema_cfg = OmegaConf.create(OmegaConf.to_container(schema_cfg, resolve=False))
+        OmegaConf.set_struct(schema_cfg, True)
+        # Allow arbitrary key/value entries inside free-form env-var maps (e.g. Yuanrong.ucx_env_vars).
+        yuanrong_cfg = schema_cfg.get("backend", {}).get("Yuanrong")
+        if yuanrong_cfg is not None and "ucx_env_vars" in yuanrong_cfg and yuanrong_cfg["ucx_env_vars"] is not None:
+            OmegaConf.set_struct(yuanrong_cfg["ucx_env_vars"], False)
+        try:
+            OmegaConf.merge(schema_cfg, override_cfg)
+        except (ConfigAttributeError, ConfigKeyError) as exc:
+            raise ValueError(f"Unknown config key in --override {overrides}: {exc}") from exc
+
+        return OmegaConf.merge(config, override_cfg)
 
     def _prepare_config(self) -> dict[str, Any]:
         """Prepare the config by directly reading the backend_config file.
@@ -487,8 +509,12 @@ class TQThroughputTester:
         config = OmegaConf.load(self.backend_config_path)
 
         # Apply arbitrary OmegaConf dotlist overrides before explicit CLI flags.
+        has_total_storage_override = False
         if self.overrides:
-            config = OmegaConf.merge(config, OmegaConf.from_dotlist(self.overrides))
+            has_total_storage_override = any(
+                item.split("=", 1)[0].strip() == "backend.SimpleStorage.total_storage_size" for item in self.overrides
+            )
+            config = self._validate_and_merge_overrides(config, self.overrides)
             logger.info(f"Applied config overrides: {self.overrides}")
 
         # Override storage_backend if specified via CLI
@@ -500,9 +526,9 @@ class TQThroughputTester:
             config.controller.backend = self.controller_backend_override
             logger.info(f"Overriding controller.backend to: {self.controller_backend_override}")
 
-        # If backend.storage_backend is SimpleStorage, override total_storage_size
+        # Auto-size SimpleStorage capacity unless the user explicitly overrode total_storage_size.
         total_storage_size = self.global_batch_size * self.num_test_iterations
-        if config.backend.storage_backend == "SimpleStorage":
+        if config.backend.storage_backend == "SimpleStorage" and not has_total_storage_override:
             config.backend.SimpleStorage.total_storage_size = total_storage_size
 
         # Inter-node MooncakeStore clients on the worker cannot reach a loopback address bound on head.
@@ -681,7 +707,11 @@ class TQThroughputTester:
         logger.info("=" * 60)
 
         # Return results (only Gb/s for CSV, not GB/s)
-        size_label = self.size_label or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
+        size_label = (
+            self.size_label
+            or STANDARD_SIZE_LABELS.get((self.global_batch_size, self.field_num, self.seq_len))
+            or f"{self.global_batch_size}x{self.field_num}x{self.seq_len}"
+        )
         return {
             "label": self.label,
             "workload": "Complex" if self.use_complex_case else "Simple",
@@ -799,8 +829,9 @@ def main() -> None:
         action="append",
         default=[],
         help=(
-            "OmegaConf dotlist config override "
-            "(repeatable, e.g. backend.SimpleStorage.payload_transfer.backend=mooncake_te)"
+            "Validated OmegaConf dotlist config override "
+            "(repeatable, e.g. backend.MooncakeStore.protocol=tcp or "
+            "backend.SimpleStorage.num_data_storage_units=8)"
         ),
     )
     parser.add_argument(

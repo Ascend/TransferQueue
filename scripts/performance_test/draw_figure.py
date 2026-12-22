@@ -19,12 +19,17 @@
 from __future__ import annotations
 
 import argparse
+import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import matplotlib.pyplot as plt
+import matplotlib
 import numpy as np
 import pandas as pd
+from matplotlib.patches import Patch
+
+if TYPE_CHECKING:
+    from matplotlib.axes import Axes
 
 try:
     import seaborn as sns
@@ -46,8 +51,6 @@ SIZE_ORDER = ["Small", "Medium", "Large"]
 PREFERRED_LABEL_ORDER = [
     "Ray",
     "SimpleStorage (ZMQ)",
-    "SimpleStorage (MooncakeTE TCP)",
-    "SimpleStorage (MooncakeTE RDMA)",
     "openYuanrong",
     "MooncakeStore (TCP)",
     "MooncakeStore (RDMA)",
@@ -74,6 +77,8 @@ NPG_PALETTE = [
     "#7E6148",  # umber
     "#B09C85",  # sand
 ]
+
+GROUP_COLS = ["workload", "group", "size_label", "label"]
 
 
 def format_size(size_gb: float) -> str:
@@ -104,6 +109,8 @@ def format_badge(target: float, baseline: float) -> tuple[str, bool]:
     pct = (ratio - 1.0) * 100.0
     if ratio >= 2.0:
         return f"{ratio:.1f}×", True
+    if abs(pct) < 0.5:
+        return "0%", False
     if pct >= 1.5:
         return f"+{pct:.0f}%", True
     if pct <= -1.5:
@@ -127,8 +134,13 @@ def _ordered_unique(values: list[str], preferred: list[str]) -> list[str]:
     return ordered
 
 
-def load_results(results_dir: Path, drop_worst: int = 0) -> pd.DataFrame:
-    """Load per-run CSV files from ``results_dir``, optionally dropping the N slowest iterations."""
+def load_results(results_dir: Path, drop_worst: int = 0) -> tuple[pd.DataFrame, bool]:
+    """Load per-run CSV files from ``results_dir`` and optionally drop the N slowest iterations per config.
+
+    Returns:
+        ``(dataframe, dropped_any)`` where ``dropped_any`` is True if at least one
+        ``(workload, group, size_label, label)`` group had rows excluded by ``drop_worst``.
+    """
     if drop_worst < 0:
         raise ValueError(f"drop_worst must be >= 0, got {drop_worst}")
 
@@ -137,11 +149,15 @@ def load_results(results_dir: Path, drop_worst: int = 0) -> pd.DataFrame:
         raise FileNotFoundError(f"No CSV files found in {results_dir}")
 
     dfs = []
+    seen_sources: dict[tuple[str, str, str, str], list[str]] = {}
     for csv_file in csv_files:
         df = pd.read_csv(csv_file)
         missing = REQUIRED_COLUMNS - set(df.columns)
         if missing:
-            raise ValueError(f"{csv_file.name} is missing required columns: {sorted(missing)}")
+            raise ValueError(
+                f"{csv_file.name} is missing required columns {sorted(missing)} "
+                f"(expected perftest CSV with columns {sorted(REQUIRED_COLUMNS)})"
+            )
         if "group" not in df.columns:
             df["group"] = ""
         else:
@@ -149,14 +165,34 @@ def load_results(results_dir: Path, drop_worst: int = 0) -> pd.DataFrame:
         df["label"] = df["label"].astype(str)
         df["workload"] = df["workload"].astype(str)
         df["size_label"] = df["size_label"].astype(str)
-        if drop_worst > 0 and len(df) > drop_worst:
-            df = df.sort_values("total_gbit_per_sec").iloc[drop_worst:].copy()
+
+        for key in df[GROUP_COLS].drop_duplicates().itertuples(index=False, name=None):
+            seen_sources.setdefault(key, []).append(csv_file.name)
         dfs.append(df)
 
-    return pd.concat(dfs, ignore_index=True)
+    for key, files in seen_sources.items():
+        if len(files) > 1:
+            print(
+                f"Warning: config {key} appears in multiple CSV files {files}; rows will be combined.",
+                file=sys.stderr,
+            )
+
+    combined = pd.concat(dfs, ignore_index=True)
+    if drop_worst == 0:
+        return combined, False
+
+    dropped_any = False
+    trimmed = []
+    for _, grp_df in combined.groupby(GROUP_COLS, sort=False):
+        if len(grp_df) > drop_worst:
+            trimmed.append(grp_df.sort_values("total_gbit_per_sec").iloc[drop_worst:])
+            dropped_any = True
+        else:
+            trimmed.append(grp_df)
+    return pd.concat(trimmed, ignore_index=True), dropped_any
 
 
-def _style_axis(ax: plt.Axes) -> None:
+def _style_axis(ax: Axes) -> None:
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.spines["left"].set_color("#BDBDBD")
@@ -168,7 +204,7 @@ def _style_axis(ax: plt.Axes) -> None:
 
 
 def _plot_panel(
-    ax: plt.Axes,
+    ax: Axes,
     df_row: pd.DataFrame,
     metric_col: str,
     labels: list[str],
@@ -178,9 +214,9 @@ def _plot_panel(
     subtitle: str,
     ylabel: str,
     compare: tuple[str, str] | None,
+    group_order: list[str],
 ) -> None:
-    # Preserve group ordering so optional multi-section dividers stay contiguous.
-    groups = _ordered_unique(df_row["group"].tolist(), [])
+    groups = _ordered_unique(df_row["group"].tolist(), group_order)
     has_groups = len(groups) > 1
 
     x_keys: list[tuple[str, str]] = []
@@ -273,7 +309,6 @@ def _plot_panel(
 
     if compare is not None and compare[0] in means and compare[1] in means:
         base_label, target_label = compare
-        b_idx = labels.index(base_label)
         t_idx = labels.index(target_label)
         for i in range(n_groups):
             base_v = means[base_label][i]
@@ -283,15 +318,16 @@ def _plot_panel(
             badge, is_gain = format_badge(tgt_v, base_v)
             if not badge:
                 continue
-            mid_x = (x[i] + offsets[b_idx] + x[i] + offsets[t_idx]) / 2.0
-            pill_y = max(base_v + stds[base_label][i], tgt_v + stds[target_label][i]) + y_max * 0.088
+            # Anchor directly above the target bar so non-adjacent comparisons never overlap other bars.
+            target_x = x[i] + offsets[t_idx]
+            pill_y = tgt_v + stds[target_label][i] + y_max * 0.095
             ax.text(
-                mid_x,
+                target_x,
                 pill_y,
                 badge,
                 ha="center",
                 va="bottom",
-                fontsize=8.6,
+                fontsize=8.4,
                 fontweight="bold",
                 color="#1B7A2F" if is_gain else "#52606D",
                 bbox={
@@ -306,18 +342,17 @@ def _plot_panel(
     if has_groups:
         for div_x in divider_positions:
             ax.axvline(div_x, color="#BDBDBD", linestyle="--", linewidth=1.1, zorder=2)
-        for idx, (grp_name, cx) in enumerate(group_spans):
-            if grp_name:
-                ax.text(
-                    cx,
-                    y_max * 0.96,
-                    grp_name,
-                    ha="center",
-                    va="top",
-                    fontsize=9.6,
-                    fontweight="bold",
-                    color="#444444" if idx == 0 else "#9A3412",
-                )
+        for grp_name, cx in group_spans:
+            ax.text(
+                cx,
+                y_max * 0.96,
+                grp_name or "Default",
+                ha="center",
+                va="top",
+                fontsize=9.6,
+                fontweight="bold",
+                color="#334155",
+            )
 
     x_tick_labels = []
     for grp, sz in x_keys:
@@ -336,13 +371,18 @@ def _plot_panel(
     _style_axis(ax)
 
 
-def print_markdown_summary(df: pd.DataFrame, workloads: list[str], labels: list[str]) -> None:
+def print_markdown_summary(
+    df: pd.DataFrame,
+    workloads: list[str],
+    labels: list[str],
+    group_order: list[str],
+) -> None:
     """Print a copy-paste-ready Markdown summary table of mean ± std throughput."""
     print("\n| Workload | Group | Size | Backend | PUT (Gbps) | GET (Gbps) | Total (Gbps) |")
     print("|---|---|---|---|---:|---:|---:|")
     for wk in workloads:
         sub_wk = df[df["workload"] == wk]
-        for grp in _ordered_unique(sub_wk["group"].tolist(), []):
+        for grp in _ordered_unique(sub_wk["group"].tolist(), group_order):
             sub_g = sub_wk[sub_wk["group"] == grp]
             for sz in _ordered_sizes(sub_g):
                 size_gb = float(sub_g[sub_g["size_label"] == sz]["total_data_size_gb"].max())
@@ -359,7 +399,7 @@ def print_markdown_summary(df: pd.DataFrame, workloads: list[str], labels: list[
                     print(f"| {wk} | {grp or '-'} | {sz_disp} | {lbl} | {cols[0]} | {cols[1]} | {cols[2]} |")
 
 
-def _build_colors(labels: list[str], palette_name: str) -> dict[str, Any]:
+def _build_colors(labels: list[str], palette_name: str, plt_module: Any) -> dict[str, Any]:
     """Map each display label to a color (defaults to the Nature/NPG scientific palette)."""
     if palette_name == "npg":
         colors: dict[str, Any] = {}
@@ -376,7 +416,7 @@ def _build_colors(labels: list[str], palette_name: str) -> dict[str, Any]:
     if sns is not None:
         pal = [tuple(c[:3]) for c in sns.color_palette(palette_name, n_colors=n_colors)]
     else:
-        cmap = plt.get_cmap(palette_name)
+        cmap = plt_module.get_cmap(palette_name)
         if hasattr(cmap, "colors") and len(cmap.colors) >= n_colors:
             pal = [tuple(c[:3]) for c in cmap.colors[:n_colors]]
         else:
@@ -396,7 +436,7 @@ def main() -> None:
         "--drop_worst",
         type=int,
         default=0,
-        help="Exclude the N lowest-throughput iterations per CSV when rows > N (default: 0)",
+        help="Exclude the N lowest total_gbit_per_sec iterations per config group when rows > N (default: 0)",
     )
     parser.add_argument(
         "--output_name",
@@ -430,6 +470,12 @@ def main() -> None:
         help="Optional pair of labels to annotate with speedup badges (TARGET vs BASELINE)",
     )
     parser.add_argument(
+        "--group_order",
+        nargs="+",
+        default=None,
+        help="Optional left-to-right ordering for multi-group section headers",
+    )
+    parser.add_argument(
         "--show",
         action="store_true",
         default=False,
@@ -437,9 +483,10 @@ def main() -> None:
     )
     args = parser.parse_args()
 
-    df = load_results(args.results_dir, drop_worst=args.drop_worst)
+    df, dropped_any = load_results(args.results_dir, drop_worst=args.drop_worst)
     workloads = _ordered_unique(df["workload"].tolist(), WORKLOAD_ORDER)
     labels = _ordered_unique(df["label"].tolist(), PREFERRED_LABEL_ORDER)
+    group_order = list(args.group_order) if args.group_order else []
 
     compare_pair = tuple(args.compare) if args.compare else None
     if compare_pair is not None:
@@ -447,10 +494,12 @@ def main() -> None:
         if missing_labels:
             raise ValueError(f"--compare label(s) {missing_labels} not found in CSV labels: {labels}")
 
+    # Select headless Agg backend before importing pyplot so stale DISPLAY env vars cannot fail import.
     if not args.show:
-        plt.switch_backend("Agg")
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
 
-    colors = _build_colors(labels, args.palette)
+    colors = _build_colors(labels, args.palette, plt)
 
     n_rows = len(workloads)
     n_cols = len(METRICS)
@@ -477,16 +526,17 @@ def main() -> None:
                 subtitle=col_sub if r_idx == 0 else "",
                 ylabel=row_ylabel if c_idx == 0 else "",
                 compare=compare_pair,
+                group_order=group_order,
             )
 
-    handles, legend_labels = axes[0, 0].get_legend_handles_labels()
-    n_leg = len(legend_labels)
+    handles = [Patch(facecolor=colors[lbl], edgecolor="white", linewidth=0.8, label=lbl) for lbl in labels]
+    n_leg = len(labels)
     legend_ncol = n_leg if n_leg <= 5 else (n_leg + 1) // 2
     legend_rows = (n_leg + legend_ncol - 1) // legend_ncol
 
     subtitle_text = args.subtitle
-    if not subtitle_text and args.drop_worst > 0:
-        subtitle_text = f"Drop-Worst-{args.drop_worst} Mean ± SD"
+    if not subtitle_text and dropped_any:
+        subtitle_text = f"Drop-Worst-{args.drop_worst} (by Total) Mean ± SD"
     if compare_pair:
         badge_note = f"Badges = {compare_pair[1]} vs {compare_pair[0]}"
         subtitle_text = f"{subtitle_text} · {badge_note}" if subtitle_text else badge_note
@@ -502,7 +552,7 @@ def main() -> None:
 
     fig.legend(
         handles,
-        legend_labels,
+        labels,
         loc="upper center",
         bbox_to_anchor=(0.5, legend_y),
         ncol=legend_ncol,
@@ -524,8 +574,8 @@ def main() -> None:
     else:
         plt.close(fig)
 
-    print(f"Performance comparison plots saved as '{png_path.name}' and '{pdf_path.name}'")
-    print_markdown_summary(df, workloads, labels)
+    print(f"Performance comparison plots saved to '{png_path}' and '{pdf_path}'")
+    print_markdown_summary(df, workloads, labels, group_order)
 
 
 if __name__ == "__main__":
