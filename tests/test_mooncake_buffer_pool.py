@@ -21,6 +21,7 @@ of one fixed arena and reused, exhaustion raises, a buffer cannot be returned wh
 exported view of it is alive, and the pool cannot close while a buffer is out on loan.
 """
 
+import asyncio
 import ctypes
 import logging
 import threading
@@ -29,8 +30,11 @@ import weakref
 import numpy as np
 import pytest
 import torch
+from tensordict import TensorDict
 
+from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage.clients import mooncake_client as mcc
+from transfer_queue.storage.managers.mooncake_manager import MooncakeStorageManager
 
 LOGGER_NAME = "transfer_queue.storage.clients.mooncake_client"
 ALIGN = 256
@@ -260,6 +264,61 @@ def test_reads_land_in_pooled_buffer(store, monkeypatch):
     # The whole point: no registration on the data path, and no buffer left on loan.
     assert store.registered == []
     assert len(pool.acquired) == 1 and pool.returned == 1 and pool.active == {}
+
+
+@pytest.mark.parametrize("capacity", [None, 1], ids=["pooled", "pool_miss"])
+@pytest.mark.parametrize("with_grid", [False, True], ids=["all_packed", "mixed"])
+def test_get_reads_into_final_fields(store, monkeypatch, capacity, with_grid):
+    client, pool = make_client_and_pool(monkeypatch, local_buffer_size=4096, capacity=capacity)
+    monkeypatch.setattr(mcc.StorageClientFactory, "create", lambda *_: client)
+    monkeypatch.setattr(MooncakeStorageManager, "_connect_to_controller", lambda self: None)
+    get = client.get
+    received_rows = {}
+
+    def record_rows(*args, **kwargs):
+        keys = kwargs["keys"] if "keys" in kwargs else args[0]
+        values = get(*args, **kwargs)
+        received_rows.update(zip(keys, values, strict=True))
+        return values
+
+    monkeypatch.setattr(client, "get", record_rows)
+    data = TensorDict(
+        {
+            "matrix": torch.arange(24).reshape(2, 3, 4),
+            "score": torch.tensor([0.5, 1.5]),
+            "scalar": torch.nested.nested_tensor([torch.tensor(7), torch.tensor(9)], layout=torch.strided),
+            "tokens": torch.nested.nested_tensor([[1, 2], [3]], layout=torch.jagged),
+        },
+        batch_size=2,
+    )
+    if with_grid:
+        data["grid"] = torch.nested.nested_tensor([torch.arange(4).view(2, 2), torch.arange(3).view(1, 3)])
+
+    metadata = BatchMeta(global_indexes=[5, 2], partition_ids=["p", "p"]).add_fields(data)
+    for name, column in data.items():
+        for index, row in zip(metadata.global_indexes, column.unbind(), strict=True):
+            store.objects[f"{index}@{name}"] = row.numpy().tobytes()
+
+    manager = MooncakeStorageManager(None, {})
+    try:
+        result = asyncio.run(manager.get_data(metadata))
+    finally:
+        manager.close()
+
+    assert result["matrix"].offsets().tolist() == [0, 3, 6]
+    # PUT records dense 1-D columns as length-one rows, while nested scalars keep shape ().
+    assert result["score"].offsets().tolist() == [0, 1, 2]
+    assert not result["scalar"].is_nested
+    assert result["tokens"].offsets().tolist() == [0, 2, 3]
+    for name, column in data.items():
+        expected = column.unsqueeze(-1) if name == "score" else column
+        for index, got, want in zip(metadata.global_indexes, result[name].unbind(), expected.unbind(), strict=True):
+            assert torch.equal(got, want)
+            # Only grid needs the regular packer because its trailing dimension varies.
+            if name != "grid":
+                assert got.data_ptr() == received_rows[f"{index}@{name}"].data_ptr()
+    assert bool(store.registered) == (capacity == 1)
+    assert pool.closed and len(pool.acquired) == pool.returned
 
 
 def test_pool_budget_is_capped_by_the_registered_local_buffer(store, monkeypatch):
