@@ -31,6 +31,7 @@ from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.storage.exceptions import StorageKeyNotFoundError
 from transfer_queue.storage.managers.base import StorageManager, StorageManagerFactory
 from transfer_queue.storage.payload_transfer import (
+    DirectTensorDestination,
     Operation,
     PayloadPeerInfo,
     PayloadReply,
@@ -41,6 +42,7 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import _pack_tensor_values
@@ -190,6 +192,67 @@ class _ReadMapping(NamedTuple):
     global_index: int
     parser_arg: Any
     output_positions: list[int]
+
+
+class _RoutedGetRequest(NamedTuple):
+    """Single StorageUnit GET request after hash routing."""
+
+    su_id: str
+    global_indexes: list[int]
+    fields: tuple[str, ...]
+    rows: list[_ReadMapping]
+
+    def destinations(self, columns: dict[str, Column]) -> dict[str, DirectTensorDestination] | None:
+        """Build per-field direct destinations sharing this SU request's output row positions."""
+        fields = [f for f in self.fields if f in columns]
+        if not fields:
+            return None
+        # For aligned kv_link groups, write only slot 0 per group; Column.finish() broadcasts the rest.
+        rows = tuple(row.output_positions[0] for row in self.rows)
+        # Compress equal-step positions into a range so the codec takes its O(1) 1-D/2-D slice path.
+        step = rows[1] - rows[0] if len(rows) > 1 else 1
+        positions: range | tuple[int, ...] = rows
+        if step > 0 and all(pos == rows[0] + i * step for i, pos in enumerate(rows)):
+            positions = range(rows[0], rows[-1] + 1, step)
+        return {f: DirectTensorDestination(columns[f], positions) for f in fields}
+
+
+def _request_group_size(rows: list[_ReadMapping]) -> int:
+    """Return the uniform output fan-out group size for one routed SU request, or ``0`` if ineligible.
+
+    ``1`` denotes 1-to-1 rows (any order, uniform or ragged). ``G > 1`` denotes aligned fixed-size
+    contiguous ``kv_link`` groups ``[k*G, ..., (k+1)*G - 1]`` eligible for post-receive bulk
+    broadcast ``grouped[:, 1:].copy_(grouped[:, :1])`` on uniform fields.
+    """
+    group_size = len(rows[0].output_positions)
+    if group_size == 1:
+        return 1 if all(len(r.output_positions) == 1 for r in rows) else 0
+    if group_size > 1 and all(
+        len(r.output_positions) == group_size
+        and r.output_positions[0] % group_size == 0
+        and r.output_positions[-1] - r.output_positions[0] == group_size - 1
+        for r in rows
+    ):
+        return group_size
+    return 0
+
+
+def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGetRequest]) -> dict[str, Column]:
+    """Allocate a column only if all its requests agree on the output group size."""
+    groups: dict[str, int] = {}
+    for req in routed_requests:
+        size = _request_group_size(req.rows)
+        for field in req.fields:
+            if groups.setdefault(field, size) != size:
+                groups[field] = 0
+
+    columns = {}
+    for field, group_size in groups.items():
+        if group_size and metadata.size % group_size == 0:
+            column = Column.allocate(metadata.field_schema.get(field), metadata.size, group_size)
+            if column is not None:
+                columns[field] = column
+    return columns
 
 
 @StorageManagerFactory.register("SimpleStorage")
@@ -632,6 +695,7 @@ class AsyncSimpleStorageManager(StorageManager):
         params: dict[str, Any],
         *,
         data: dict[str, Any] | None = None,
+        destinations: dict[str, DirectTensorDestination] | None = None,
         max_attempts: int = 1,
     ) -> PayloadReply:
         """Send one payload request to ``target``, retrying transient transport errors up to ``max_attempts``."""
@@ -645,7 +709,10 @@ class AsyncSimpleStorageManager(StorageManager):
             started = time.perf_counter()
             try:
                 peer = self._payload_peers[target]
-                reply = await self.payload_transfer.request(peer, header, send=data)
+                if destinations is not None:
+                    reply = await self.payload_transfer.request(peer, header, send=data, destinations=destinations)
+                else:
+                    reply = await self.payload_transfer.request(peer, header, send=data)
                 break
             except StorageRejected as exc:
                 endpoint = self._describe_storage_unit(target)
@@ -812,22 +879,26 @@ class AsyncSimpleStorageManager(StorageManager):
                     rows_by_fields[fields].append(linked_rows[linked])
                 linked_rows[linked].output_positions.append(pos)
 
-        requests = []
-        tasks = []
-        for fields, rows in rows_by_fields.items():
-            routing = self._group_by_hash([row.global_index for row in rows])
-            for su_id, group in routing.items():
-                unit_rows = [rows[p] for p in group.batch_positions]
-                requests.append((fields, unit_rows))
-                tasks.append(
-                    self._get_from_single_storage_unit(
-                        group.global_indexes,
-                        list(fields),
-                        target_storage_unit=su_id,
-                        data_parser=data_parser,
-                        parser_args=None if parser_args is None else [row.parser_arg for row in unit_rows],
-                    )
-                )
+        use_direct_get = data_parser is None and bool(
+            getattr(getattr(self, "payload_transfer", None), "supports_direct_get", False)
+        )
+        routed_requests: list[_RoutedGetRequest] = [
+            _RoutedGetRequest(su_id, group.global_indexes, fields, [rows[p] for p in group.batch_positions])
+            for fields, rows in rows_by_fields.items()
+            for su_id, group in self._group_by_hash([row.global_index for row in rows]).items()
+        ]
+        columns = _preallocate_get_fields(metadata, routed_requests) if use_direct_get else {}
+        tasks = [
+            self._get_from_single_storage_unit(
+                req.global_indexes,
+                list(req.fields),
+                target_storage_unit=req.su_id,
+                data_parser=data_parser,
+                parser_args=None if parser_args is None else [row.parser_arg for row in req.rows],
+                destinations=req.destinations(columns) if columns else None,
+            )
+            for req in routed_requests
+        ]
         try:
             results = await asyncio.gather(*tasks)
         except Exception as e:
@@ -838,20 +909,44 @@ class AsyncSimpleStorageManager(StorageManager):
                 f"[{self.storage_manager_id}]: get_data failed. "
                 f"partition_id={metadata.partition_ids[0]}, "
                 f"num_samples={metadata.size}, "
-                f"num_requests={len(requests)}, "
+                f"num_requests={len(routed_requests)}, "
                 f"error={type(e).__name__}: {e}"
             )
             raise
 
-        ordered_data: dict[str, list[Any]] = {field: [None] * metadata.size for field in metadata.field_names}
-        for (fields, rows), (_, su_data) in zip(requests, results, strict=True):
-            for field in fields:
-                for row, value in zip(rows, su_data[field], strict=True):
-                    for pos in row.output_positions:
-                        ordered_data[field][pos] = value
+        # _get_from_single_storage_unit already verified every requested field is in exactly one of
+        # reply.direct_fields or reply.payload, so any appearance in reply.payload means at least
+        # one SU fell back and we must repack that field (combining successful direct rows + slabs).
+        direct_fields = set(columns)
+        if columns:
+            for reply in results:
+                if reply.payload:
+                    direct_fields.difference_update(reply.payload)
 
-        tensor_data = {field: self._pack_field_values(v) for field, v in ordered_data.items()}
+        fallback: dict[str, list[Any]] = {
+            field: [None] * metadata.size for field in metadata.field_names if field not in direct_fields
+        }
+        if fallback:
+            for req, reply in zip(routed_requests, results, strict=True):
+                for field in req.fields:
+                    if field not in fallback:
+                        continue
+                    if field in reply.direct_fields:
+                        values = (columns[field].row(row.output_positions[0]) for row in req.rows)
+                    else:
+                        assert reply.payload is not None
+                        values = reply.payload.pop(field)
+                    for row, value in zip(req.rows, values, strict=True):
+                        for pos in row.output_positions:
+                            fallback[field][pos] = value
+        packed = {field: columns[field].finish() for field in direct_fields}
+        # Free reply containers and abandoned preallocated columns before repacking fallback fields.
+        del results, columns
 
+        tensor_data = {
+            field: packed[field] if field in packed else self._pack_field_values(fallback.pop(field))
+            for field in metadata.field_names
+        }
         return TensorDict(tensor_data, batch_size=len(metadata))
 
     async def _get_from_single_storage_unit(
@@ -861,7 +956,8 @@ class AsyncSimpleStorageManager(StorageManager):
         target_storage_unit: str,
         data_parser: Callable[[Any, Any], Any] | None = None,
         parser_args: list | None = None,
-    ):
+        destinations: dict[str, DirectTensorDestination] | None = None,
+    ) -> PayloadReply:
         """Get data from a single SU by global index keys."""
         # Parser-backed gets are not replayed, matching put: the public API does not constrain parser side effects.
         reply = await self._request_payload(
@@ -873,9 +969,19 @@ class AsyncSimpleStorageManager(StorageManager):
                 "data_parser": data_parser,
                 "parser_args": parser_args,
             },
+            destinations=destinations,
             max_attempts=1 if data_parser is not None else TQ_SIMPLE_STORAGE_MAX_ATTEMPTS,
         )
-        return fields, reply.payload
+        if destinations or reply.direct_fields:
+            direct = reply.direct_fields
+            ordinary = (reply.payload or {}).keys()
+            if (
+                not direct.issubset(destinations or ())
+                or not direct.isdisjoint(ordinary)
+                or direct | ordinary != set(fields)
+            ):
+                raise ValueError(f"Inconsistent direct GET reply from {target_storage_unit} for {fields}")
+        return reply
 
     async def clear_data(self, metadata: BatchMeta, fields: list[str] | None = None) -> None:
         """Clear data in remote StorageUnit.

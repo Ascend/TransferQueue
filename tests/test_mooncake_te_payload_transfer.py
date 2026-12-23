@@ -36,10 +36,19 @@ import numpy as np
 import pytest
 import torch
 from omegaconf import OmegaConf
+from tensordict import NonTensorStack, TensorDict
 
+from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.storage.managers import base as mgr_base
-from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
+from transfer_queue.storage.managers.simple_storage_manager import (
+    AsyncSimpleStorageManager,
+    _preallocate_get_fields,
+    _ReadMapping,
+    _request_group_size,
+    _RoutedGetRequest,
+)
 from transfer_queue.storage.payload_transfer import (
+    DirectTensorDestination,
     MooncakeTEPayloadTransfer,
     Operation,
     PayloadPeerInfo,
@@ -54,6 +63,7 @@ from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     prepare_payload_plan,
 )
+from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.storage.payload_transfer.mooncake_te import server as mc_server
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
 from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
@@ -63,6 +73,7 @@ from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     read_signaling_frame,
     write_signaling_frame,
 )
+from transfer_queue.storage.simple_storage import StorageUnitData
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.rdma_utils import RdmaDeviceInfo
@@ -1202,4 +1213,444 @@ async def test_server_slow_client_reply_cleanup(monkeypatch, scenario):
                 slow.close()
                 await slow.wait_closed()
             cli_ok.shutdown()
+            srv.shutdown()
+
+
+# =============================================================================
+# 6. Direct-Into-Final-Field GET Assembly
+# =============================================================================
+
+
+def test_codec_direct_destinations_coalescing_and_fallback():
+    """PayloadAssembler binds 1-D, 2-D strided, and scatter spans in place and falls back cleanly on mismatch."""
+    src_strided = [torch.arange(i * 128, (i + 1) * 128, dtype=torch.bfloat16) for i in range(4)]
+    src_ragged = [
+        torch.arange(10, dtype=torch.int64),
+        torch.empty((0,), dtype=torch.int64),
+        torch.arange(10, 26, dtype=torch.int64),
+    ]
+    # Shuffled variable-length rows (with empty rows) exercise _ScatterSpan and split_with_sizes_copy.
+    src_scattered = [
+        torch.arange(100, 119, dtype=torch.int64),
+        torch.empty((0,), dtype=torch.int64),
+        torch.arange(200, 207, dtype=torch.int64),
+        torch.arange(300, 331, dtype=torch.int64),
+    ]
+    # >= 2 MiB strided payload exercises the multi-threaded torch.copy_() path in _copy_into_strided_u8.
+    src_large = [torch.full((64, 4096), float(i + 1), dtype=torch.float32) for i in range(3)]
+    src_bad_shape = [torch.arange(6, dtype=torch.float32), torch.arange(6, 12, dtype=torch.float32)]
+    src_bad_dtype = [torch.arange(4, dtype=torch.int32), torch.arange(4, 8, dtype=torch.int32)]
+    src_rev = [torch.arange(i * 16, (i + 1) * 16, dtype=torch.int32) for i in range(4)]
+    src_oob = [torch.arange(i * 8, (i + 1) * 8, dtype=torch.float32) for i in range(3)]
+
+    plan = prepare_payload_plan(
+        {
+            "strided": src_strided,
+            "ragged": src_ragged,
+            "scattered": src_scattered,
+            "large_strided": src_large,
+            "rev_range": src_rev,
+            "bad_shape": src_bad_shape,
+            "bad_dtype": src_bad_dtype,
+            "oob_range": src_oob,
+            "neg_tuple": src_oob,
+        }
+    )
+    try:
+        for chunk_size, readonly in ((257, False), (plan.total_bytes, False), (257, True), (plan.total_bytes, True)):
+            strided_dest = DirectTensorDestination(Column((16, 128), torch.bfloat16), range(1, 16, 4))
+            strided_backing = strided_dest.column.values.zero_()
+            ragged_dest = DirectTensorDestination(Column((26,), torch.int64, (0, 10, 10, 26)), range(3))
+            scatter_dest = DirectTensorDestination(
+                Column((73,), torch.int64, (0, 31, 36, 43, 54, 73, 73)), (4, 5, 2, 0)
+            )
+            sp = scatter_dest.column.values.fill_(-9).split([31, 5, 7, 11, 19])
+            large_dest = DirectTensorDestination(Column((9, 64, 4096), torch.float32), range(0, 9, 3))
+            large_backing = large_dest.column.values.zero_()
+            rev_dest = DirectTensorDestination(Column((4, 16), torch.int32), range(3, -1, -1))
+            rev_dest.column.values.zero_()
+            wrong_shape = Column((2, 5), torch.float32)
+            wrong_dtype = Column((2, 4), torch.int64)
+            oob_col = Column((4, 8), torch.float32)
+            neg_col = Column((4, 8), torch.float32)
+            wrong_shape.values.fill_(-1)
+            wrong_dtype.values.fill_(-1)
+            oob_col.values.fill_(-1)
+            neg_col.values.fill_(-1)
+
+            asm = PayloadAssembler(
+                plan.layout,
+                expected_total_bytes=plan.total_bytes,
+                destinations={
+                    "strided": strided_dest,
+                    "ragged": ragged_dest,
+                    "scattered": scatter_dest,
+                    "large_strided": large_dest,
+                    "rev_range": rev_dest,
+                    "bad_shape": DirectTensorDestination(wrong_shape, range(2)),
+                    "bad_dtype": DirectTensorDestination(wrong_dtype, range(2)),
+                    "oob_range": DirectTensorDestination(oob_col, range(0, 6, 2)),
+                    "neg_tuple": DirectTensorDestination(neg_col, (-1, 0, 1)),
+                },
+            )
+            scratch = bytearray(chunk_size)
+            for off in range(0, plan.total_bytes, chunk_size):
+                take = min(chunk_size, plan.total_bytes - off)
+                with memoryview(scratch)[:take] as mv:
+                    plan.write_slice(mv, off, take)
+                    if readonly:
+                        with memoryview(bytes(mv)) as ro_mv:
+                            asm.consume_slice(ro_mv, off, take)
+                    else:
+                        asm.consume_slice(mv, off, take)
+                    mv[:] = b"\x00" * take
+            reply = asm.finish_get({}, plan.total_bytes)
+            assert reply.direct_fields == {"strided", "ragged", "scattered", "large_strided", "rev_range"}
+            out = reply.payload
+            assert out is not None and set(out) == {"bad_shape", "bad_dtype", "oob_range", "neg_tuple"}
+
+            for key, dest, expected in (
+                ("strided", strided_dest, src_strided),
+                ("ragged", ragged_dest, src_ragged),
+                ("scattered", scatter_dest, src_scattered),
+                ("large_strided", large_dest, src_large),
+                ("rev_range", rev_dest, src_rev),
+            ):
+                assert key in reply.direct_fields
+                for pos, e in zip(dest.positions, expected, strict=True):
+                    torch.testing.assert_close(dest.column.row(pos), e)
+            assert torch.all(strided_backing[[r for r in range(16) if r not in (1, 5, 9, 13)]] == 0)
+            assert torch.all(large_backing[[r for r in range(9) if r not in (0, 3, 6)]] == 0)
+            assert torch.all(sp[1] == -9) and torch.all(sp[3] == -9)
+
+            for key, bad_rows, expected in (
+                ("bad_shape", wrong_shape.values, src_bad_shape),
+                ("bad_dtype", wrong_dtype.values, src_bad_dtype),
+                ("oob_range", oob_col.values, src_oob),
+                ("neg_tuple", neg_col.values, src_oob),
+            ):
+                assert isinstance(out[key], list)
+                assert all(torch.all(d == -1) for d in bad_rows)
+                for g, e in zip(out[key], expected, strict=True):
+                    torch.testing.assert_close(g, e)
+    finally:
+        plan.close()
+
+
+def test_direct_get_nonpositive_batch_size():
+    """Skip preallocation when there are no rows to receive."""
+    assert Column.allocate({"dtype": torch.int64, "per_sample_shapes": []}, 0, 1) is None
+    assert Column.allocate({"dtype": torch.int64, "shape": (4,)}, -1, 1) is None
+
+
+@pytest.mark.parametrize("shapes", [[(0, 2)] * 3, [(2, 0), (0, 0), (5, 0)]])
+def test_direct_get_empty_column(shapes):
+    """Zero bytes still complete a field and preserve each row's shape."""
+    column = Column.allocate({"dtype": torch.int64, "per_sample_shapes": shapes}, len(shapes), 1)
+    assert column is not None
+    rows = [torch.empty(shape, dtype=torch.int64) for shape in shapes]
+    plan = prepare_payload_plan({"empty": rows})
+    try:
+        dest = DirectTensorDestination(column, range(len(rows)))
+        asm = PayloadAssembler(plan.layout, destinations={"empty": dest}, expected_total_bytes=0)
+        reply = asm.finish_get({}, 0)
+        assert reply.direct_fields == {"empty"} and reply.payload == {}
+        assert [tuple(t.shape) for t in column.finish().unbind()] == shapes
+    finally:
+        plan.close()
+
+
+def test_direct_get_layout_gating():
+    """Verify Direct-GET preallocation admits 1-to-1 and regular kv_link layouts while skipping ineligible schemas."""
+    n = 8
+    fields = ("dense", "scalar", "ragged", "one_d", "promoted_1d", "trailing", "incomplete", "non_tensor")
+    schema: dict[str, dict[str, Any]] = {
+        "dense": {"dtype": torch.float32, "shape": (4, 8), "is_nested": False, "is_non_tensor": False},
+        "scalar": {"dtype": torch.int64, "shape": (), "is_nested": False, "is_non_tensor": False},
+        "ragged": {
+            "dtype": torch.float32,
+            "shape": None,
+            "is_nested": True,
+            "is_non_tensor": False,
+            "per_sample_shapes": [(i,) for i in range(n)],
+        },
+        "one_d": {"dtype": torch.float32, "shape": (1,), "is_nested": False, "is_non_tensor": False},
+        "promoted_1d": {
+            "dtype": torch.float32,
+            "shape": None,
+            "is_nested": True,
+            "is_non_tensor": False,
+            "per_sample_shapes": [(1,)] * n,
+        },
+        "trailing": {
+            "dtype": torch.float32,
+            "shape": None,
+            "is_nested": True,
+            "is_non_tensor": False,
+            "per_sample_shapes": [(2, (i % 3) + 1) for i in range(n)],
+        },
+        "incomplete": {"dtype": torch.float32, "shape": (None, 4), "is_nested": False, "is_non_tensor": False},
+        "non_tensor": {"dtype": None, "shape": None, "is_nested": False, "is_non_tensor": True},
+    }
+    meta = BatchMeta(global_indexes=list(range(n)), partition_ids=["p0"] * n, field_schema=schema)
+
+    def _routed(pos_groups: list[list[list[int]]], req_fields: tuple[str, ...] = fields) -> list[_RoutedGetRequest]:
+        reqs = []
+        for idx, group in enumerate(pos_groups):
+            rows = [_ReadMapping(p[0], None, p) for p in group]
+            reqs.append(_RoutedGetRequest(f"su-{idx}", [r.global_index for r in rows], req_fields, rows))
+        return reqs
+
+    # Multi-SU strided and shuffled 1-to-1 both admit dense + scalar + ragged; ambiguous (1,) and trailing stay skipped.
+    for routed in (
+        _routed([[[0], [2], [4], [6]], [[1], [3], [5], [7]]]),
+        _routed([[[7], [0], [4], [3]], [[5], [2], [1], [6]]]),
+    ):
+        packed = _preallocate_get_fields(meta, routed)
+        assert set(packed) == {"dense", "scalar", "ragged"}
+
+    # Aligned fixed-size contiguous kv_link groups (even in shuffled group order) admit uniform bulk broadcast
+    # while skipping ragged kv_link; mixed, irregular, or interleaved fan-out groups fall back cleanly.
+    regular_linked = _routed([[[4, 5], [0, 1]], [[6, 7], [2, 3]]], req_fields=("dense", "ragged"))
+    packed_linked = _preallocate_get_fields(meta, regular_linked)
+    assert set(packed_linked) == {"dense"} and packed_linked["dense"].group_size == 2
+
+    # Each SU has aligned groups, but broadcasting the whole field requires a common group size.
+    mixed_group_sizes = _routed([[[0, 1], [2, 3]], [[4, 5, 6, 7]]], req_fields=("dense",))
+    assert all(_request_group_size(req.rows) > 0 for req in mixed_group_sizes)
+    assert _preallocate_get_fields(meta, mixed_group_sizes) == {}
+
+    irregular_linked = _routed([[[0, 1, 2], [5, 6, 7]], [[3, 4]]], req_fields=("dense",))
+    interleaved_linked = _routed([[[0, 2], [4, 6]], [[1, 3], [5, 7]]], req_fields=("dense",))
+    assert _preallocate_get_fields(meta, irregular_linked) == {}
+    assert _preallocate_get_fields(meta, interleaved_linked) == {}
+
+
+@pytest.mark.asyncio
+async def test_manager_direct_get_e2e_fallbacks_and_retry(monkeypatch):
+    """End-to-end 4-SU MooncakeTE GET: RDMA/inline direct unpack, key order, partial fallback, parser, and retry."""
+    fabric = FakeRdmaFabric()
+    num_su, batch_size = 4, 12
+    su_stores = {f"su-{i}": StorageUnitData(storage_size=None) for i in range(num_su)}
+    srvs: dict[str, MooncakeTEPayloadTransfer] = {}
+    peers: dict[str, PayloadPeerInfo] = {}
+    su1_hook: list[Any] = [None]
+
+    def _make_handler(store: StorageUnitData, *, is_su1: bool = False):
+        def _handle(h: RequestHeader, d: dict[str, Any] | None) -> PayloadReply:
+            idxs = h.params["global_indexes"]
+            if h.operation == Operation.PUT and d is not None:
+                store.put_data(d, idxs)
+                return PayloadReply(meta={"ok": True})
+            res = store.get_data(h.params["fields"], idxs)
+            if is_su1 and su1_hook[0] is not None:
+                res = su1_hook[0](res)
+            parser = h.params.get("data_parser")
+            if parser is not None:
+                res = parser(res, h.params.get("parser_args"))
+            return PayloadReply(meta={"ok": True}, payload=res)
+
+        return _handle
+
+    cli = _te("cli-direct-get", fabric, buffer_pool_bytes=256 * 1024, server_buffer_bytes=32 * 1024)
+    cli.start_client()
+    mgr: AsyncSimpleStorageManager | None = None
+    try:
+        for i in range(num_su):
+            su_id = f"su-{i}"
+            srv = _te(
+                su_id,
+                fabric,
+                buffer_pool_bytes=64 * 1024,
+                server_buffer_bytes=32 * 1024,
+                inline_threshold_bytes=1024,
+            )
+            srvs[su_id] = srv
+            peers[su_id] = srv.listen(
+                handle=_make_handler(su_stores[su_id], is_su1=(su_id == "su-1")), address="127.0.0.1"
+            )
+
+        ctrl = ZMQServerInfo(role=Role.CONTROLLER, id="ctrl-direct-get", ip="127.0.0.1", ports={"handshake_socket": 1})
+        su_infos = {
+            su_id: ZMQServerInfo(Role.STORAGE, su_id, "127.0.0.1", {"put_get_socket": 1000 + i})
+            for i, su_id in enumerate(srvs)
+        }
+        monkeypatch.setattr(mgr_base.StorageManager, "_connect_to_controller", lambda self: None)
+        with patch.object(PayloadTransferFactory, "create_client", return_value=cli):
+            mgr = AsyncSimpleStorageManager(
+                ctrl,
+                OmegaConf.create({"zmq_info": su_infos, "payload_peers": peers}, flags={"allow_objects": True}),
+            )
+
+        # 16 KiB/row x 3 rows/SU = 48 KiB/SU > 32 KiB server_buffer_bytes -> exercises multi-window RDMA.
+        dense_2d = torch.arange(batch_size * 32 * 128, dtype=torch.float32).reshape(batch_size, 32, 128)
+        ragged_rows = [
+            torch.arange(i * 100, i * 100 + 256 + (i % 5) * 37, dtype=torch.int64) for i in range(batch_size)
+        ]
+        scalar_rows = [torch.tensor(100 + i, dtype=torch.int64) for i in range(batch_size)]
+        str_rows = [f"sample-{i}" for i in range(batch_size)]
+        field_schema = extract_field_schema(
+            TensorDict(
+                {
+                    "a_strings": NonTensorStack(*str_rows),
+                    "dense_2d": dense_2d,
+                    "ragged_i64": torch.nested.as_nested_tensor(ragged_rows, layout=torch.jagged),
+                },
+                batch_size=batch_size,
+            )
+        )
+        field_schema["scalar_i64"] = {"dtype": torch.int64, "shape": (), "is_nested": False, "is_non_tensor": False}
+        for i in range(batch_size):
+            su_stores[f"su-{i % num_su}"].put_data(
+                {
+                    "a_strings": [str_rows[i]],
+                    "dense_2d": [dense_2d[i]],
+                    "ragged_i64": [ragged_rows[i]],
+                    "scalar_i64": [scalar_rows[i]],
+                },
+                [i],
+            )
+
+        packed_calls: list[int] = []
+        orig_pack = AsyncSimpleStorageManager._pack_field_values
+        monkeypatch.setattr(
+            AsyncSimpleStorageManager,
+            "_pack_field_values",
+            staticmethod(lambda vals: (packed_calls.append(len(vals)), orig_pack(vals))[1]),
+        )
+
+        # 1. Multi-window RDMA direct GET (shuffled ragged + uniform + scalar + string fallback) preserves key order.
+        order = [5, 0, 11, 2, 7, 1, 9, 4, 10, 3, 8, 6]
+        shuffled_schema = {
+            **field_schema,
+            "ragged_i64": {
+                **field_schema["ragged_i64"],
+                "per_sample_shapes": [tuple(ragged_rows[idx].shape) for idx in order],
+            },
+        }
+        meta = BatchMeta(global_indexes=order, partition_ids=["p0"] * batch_size, field_schema=shuffled_schema)
+        # Inference mode belongs to the caller. The copy worker must still be able to write the scattered rows.
+        for mode in (torch.enable_grad, torch.no_grad, torch.inference_mode):
+            packed_calls.clear()
+            with mode():
+                inference_mode = torch.is_inference_mode_enabled()
+                out = await mgr.get_data(meta)
+                assert torch.is_inference_mode_enabled() == inference_mode
+            assert not torch.is_inference_mode_enabled()
+            for name in ("dense_2d", "scalar_i64", "ragged_i64"):
+                assert out[name].is_inference() == inference_mode
+            assert packed_calls == [batch_size]  # only a_strings
+            assert list(out.keys()) == list(meta.field_names)
+            torch.testing.assert_close(out["dense_2d"].to_padded_tensor(0), dense_2d[order])
+            torch.testing.assert_close(out["scalar_i64"], torch.stack([scalar_rows[idx] for idx in order]))
+            for got_r, idx in zip(out["ragged_i64"].unbind(), order, strict=True):
+                torch.testing.assert_close(got_r, ragged_rows[idx])
+            assert list(out["a_strings"]) == [str_rows[idx] for idx in order]
+
+        # 2. Inline GET (<= 1 KiB/SU) and aligned fixed-size kv_link bulk broadcast (independent row storage).
+        packed_calls.clear()
+        inline_meta = BatchMeta(
+            global_indexes=list(range(batch_size)),
+            partition_ids=["p0"] * batch_size,
+            field_schema={"scalar_i64": field_schema["scalar_i64"]},
+        )
+        out_inline = await mgr.get_data(inline_meta)
+        assert packed_calls == []
+        torch.testing.assert_close(out_inline["scalar_i64"], torch.stack(scalar_rows))
+
+        packed_calls.clear()
+        linked_meta = BatchMeta(
+            global_indexes=list(range(batch_size)),
+            partition_ids=["p0"] * batch_size,
+            field_schema={"dense_2d": field_schema["dense_2d"], "scalar_i64": field_schema["scalar_i64"]},
+            _links=[{"dense_2d": pos // 3, "scalar_i64": pos // 3} for pos in range(batch_size)],
+        )
+        out_linked = await mgr.get_data(linked_meta)
+        assert packed_calls == []
+        for pos in range(batch_size):
+            torch.testing.assert_close(out_linked["dense_2d"][pos], dense_2d[pos // 3])
+            assert int(out_linked["scalar_i64"][pos]) == int(scalar_rows[pos // 3])
+        # Mutating one row in a broadcast group must not alias sibling rows.
+        out_linked["dense_2d"][0].fill_(-7.0)
+        torch.testing.assert_close(out_linked["dense_2d"][1], dense_2d[0])
+
+        # 3. Partial-SU shape mismatch (su-2 falls back while su-0/1/3 unpack directly) + data_parser bypass.
+        dense_meta = BatchMeta(
+            global_indexes=list(range(batch_size)),
+            partition_ids=["p0"] * batch_size,
+            field_schema={"dense_2d": field_schema["dense_2d"]},
+        )
+        saved_row2 = su_stores["su-2"].field_data["dense_2d"][2]
+        short_row2 = dense_2d[2, :20, :].clone()
+        su_stores["su-2"].field_data["dense_2d"][2] = short_row2
+        try:
+            packed_calls.clear()
+            out_partial = await mgr.get_data(dense_meta)
+            assert len(packed_calls) == 1
+            for idx, got in enumerate(out_partial["dense_2d"].unbind()):
+                torch.testing.assert_close(got, short_row2 if idx == 2 else dense_2d[idx])
+        finally:
+            su_stores["su-2"].field_data["dense_2d"][2] = saved_row2
+
+        packed_calls.clear()
+        out_parsed = await mgr.get_data(
+            BatchMeta(
+                global_indexes=list(range(4)),
+                partition_ids=["p0"] * 4,
+                field_schema={"dense_2d": field_schema["dense_2d"]},
+            ),
+            data_parser=lambda data, _args: {"dense_2d": [t.mean(dim=0) for t in data["dense_2d"]]},
+        )
+        assert len(packed_calls) == 1
+        for i in range(4):
+            torch.testing.assert_close(out_parsed["dense_2d"][i], dense_2d[i].mean(dim=0))
+
+        # 4. Mid-stream disconnect: attempt 1 writes sentinel bytes in window 1; retry overwrites them cleanly.
+        packed_calls.clear()
+        target_srv = srvs["su-1"]._server
+        assert target_srv is not None
+        orig_expose = target_srv._expose_and_wait_ack
+        dropped_once, su1_attempts = False, 0
+
+        def _sentinel_first(res: dict[str, list[Any]]) -> dict[str, list[Any]]:
+            nonlocal su1_attempts
+            su1_attempts += 1
+            return {**res, "dense_2d": [t + 1000.0 for t in res["dense_2d"]]} if su1_attempts == 1 else res
+
+        su1_hook[0] = _sentinel_first
+
+        async def _drop_before_second_window(conn, lease_id, ready_msg, deadline, confirm_grace_s):
+            nonlocal dropped_once
+            if not dropped_once and ready_msg.stream_meta is None:
+                dropped_once = True
+                target_srv._force_close_conn(conn)
+                return mc_server._ExposeStatus.NOT_EXPOSED, None
+            return await orig_expose(conn, lease_id, ready_msg, deadline, confirm_grace_s)
+
+        monkeypatch.setattr(target_srv, "_expose_and_wait_ack", _drop_before_second_window)
+        out_retry = await mgr.get_data(dense_meta)
+        assert dropped_once is True and su1_attempts == 2 and packed_calls == []
+        torch.testing.assert_close(out_retry["dense_2d"].to_padded_tensor(0), dense_2d)
+
+        # The retry can also change to a slab. Bytes left in its old destination must be ignored.
+        dropped_once, su1_attempts = False, 0
+
+        def _short_on_retry(res):
+            res = _sentinel_first(res)
+            if su1_attempts == 2:
+                res["dense_2d"][0] = res["dense_2d"][0][:10]
+            return res
+
+        su1_hook[0] = _short_on_retry
+        mixed = await mgr.get_data(dense_meta)
+        assert dropped_once and su1_attempts == 2 and packed_calls == [batch_size]
+        for i, row in enumerate(mixed["dense_2d"].unbind()):
+            torch.testing.assert_close(row, dense_2d[i, :10] if i == 1 else dense_2d[i])
+        torch.testing.assert_close(out_retry["dense_2d"].to_padded_tensor(0), dense_2d)
+    finally:
+        if mgr is not None:
+            mgr.close()
+        else:
+            cli.shutdown()
+        for srv in srvs.values():
             srv.shutdown()

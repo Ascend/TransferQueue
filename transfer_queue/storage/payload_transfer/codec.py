@@ -31,11 +31,13 @@ from __future__ import annotations
 
 import bisect
 import math
+from collections.abc import Mapping
 from typing import Any
 
 import numpy as np
 import torch
 
+from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
 from transfer_queue.utils import serial_utils
 
 # Use PyTorch multi-threaded copy_ only for >= 2 MiB transfers; below 2 MiB, GIL-releasing
@@ -111,7 +113,7 @@ def _copy_into_tensor_u8(target_u8: torch.Tensor, dst_off: int, src_b: memoryvie
     """Copy ``length`` bytes from ``src_b[src_off:]`` into ``target_u8[dst_off:]``."""
     if length <= 0:
         return
-    if length >= _TORCH_COPY_MIN_BYTES:
+    if not src_b.readonly and length >= _TORCH_COPY_MIN_BYTES:
         src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=length, offset=src_off)
         try:
             target_u8[dst_off : dst_off + length].copy_(src_t)
@@ -120,6 +122,98 @@ def _copy_into_tensor_u8(target_u8: torch.Tensor, dst_off: int, src_b: memoryvie
     else:
         src_np = np.frombuffer(src_b, dtype=np.uint8, count=length, offset=src_off)
         np.copyto(target_u8[dst_off : dst_off + length].numpy(), src_np)
+
+
+def _copy_into_strided_u8(
+    target_2d: torch.Tensor,
+    dst_off: int,
+    src_b: memoryview,
+    src_off: int,
+    length: int,
+) -> None:
+    """Copy ``length`` bytes from ``src_b[src_off:]`` into a 2-D strided ``(rows, row_bytes)`` uint8 view."""
+    if length <= 0:
+        return
+    row_b = target_2d.shape[1]
+    pos = 0
+    row_idx, in_row = divmod(dst_off, row_b)
+    if in_row > 0:
+        head = min(row_b - in_row, length)
+        _copy_into_tensor_u8(target_2d[row_idx], in_row, src_b, src_off, head)
+        pos += head
+        row_idx += 1
+    rem = length - pos
+    full_rows = rem // row_b
+    if full_rows > 0:
+        mid = full_rows * row_b
+        if not src_b.readonly and mid >= _TORCH_COPY_MIN_BYTES:
+            src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=mid, offset=src_off + pos).reshape(
+                full_rows, row_b
+            )
+            try:
+                target_2d[row_idx : row_idx + full_rows].copy_(src_t)
+            finally:
+                del src_t
+        else:
+            src_np = np.frombuffer(src_b, dtype=np.uint8, count=mid, offset=src_off + pos).reshape(full_rows, row_b)
+            np.copyto(target_2d[row_idx : row_idx + full_rows].numpy(), src_np)
+        pos += mid
+        row_idx += full_rows
+    tail = length - pos
+    if tail > 0:
+        _copy_into_tensor_u8(target_2d[row_idx], 0, src_b, src_off + pos, tail)
+
+
+class _ScatterSpan:
+    """Single-span scatter target backed by pre-sliced non-empty 1-D contiguous ``uint8`` row views."""
+
+    __slots__ = ("u8_rows", "row_ends")
+
+    def __init__(self, u8_rows: list[torch.Tensor], row_ends: list[int]) -> None:
+        self.u8_rows = u8_rows
+        self.row_ends = row_ends
+
+
+def _copy_into_scatter_u8(
+    target: _ScatterSpan,
+    dst_off: int,
+    src_b: memoryview,
+    src_off: int,
+    length: int,
+) -> None:
+    """Copy ``length`` bytes from ``src_b[src_off:]`` into scattered 1-D ``uint8`` row views."""
+    if length <= 0:
+        return
+    u8_rows = target.u8_rows
+    row_ends = target.row_ends
+    # Jump to the first row overlapping [dst_off, dst_off + length) and collect full/partial views.
+    idx = bisect.bisect_right(row_ends, dst_off)
+    row_skip = dst_off - (0 if idx == 0 else row_ends[idx - 1])
+    left = length
+    out_views: list[torch.Tensor] = []
+    sizes: list[int] = []
+    while left > 0:
+        row_u8 = u8_rows[idx]
+        row_len = row_u8.numel()
+        take = min(left, row_len - row_skip)
+        out_views.append(row_u8 if (row_skip == 0 and take == row_len) else row_u8[row_skip : row_skip + take])
+        sizes.append(take)
+        left -= take
+        row_skip = 0
+        idx += 1
+
+    if len(out_views) == 1:
+        _copy_into_tensor_u8(out_views[0], 0, src_b, src_off, sizes[0])
+        return
+    if src_b.readonly:
+        # Stage this slice once so a read-only reply can use the same batched scatter.
+        src_t = torch.frombuffer(bytearray(src_b[src_off : src_off + length]), dtype=torch.uint8)
+    else:
+        src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=length, offset=src_off)
+    try:
+        torch.split_with_sizes_copy(src_t, sizes, dim=0, out=out_views)
+    finally:
+        del src_t
 
 
 def _copy_strided_into(
@@ -333,7 +427,7 @@ def _build_tensor_list_slabs(
     shape_lists: list[Any],
     raw_len: int,
     cursor: int,
-    spans: list[tuple[int, int, torch.Tensor]],
+    spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]],
 ) -> tuple[int, list[tuple[torch.Tensor, list[tuple[int, ...]]]]]:
     """Allocate bounded contiguous slabs for a streamed homogeneous CPU tensor list."""
     itemsize = dtype.itemsize
@@ -373,17 +467,87 @@ def _build_tensor_list_slabs(
     return cursor, slabs
 
 
+def _bind_destination_rows(
+    name: str,
+    dtype: torch.dtype,
+    shapes: list[Any],
+    raw_len: int,
+    dest: DirectTensorDestination,
+) -> torch.Tensor | _ScatterSpan | None:
+    """Match the stored rows to known output coordinates, falling back on schema drift."""
+    column, offsets = dest.column, dest.column.offsets
+    positions = dest.positions
+    if dtype != column.dtype or len(shapes) != len(positions):
+        return None
+    num_rows = column.shape[0] if offsets is None else len(offsets) - 1
+    if isinstance(positions, range):
+        if positions and not (0 <= positions[0] < num_rows and 0 <= positions[-1] < num_rows):
+            return None
+    elif any(i < 0 or i >= num_rows for i in positions):
+        return None
+
+    # Uniform: tail is full row_shape and unit_bytes is bytes/row.
+    # Ragged:  tail is row_shape[1:] and unit_bytes is bytes per leading-dim element.
+    tail = column.shape[1:]
+    unit_bytes = math.prod(tail) * dtype.itemsize
+    if offsets is None:
+        if any(tuple(shape) != tail for shape in shapes):
+            return None
+        total = len(positions) * unit_bytes
+    else:
+        total = 0
+        for i, shape in zip(positions, shapes, strict=True):
+            length = offsets[i + 1] - offsets[i]
+            if tuple(shape) != (length, *tail):
+                return None
+            total += length * unit_bytes
+    if raw_len != total:
+        raise ValueError(f"Tensor list {name!r} byte mismatch: {raw_len} != {total}")
+
+    if not total:
+        # Return a non-None sentinel so valid zero-byte matches stay direct without adding a span.
+        return torch.from_numpy(column.buffer)[:0]
+
+    # Fast path: contiguous 1-D slice (step == 1) or constant-stride 2-D slice (uniform step > 1).
+    if isinstance(positions, range) and positions.step > 0 and (offsets is None or positions.step == 1):
+        flat = torch.from_numpy(column.buffer)
+        start, stop, step = positions.start, positions.stop, positions.step
+        if offsets is None:
+            matrix = flat.view(-1, unit_bytes)[start:stop:step]
+            return matrix.view(-1) if step == 1 else matrix
+        return flat[offsets[start] * unit_bytes : offsets[stop] * unit_bytes]
+
+    # General path: arbitrary shuffled, reverse-range, or multi-SU ragged positions via batched scatter.
+    views = column.byte_rows()
+    rows, ends = [], []
+    cursor = 0
+    for i in positions:
+        lo, hi = (i, i + 1) if offsets is None else (offsets[i], offsets[i + 1])
+        if hi > lo:
+            rows.append(views[i])
+            cursor += (hi - lo) * unit_bytes
+            ends.append(cursor)
+    return _ScatterSpan(rows, ends)
+
+
 class PayloadAssembler:
     """Reconstructs caller-owned ``dict[str, Any]`` payloads via ``serial_utils.decode``."""
 
-    def __init__(self, stream_meta: dict[str, Any], *, expected_total_bytes: int | None = None) -> None:
+    def __init__(
+        self,
+        stream_meta: dict[str, Any],
+        *,
+        expected_total_bytes: int | None = None,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
+    ) -> None:
         if not isinstance(stream_meta, dict) or "frames" not in stream_meta or "strided" not in stream_meta:
             raise ValueError(f"Unsupported payload stream metadata: {stream_meta!r}")
 
         self._recv_frames: list[torch.Tensor | None] = []
         self._strided_tensors: dict[str, torch.Tensor] = {}
         self._tensor_list_slabs: dict[str, list[tuple[torch.Tensor, list[tuple[int, ...]]]]] = {}
-        self._spans: list[tuple[int, int, torch.Tensor]] = []
+        self._direct_fields: set[str] = set()
+        self._spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]] = []
         cursor = 0
 
         for raw_len in stream_meta["frames"]:
@@ -414,9 +578,19 @@ class PayloadAssembler:
 
         for entry in stream_meta.get("tensor_lists", ()):
             name, dtype_name, shape_lists, raw_len = entry
-            dtype = serial_utils.parse_torch_dtype(str(dtype_name), str(name))
-            cursor, slabs = _build_tensor_list_slabs(str(name), dtype, shape_lists, raw_len, cursor, self._spans)
-            self._tensor_list_slabs[str(name)] = slabs
+            field_name = str(name)
+            dtype = serial_utils.parse_torch_dtype(str(dtype_name), field_name)
+            dest = destinations.get(field_name) if destinations is not None else None
+            nb = int(raw_len)
+            target = _bind_destination_rows(field_name, dtype, shape_lists, nb, dest) if dest else None
+            if target is not None:
+                self._direct_fields.add(field_name)
+                if nb:
+                    self._spans.append((cursor, nb, target))
+                    cursor += nb
+            else:
+                cursor, slabs = _build_tensor_list_slabs(field_name, dtype, shape_lists, raw_len, cursor, self._spans)
+                self._tensor_list_slabs[field_name] = slabs
 
         self._span_ends = [off + nb for off, nb, _ in self._spans]
         self.total_bytes = cursor
@@ -447,9 +621,18 @@ class PayloadAssembler:
                 if span_len > 0 and span_end > stream_offset:
                     ov_start = max(span_start, stream_offset)
                     ov_end = min(span_end, slice_end)
-                    _copy_into_tensor_u8(
-                        target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
-                    )
+                    if isinstance(target, _ScatterSpan):
+                        _copy_into_scatter_u8(
+                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
+                        )
+                    elif target.ndim == 2:
+                        _copy_into_strided_u8(
+                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
+                        )
+                    else:
+                        _copy_into_tensor_u8(
+                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
+                        )
                 idx += 1
 
     def finish(self) -> dict[str, Any]:
@@ -477,3 +660,9 @@ class PayloadAssembler:
                 result[name] = rows
             self._tensor_list_slabs.clear()
         return result
+
+    def finish_get(self, meta: dict[str, Any], wire_bytes: int) -> PayloadReply:
+        """Publish completed direct fields alongside the remaining decoded values."""
+        return PayloadReply(
+            meta=meta, payload=self.finish(), wire_bytes=wire_bytes, direct_fields=frozenset(self._direct_fields)
+        )

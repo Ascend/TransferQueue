@@ -170,8 +170,9 @@ class ZmqPayloadTransfer(PayloadTransfer):
         self._handle = handle
         return PayloadPeerInfo("zmq", address)
 
-    async def request(self, peer_info, header, *, send=None):
+    async def request(self, peer_info, header, *, send=None, destinations=None):
         """Lease a pooled DEALER socket for ``peer_info``, send ``header``, and decode its reply."""
+        del destinations
         if self._closed.is_set() or self.pool is None:
             raise TransferError("ZMQ payload client is unavailable")
         if not isinstance(peer_info, PayloadPeerInfo) or peer_info.backend != "zmq":
