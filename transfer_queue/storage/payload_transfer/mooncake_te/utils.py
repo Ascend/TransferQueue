@@ -44,7 +44,7 @@ from transfer_queue.utils.rdma_utils import (
 
 logger = get_logger(__name__)
 
-# Serializes engine.initialize() when toggling process-global MC_FORCE_TCP for explicit/fallback TCP engines.
+# Serializes engine bootstrap when setting Mooncake process-global env defaults (MC_RDMA_NOTIFY_ENABLED, MC_FORCE_TCP).
 _ENGINE_INIT_LOCK = threading.Lock()
 
 # Default tuning parameters.
@@ -489,10 +489,11 @@ def init_engine_and_pool(
     """Initialize one ``TransferEngine`` and its pre-registered ``RegisteredBufferPool``."""
     assert cfg.engine_factory is not None
     effective_device = device_name if probed_protocol == "rdma" else ""
-    engine = cfg.engine_factory()
-    # Classic Mooncake TransferEnginePy.initialize() always runs with auto_discover=True and ignores
-    # protocol="tcp"; temporarily set MC_FORCE_TCP=1 under a lock so TCP never installs RDMA or probes IB.
+    # Disable Mooncake's unused RDMA notify channel by default (32 MiB/endpoint) before globalConfig() runs,
+    # and temporarily set MC_FORCE_TCP=1 for TCP engines since initialize() ignores protocol="tcp".
     with _ENGINE_INIT_LOCK:
+        os.environ.setdefault("MC_RDMA_NOTIFY_ENABLED", "0")
+        engine = cfg.engine_factory()
         set_force_tcp = probed_protocol == "tcp" and "MC_FORCE_TCP" not in os.environ
         if set_force_tcp:
             os.environ["MC_FORCE_TCP"] = "1"

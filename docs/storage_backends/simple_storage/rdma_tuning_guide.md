@@ -41,6 +41,7 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Moo
 | Parameter / Constant | Location | Default | Purpose & Notes |
 |---|---|---|---|
 | `MC_TRANSFER_TIMEOUT` | Environment | `30` (s, Mooncake C++) | Native Mooncake TE timeout. Server automatically sets `confirm_grace_timeout_s = MC_TRANSFER_TIMEOUT + 5s`. |
+| `MC_RDMA_NOTIFY_ENABLED` | Environment | `0` *(set by TQ)* | Disables Mooncake's unused RDMA notification channel (otherwise enabled by default in Mooncake 0.3.14+, pinning `32 MiB` per `RdmaEndPoint` and running a background polling thread). Set `MC_RDMA_NOTIFY_ENABLED=1` explicitly before init if another component in the same process uses Mooncake RDMA notifications. |
 | `MC_FORCE_TCP` / `MC_FORCE_HCA` | Environment | *(unset)* | Standard Mooncake transport overrides (`MC_FORCE_TCP` unconditionally takes precedence over `MC_FORCE_HCA` and HCA discovery). |
 | `SERVER_MAX_ISOLATED_BUFFERS` | `mooncake_te/server.py` | `8` | Safety cap on replacement staging buffers a StorageUnit may allocate after unconfirmed client disconnects/timeouts before entering sticky fatal state. |
 | `_COPY_EXECUTOR_WORKERS` | `mooncake_te/client.py` | `8` | Client thread pool size for host staging copies. |
