@@ -120,6 +120,24 @@ def test_get_sends_only_the_adjacent_slice_without_a_copy():
     torch.testing.assert_close(data["x"], rows)
 
 
+def test_get_does_not_merge_distinct_storages_sharing_base_pointer():
+    """Rows from separate from_numpy storages at the same base pointer must not trigger out-of-bounds as_strided."""
+    width = 32 * 1024  # 128 KiB per row (> 64 KiB mean cat limit)
+    arr = np.arange(4 * width, dtype=np.float32)
+    rows = [
+        torch.from_numpy(arr[:width]),
+        torch.from_numpy(arr)[width : 2 * width],
+        torch.from_numpy(arr)[2 * width : 3 * width],
+        torch.from_numpy(arr)[3 * width : 4 * width],
+    ]
+    assert rows[0].untyped_storage().data_ptr() == rows[1].untyped_storage().data_ptr()
+    assert rows[0].untyped_storage() is not rows[1].untyped_storage()
+    frames = _get_response({"x": rows}).serialize()
+    assert len(frames) == 1 + len(rows)
+    data = ZMQMessage.deserialize(frames).body["data"]
+    torch.testing.assert_close(data["x"], rows)
+
+
 @pytest.mark.parametrize(
     "rows",
     [
@@ -994,3 +1012,33 @@ async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
     assert second.payload is not None
     assert second.payload["arr"][0][0] == 0
     assert packed["arr"][0][0] == 99
+
+
+@pytest.mark.asyncio
+async def test_zmq_put_preserves_independent_row_storages_for_checkpoint_and_clear(monkeypatch, tmp_path):
+    """ZMQ PUT keeps per-row storages independent so pickle checkpoints do not bloat and clear frees memory."""
+    num_rows = 64
+    row_elems = 4096  # 16 KiB per row (float32), 1 MiB total
+    rows = [torch.full((row_elems - (i % 4),), float(i), dtype=torch.float32) for i in range(num_rows)]
+    total_raw_bytes = sum(r.nbytes for r in rows)
+    ckpt_path = tmp_path / "unit.ckpt"
+
+    async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
+        await client.request(
+            peer_info, RequestHeader(Operation.PUT, {"global_indexes": list(range(num_rows))}), send={"ragged": rows}
+        )
+        unit.storage_data.save_checkpoint(ckpt_path, unit.storage_unit_id)
+        # If rows shared one packed storage, plain pickle would duplicate the 1 MiB buffer 64x (~64 MiB).
+        assert ckpt_path.stat().st_size < 2 * total_raw_bytes
+
+        restored = StorageUnitData()
+        restored.load_checkpoint(ckpt_path)
+        restored_rows = restored.get_data(["ragged"], list(range(num_rows)))["ragged"]
+        torch.testing.assert_close(restored_rows, rows)
+        restored_storage_bytes = sum(r.untyped_storage().nbytes() for r in restored_rows)
+        assert restored_storage_bytes < 2 * total_raw_bytes
+
+        # Clearing 63 of 64 rows must leave only the surviving row's storage (~16 KiB, not 1 MiB).
+        unit.storage_data.clear(list(range(1, num_rows)))
+        survivor = unit.storage_data.get_data(["ragged"], [0])["ragged"][0]
+        assert survivor.untyped_storage().nbytes() == rows[0].nbytes

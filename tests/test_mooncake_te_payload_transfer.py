@@ -294,6 +294,7 @@ def test_codec_roundtrip_strided_packed_and_bounds(monkeypatch):
     tlist_rows = [
         backing[4:10],  # non-zero storage_offset, adjacent to next row
         backing[10:18],  # coalesces with backing[4:10]
+        backing[21:23:2],  # contiguous singleton with stride 2, as in a strided jagged column
         torch.arange(12, dtype=torch.float32)[::2],  # non-contiguous row
         torch.empty((0, 4), dtype=torch.float32),  # zero-element row
     ]

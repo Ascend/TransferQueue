@@ -22,7 +22,7 @@ import pytest
 import torch
 import zmq
 from msgspec import msgpack
-from tensordict import TensorDict
+from tensordict import NonTensorData, NonTensorStack, TensorDict
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.serial_utils import (
@@ -37,6 +37,8 @@ from transfer_queue.utils.serial_utils import (
     decode_field_schema,
     encode,
     encode_field_schema,
+    merge_adjacent_cpu_tensors,
+    split_tensor_list,
     validate_metadata_dicts,
 )
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQMessageDecodeError, ZMQRequestType
@@ -119,6 +121,89 @@ def test_tensor_list_accepts_prefixed_torch_dtype_consistently():
     decoded = decode([header, bytes(expected.view(torch.uint8).numpy())])
     assert len(decoded) == 1
     torch.testing.assert_close(decoded[0], expected)
+
+
+def test_merge_adjacent_cpu_tensors_and_split_tensor_list():
+    """merge_adjacent_cpu_tensors merges adjacent same-storage views and avoids distinct overlapping storages."""
+    from transfer_queue.storage.payload_transfer.codec import prepare_payload_plan
+
+    slab_a = torch.arange(20, dtype=torch.int32)
+    slab_b = torch.arange(100, 120, dtype=torch.int32)
+    noncontig = torch.arange(6, dtype=torch.int32).view(2, 3).t()
+    rows = [
+        torch.empty(0, 2, dtype=torch.int32),
+        slab_a[2:5],
+        torch.empty(0, 3, dtype=torch.int32),
+        slab_a[5:7].view(1, 2),
+        noncontig,
+        slab_b[1:4],
+        slab_b[4:8].view(2, 2),
+        torch.empty(0, dtype=torch.int32),
+    ]
+    runs = list(merge_adjacent_cpu_tensors(rows))
+    assert len(runs) == 3
+    assert runs[0].data_ptr() == slab_a[2].data_ptr()
+    assert runs[2].data_ptr() == slab_b[1].data_ptr()
+    torch.testing.assert_close(runs[0], slab_a[2:7])
+    torch.testing.assert_close(runs[1], noncontig.contiguous().view(-1))
+    torch.testing.assert_close(runs[2], slab_b[1:8])
+
+    assert list(merge_adjacent_cpu_tensors([torch.empty(0, 1), torch.empty(0, 4)])) == []
+    assert split_tensor_list(torch.empty(0), []) == []
+
+    # Distinct UntypedStorage wrappers over the same base pointer with different capacities must not merge.
+    arr = np.arange(1024, dtype=np.float32)
+    short_view = torch.from_numpy(arr[:256])
+    wide_view = torch.from_numpy(arr)[256:512]
+    assert short_view.untyped_storage().data_ptr() == wide_view.untyped_storage().data_ptr()
+    assert short_view.untyped_storage() is not wide_view.untyped_storage()
+    distinct_runs = list(merge_adjacent_cpu_tensors([short_view, wide_view]))
+    assert len(distinct_runs) == 2
+    torch.testing.assert_close(distinct_runs[0], short_view)
+    torch.testing.assert_close(distinct_runs[1], wide_view)
+
+    plan = prepare_payload_plan({"x": [short_view, wide_view]})
+    try:
+        assert plan.total_bytes == short_view.nbytes + wide_view.nbytes
+    finally:
+        plan.close()
+
+
+def test_non_tensor_stack_and_non_tensor_data_roundtrip():
+    """NonTensorStack (bare or inside TensorDict) and NonTensorData in TensorDict round-trip losslessly."""
+    bare = NonTensorStack("alpha", "beta", "gamma")
+    decoded_bare = decode(encode(bare))
+    assert isinstance(decoded_bare, NonTensorStack)
+    assert decoded_bare.batch_size == bare.batch_size
+    assert decoded_bare.tolist() == ["alpha", "beta", "gamma"]
+
+    mixed = NonTensorStack(torch.tensor([1, 2]), None)
+    decoded_mixed = decode(encode(mixed))
+    assert isinstance(decoded_mixed, NonTensorStack)
+    mixed_items = decoded_mixed.tolist()
+    assert torch.equal(mixed_items[0], torch.tensor([1, 2]))
+    assert mixed_items[1] is None
+
+    td = TensorDict(
+        {
+            "tensor": torch.arange(6, dtype=torch.float32).view(2, 3),
+            "texts": NonTensorStack("p0", "p1"),
+            "label": "constant_tag",
+            "nested": TensorDict({"tags": NonTensorStack(["a"], ["b", "c"])}, batch_size=2),
+        },
+        batch_size=2,
+    )
+    frames = encode(td)
+    assert len(frames) == 2  # Tensor field still uses zero-copy aux buffer
+    decoded_td = decode(frames)
+    assert isinstance(decoded_td, TensorDict)
+    assert decoded_td.batch_size == td.batch_size
+    assert torch.equal(decoded_td["tensor"], td["tensor"])
+    assert isinstance(decoded_td.get("texts"), NonTensorStack)
+    assert decoded_td.get("texts").tolist() == ["p0", "p1"]
+    assert isinstance(decoded_td.get("label"), NonTensorData)
+    assert decoded_td["label"] == "constant_tag"
+    assert decoded_td["nested"].get("tags").tolist() == [["a"], ["b", "c"]]
 
 
 def test_batch_meta_round_trips_through_native_msgpack():

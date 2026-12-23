@@ -38,7 +38,7 @@ from transfer_queue.storage.payload_transfer.errors import (
     TransferError,
     TransferTimeout,
 )
-from transfer_queue.utils.serial_utils import PackedTensorList
+from transfer_queue.utils.serial_utils import PackedTensorList, is_plain_cpu_tensor
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
     ZMQMessageDecodeError,
@@ -83,7 +83,7 @@ _MAX_CAT_REPLY_BYTES = 64 * 1024 * 1024
 def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList, int]:
     """Return the wire value and the number of bytes allocated for concatenation."""
     first = rows[0]
-    if not first.is_cpu or first.layout != torch.strided or first.is_nested:
+    if not is_plain_cpu_tensor(first):
         return rows, 0
 
     storage = first.untyped_storage()
@@ -93,7 +93,7 @@ def _pack_tensor_rows(rows: list, budget: int) -> tuple[list | PackedTensorList,
     # A large first row can still fit the column's mean-size limit. Stop only
     # when the running total exceeds the budget and a copy is unavoidable.
     for row in rows:
-        if type(row) is not torch.Tensor or not row.is_cpu or row.layout != torch.strided or row.is_nested:
+        if not is_plain_cpu_tensor(row):
             return rows, 0
         if adjacent:
             adjacent = row.is_contiguous() and row.untyped_storage() is storage and row.data_ptr() == start + total
