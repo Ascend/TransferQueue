@@ -103,7 +103,7 @@ Variable-length `NestedTensor` fields on `PUT` and per-row tensor columns return
 
 | Constant | Value | Rationale |
 |----------|-------|-----------|
-| `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into(num_workers > 1)`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
+| `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into()`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
 | `_TENSOR_LIST_SLAB_BYTES` | `16 MiB` | Upper bound per contiguous receive slab for `list[Tensor]` fields, balancing copy/allocation batching against memory pinned by partial-row retention. |
 
 ## Layering: `serial_utils` vs `ZmqPayloadTransfer` vs RDMA `codec.py`

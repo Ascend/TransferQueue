@@ -22,7 +22,7 @@ import pytest
 import torch
 import zmq
 from msgspec import msgpack
-from tensordict import NonTensorData, NonTensorStack, TensorDict
+from tensordict import LazyStackedTensorDict, NonTensorData, NonTensorStack, TensorDict
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.serial_utils import (
@@ -170,7 +170,7 @@ def test_merge_adjacent_cpu_tensors_and_split_tensor_list():
 
 
 def test_non_tensor_stack_and_non_tensor_data_roundtrip():
-    """NonTensorStack (bare or inside TensorDict) and NonTensorData in TensorDict round-trip losslessly."""
+    """NonTensorStack, LazyStackedTensorDict, and NonTensorData in TensorDict round-trip losslessly."""
     bare = NonTensorStack("alpha", "beta", "gamma")
     decoded_bare = decode(encode(bare))
     assert isinstance(decoded_bare, NonTensorStack)
@@ -183,6 +183,27 @@ def test_non_tensor_stack_and_non_tensor_data_roundtrip():
     mixed_items = decoded_mixed.tolist()
     assert torch.equal(mixed_items[0], torch.tensor([1, 2]))
     assert mixed_items[1] is None
+
+    # Heterogeneous LazyStackedTensorDict (whose .items() raises on stacking) must round-trip via pickle.
+    lazy = LazyStackedTensorDict.maybe_dense_stack(
+        [
+            TensorDict({"x": torch.tensor([1, 2])}, batch_size=[]),
+            TensorDict({"x": torch.tensor([3, 4, 5])}, batch_size=[]),
+        ]
+    )
+    decoded_lazy = decode(encode(lazy))
+    assert isinstance(decoded_lazy, LazyStackedTensorDict)
+    assert torch.equal(decoded_lazy[0]["x"], torch.tensor([1, 2]))
+    assert torch.equal(decoded_lazy[1]["x"], torch.tensor([3, 4, 5]))
+
+    # Contiguous singleton with non-unit stride (is_contiguous() == True, stride(-1) != 1) must encode cleanly.
+    singleton = torch.arange(10, dtype=torch.float32)[5:7:2]
+    assert singleton.is_contiguous() and singleton.stride() == (2,)
+    decoded_singleton = decode(encode(singleton))
+    assert torch.equal(decoded_singleton, singleton)
+    nested_with_singleton = torch.nested.as_nested_tensor([singleton, torch.arange(3, dtype=torch.float32)])
+    decoded_nested = decode(encode(nested_with_singleton))
+    assert torch.equal(decoded_nested.unbind()[0], singleton)
 
     td = TensorDict(
         {

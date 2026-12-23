@@ -32,7 +32,7 @@ import numpy as np
 import torch
 import zmq
 from msgspec import msgpack
-from tensordict import NonTensorData, NonTensorStack, TensorDictBase
+from tensordict import NonTensorData, TensorDict
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.logging_utils import get_logger
@@ -243,10 +243,10 @@ class MsgpackEncoder:
                 chunks.append((dtype, shapes, idx))
             return msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode(chunks))
 
-        # Handle TensorDict explicitly for recursive zero-copy.
-        # NonTensorStack subclasses LazyStackedTensorDict (a TensorDictBase) with empty
-        # .items(), so exclude it here and let it fall through to pickle.
-        if isinstance(obj, TensorDictBase) and not isinstance(obj, NonTensorStack):
+        # Handle plain TensorDict explicitly for recursive zero-copy; specialized TensorDictBase
+        # subclasses (NonTensorStack, LazyStackedTensorDict, SubTensorDict, @tensorclass) fall
+        # through to pickle so their concrete type and heterogeneous contents round-trip intact.
+        if type(obj) is TensorDict:
             return self._encode_tensordict(obj)
 
         # Numpy arrays: serialize natively unless the dtype contains Python objects.
@@ -330,17 +330,17 @@ class MsgpackEncoder:
 
     def _encode_regular_tensor_meta(self, obj: torch.Tensor) -> tuple:
         """Encode a regular tensor and return its metadata tuple."""
-        # Handle non-contiguous tensors
-
         if not obj.is_contiguous():
             obj = obj.contiguous()
 
-        # Handle GPU tensors
         if obj.device.type != "cpu":
             obj = obj.cpu()
 
-        # Zero-copy buffer extraction via uint8 view
-        arr = obj.flatten().view(torch.uint8).numpy()
+        # Zero-copy byte-level view; force stride 1 so contiguous singletons with non-unit
+        # stride (e.g. x[5:7:2]) can still be viewed as uint8.
+        numel = obj.numel()
+        flat = obj.detach().as_strided((numel,), (1,)) if numel else obj.detach().reshape(0)
+        arr = flat.view(torch.uint8).numpy()
         buf = memoryview(arr)
         idx = len(self.aux_buffers)
         self.aux_buffers.append(buf)
@@ -350,28 +350,12 @@ class MsgpackEncoder:
 
     def _encode_regular_tensor(self, obj: torch.Tensor) -> msgpack.Ext:
         """Encode a regular (non-nested) tensor with zero-copy."""
-        # Handle non-contiguous tensors
-
-        if not obj.is_contiguous():
-            obj = obj.contiguous()
-
-        # Handle GPU tensors
-        if obj.device.type != "cpu":
-            obj = obj.cpu()
-
         if obj.is_sparse:
-            # Sparse tensors fallback to pickle
+            if obj.device.type != "cpu":
+                obj = obj.cpu()
             return msgpack.Ext(CUSTOM_TYPE_PICKLE, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))
 
-        # Note: view(uint8) is a byte-level view, NOT a value conversion.
-        arr = obj.flatten().view(torch.uint8).numpy()
-        buf = memoryview(arr)
-        idx = len(self.aux_buffers)
-        self.aux_buffers.append(buf)
-
-        # Pack tensor metadata as Ext type
-        dtype = str(obj.dtype).removeprefix("torch.")
-        meta = (dtype, tuple(obj.shape), idx)
+        meta = self._encode_regular_tensor_meta(obj)
         return msgpack.Ext(CUSTOM_TYPE_TENSOR, pickle.dumps(meta, protocol=pickle.HIGHEST_PROTOCOL))
 
     def _encode_numpy(self, obj: np.ndarray) -> msgpack.Ext:
@@ -746,7 +730,8 @@ def calc_packed_size(items: Sequence[bytestr]) -> int:
     return _PACK_HEADER_SIZE + len(items) * _PACK_ENTRY_SIZE + sum(memoryview(item).nbytes for item in items)
 
 
-def _pack_into(target_buffer: bytestr, items: Sequence[bytestr], *, allow_torch: bool) -> None:
+def pack_into(target_buffer: bytestr, items: Sequence[bytestr]) -> None:
+    """Concatenate ``items`` into ``target_buffer``, which must be at least ``calc_packed_size(items)`` bytes."""
     with memoryview(target_buffer) as raw_mv, raw_mv.cast("B") as target_mv:
         # Materialise the views once: they are needed for both the size check and the
         # copy, and calc_packed_size would otherwise walk every item a second time.
@@ -764,19 +749,15 @@ def _pack_into(target_buffer: bytestr, items: Sequence[bytestr], *, allow_torch:
             for item_mv in item_mvs:
                 nbytes = item_mv.nbytes
                 struct.pack_into(_PACK_ENTRY_FMT, target_mv, entry_offset, payload_offset, nbytes)
-                copy_bytes_into(target_mv, payload_offset, item_mv, 0, nbytes, allow_torch=allow_torch)
+                # Callers (including batch_encode_into inside KVStorageManager._io_executor)
+                # run in thread pools with uncapped torch threads; release the GIL via NumPy
+                # rather than launching nested OpenMP torch.copy_ teams.
+                copy_bytes_into(target_mv, payload_offset, item_mv, 0, nbytes, allow_torch=False)
                 entry_offset += _PACK_ENTRY_SIZE
                 payload_offset += nbytes
         finally:
             for item_mv in item_mvs:
                 item_mv.release()
-
-
-def pack_into(target_buffer: bytestr, items: Sequence[bytestr]) -> None:
-    """Concatenate ``items`` into ``target_buffer``, which must be at least ``calc_packed_size(items)`` bytes."""
-    # Direct callers include KV client thread pools with uncapped torch threads;
-    # use GIL-releasing NumPy copies instead of nested OpenMP torch.copy_.
-    _pack_into(target_buffer, items, allow_torch=False)
 
 
 def unpack_from(source_buffer: bytestr) -> list[memoryview]:
@@ -851,12 +832,10 @@ def batch_encode_into(
     batch_sizes = [calc_packed_size(items) for items in batch_items]
     buffers = alloc_buff_func(batch_sizes)
 
-    allow_torch = num_workers <= 1
-
     def _pack_one(pair: tuple[Any, list[bytestr]]) -> None:
         buf, items = pair
         mv = buf.numpy().data if hasattr(buf, "numpy") else memoryview(buf)
-        _pack_into(mv, items, allow_torch=allow_torch)
+        pack_into(mv, items)
 
     if num_workers <= 1:
         for pair in zip(buffers, batch_items, strict=True):
