@@ -107,16 +107,6 @@ def _release_encoded_items(encoded_batch: Iterable[list[serial_utils.bytestr]]) 
         encoded.clear()
 
 
-def _tight_layout(nbytes: list[int]) -> tuple[list[int], int]:
-    """Pack slots back-to-back with no padding; return (offsets, total)."""
-    offsets: list[int] = []
-    off = 0
-    for nb in nbytes:
-        offsets.append(off)
-        off += nb
-    return offsets, off
-
-
 def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], *, to_buffer: bool) -> None:
     """Copy address-ordered contiguous CPU tensors, merging adjacent rows in the same storage."""
     if not any(t.nbytes for t in tensors):
@@ -407,7 +397,7 @@ class MooncakeStoreClient(StorageKVClient):
             and len(set(batch_keys)) == len(batch_keys)
         ):
             fallback: list[int] = []
-            for group in split_by_bytes(batch_sizes, self._pool_share_bytes, mode="address", ptrs=batch_ptrs):
+            for group in split_by_bytes(batch_sizes, self._pool_share_bytes, ptrs=batch_ptrs):
                 fallback += self._write_via_buffer_pool(group, batch_keys, batch_sizes, batch_tensors)
             if not fallback:
                 return
@@ -440,7 +430,7 @@ class MooncakeStoreClient(StorageKVClient):
         is never leased.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        offsets, total = _tight_layout(nbytes)
+        offsets, total = _aligned_offsets(nbytes, align=1)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group
@@ -665,7 +655,7 @@ class MooncakeStoreClient(StorageKVClient):
         # oversized tensors and pool exhaustion keep the pre-pool cost (one register + one
         # transfer) instead of paying it per group.
         fallback: list[int] = []
-        for group in split_by_bytes(batch_nbytes, self._pool_share_bytes, mode="address", ptrs=batch_buffer_ptrs):
+        for group in split_by_bytes(batch_nbytes, self._pool_share_bytes, ptrs=batch_buffer_ptrs):
             fallback += self._read_via_buffer_pool(group, batch_keys, batch_nbytes, batch_buffer_tensors)
         if fallback:
             self._read_into_registered_tensors(
@@ -699,7 +689,7 @@ class MooncakeStoreClient(StorageKVClient):
         that headroom belongs to the other workers and to mooncake's own staging.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        offsets, total = _tight_layout(nbytes)
+        offsets, total = _aligned_offsets(nbytes, align=1)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group

@@ -18,7 +18,7 @@
 import contextlib
 import threading
 from math import ceil
-from typing import Any, Literal
+from typing import Any
 
 import torch
 
@@ -31,7 +31,7 @@ def _aligned_offsets(sizes: list[int], align: int = _DEFAULT_ALIGN) -> tuple[lis
     off = 0
     for sz in sizes:
         offsets.append(off)
-        off += (sz + align - 1) // align * align
+        off += sz if align == 1 else (sz + align - 1) // align * align
     return offsets, off
 
 
@@ -51,7 +51,6 @@ def split_by_bytes(
     nbytes: list[int],
     buffer_size: int,
     *,
-    mode: Literal["size", "address"] = "size",
     ptrs: list[int] | None = None,
 ) -> list[list[int]]:
     """Partition tensor indices into groups that fit within ``buffer_size``.
@@ -59,16 +58,17 @@ def split_by_bytes(
     Args:
         nbytes:      Per-tensor byte counts (same order as the tensor list being transferred).
         buffer_size: Capacity of the staging or leased buffer in bytes.
-        mode:        ``"size"`` orders by ascending byte count with 256-byte slot alignment;
-                     ``"address"`` orders by ascending ``ptrs`` with tight unaligned packing.
-        ptrs:        Per-tensor memory addresses required when ``mode == "address"``.
+        ptrs:        Optional per-tensor memory addresses. Passing ``ptrs`` selects address
+                     mode (ascending ``ptrs`` order with tight unaligned packing); ``None``
+                     orders by ascending ``nbytes`` with 256-byte slot alignment.
 
     Returns:
         List of groups, each group is a list of indices into ``nbytes``.
         Oversized tensors get singleton groups without closing the current group.
     """
-    if mode == "address":
-        assert ptrs is not None
+    if ptrs is not None:
+        if len(ptrs) != len(nbytes):
+            raise ValueError(f"Length of ptrs ({len(ptrs)}) must match nbytes ({len(nbytes)})")
         order = sorted(range(len(nbytes)), key=lambda i: ptrs[i])
     else:
         order = sorted(range(len(nbytes)), key=lambda i: nbytes[i])
@@ -83,9 +83,7 @@ def split_by_bytes(
             groups.append([i])
             continue
 
-        step = nb
-        if mode == "size":
-            step = (nb + _DEFAULT_ALIGN - 1) // _DEFAULT_ALIGN * _DEFAULT_ALIGN
+        step = nb if ptrs is not None else (nb + _DEFAULT_ALIGN - 1) // _DEFAULT_ALIGN * _DEFAULT_ALIGN
 
         if not current or current_total + step > buffer_size:
             current, current_total = [i], step
