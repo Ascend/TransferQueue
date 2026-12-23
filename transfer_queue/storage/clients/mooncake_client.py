@@ -107,19 +107,8 @@ def _release_encoded_items(encoded_batch: Iterable[list[serial_utils.bytestr]]) 
         encoded.clear()
 
 
-def _tight_layout(group: list[int], batch_ptrs: list[int], nbytes: list[int]) -> tuple[list[int], list[int], int]:
-    """Order ``group`` by tensor address and pack slots back-to-back with no padding."""
-    order = sorted(range(len(group)), key=lambda pos: batch_ptrs[group[pos]])
-    offsets = [0] * len(group)
-    off = 0
-    for pos in order:
-        offsets[pos] = off
-        off += nbytes[pos]
-    return order, offsets, off
-
-
 def _copy_between_buffer_and_tensors(lease, tensors: list[Tensor], *, to_buffer: bool) -> None:
-    """Copy contiguous CPU tensors in ``_tight_layout`` order, merging adjacent rows in the same storage."""
+    """Copy address-ordered contiguous CPU tensors, merging adjacent rows in the same storage."""
     if not any(t.nbytes for t in tensors):
         return
 
@@ -408,8 +397,8 @@ class MooncakeStoreClient(StorageKVClient):
             and len(set(batch_keys)) == len(batch_keys)
         ):
             fallback: list[int] = []
-            for group in split_by_bytes(batch_sizes, self._pool_share_bytes):
-                fallback += self._write_via_buffer_pool(group, batch_keys, batch_ptrs, batch_sizes, batch_tensors)
+            for group in split_by_bytes(batch_sizes, self._pool_share_bytes, ptrs=batch_ptrs):
+                fallback += self._write_via_buffer_pool(group, batch_keys, batch_sizes, batch_tensors)
             if not fallback:
                 return
             batch_keys = [batch_keys[i] for i in fallback]
@@ -431,24 +420,23 @@ class MooncakeStoreClient(StorageKVClient):
         self,
         group: list[int],
         batch_keys: list[str],
-        batch_ptrs: list[int],
         batch_nbytes: list[int],
         batch_tensors: list[Tensor],
     ) -> list[int]:
-        """Copy one group into a pooled buffer and upsert it from there.
+        """Copy one address-ordered group into a pooled buffer and upsert it from there.
 
         Returns the group unwritten when the pool cannot serve it, so the caller can register
         those tensors in one batch. As on the read path, a group larger than one worker's share
         is never leased.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        order, offsets, total = _tight_layout(group, batch_ptrs, nbytes)
+        offsets, total = _aligned_offsets(nbytes, align=1)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group
 
         keys = [batch_keys[i] for i in group]
-        tensors = [batch_tensors[group[pos]] for pos in order]
+        tensors = [batch_tensors[i] for i in group]
         with _leased_buffer(lease, "send"):
             _copy_between_buffer_and_tensors(lease, tensors, to_buffer=True)
             self._batch_upsert_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
@@ -667,10 +655,8 @@ class MooncakeStoreClient(StorageKVClient):
         # oversized tensors and pool exhaustion keep the pre-pool cost (one register + one
         # transfer) instead of paying it per group.
         fallback: list[int] = []
-        for group in split_by_bytes(batch_nbytes, self._pool_share_bytes):
-            fallback += self._read_via_buffer_pool(
-                group, batch_keys, batch_buffer_ptrs, batch_nbytes, batch_buffer_tensors
-            )
+        for group in split_by_bytes(batch_nbytes, self._pool_share_bytes, ptrs=batch_buffer_ptrs):
+            fallback += self._read_via_buffer_pool(group, batch_keys, batch_nbytes, batch_buffer_tensors)
         if fallback:
             self._read_into_registered_tensors(
                 [batch_keys[i] for i in fallback],
@@ -693,24 +679,23 @@ class MooncakeStoreClient(StorageKVClient):
         self,
         group: list[int],
         batch_keys: list[str],
-        batch_ptrs: list[int],
         batch_nbytes: list[int],
         batch_tensors: list[Tensor],
     ) -> list[int]:
-        """Read one group into a pooled buffer and copy into the caller's tensors.
+        """Read one address-ordered group into a pooled buffer and copy into the caller's tensors.
 
         Returns the group unread when the pool cannot serve it, so the caller can register
         those keys in one batch. A group larger than one worker's share is never leased:
         that headroom belongs to the other workers and to mooncake's own staging.
         """
         nbytes = [batch_nbytes[i] for i in group]
-        order, offsets, total = _tight_layout(group, batch_ptrs, nbytes)
+        offsets, total = _aligned_offsets(nbytes, align=1)
         lease = self._acquire_buffer(total) if total <= self._pool_share_bytes else None
         if lease is None:
             return group
 
         keys = [batch_keys[i] for i in group]
-        tensors = [batch_tensors[group[pos]] for pos in order]
+        tensors = [batch_tensors[i] for i in group]
         with _leased_buffer(lease, "receive"):
             self._batch_get_into_with_retry(keys, [lease.ptr + off for off in offsets], nbytes)
             _copy_between_buffer_and_tensors(lease, tensors, to_buffer=False)

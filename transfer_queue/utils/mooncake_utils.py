@@ -31,7 +31,7 @@ def _aligned_offsets(sizes: list[int], align: int = _DEFAULT_ALIGN) -> tuple[lis
     off = 0
     for sz in sizes:
         offsets.append(off)
-        off += (sz + align - 1) // align * align
+        off += sz if align == 1 else (sz + align - 1) // align * align
     return offsets, off
 
 
@@ -47,44 +47,51 @@ def chunk_subkeys(key: str, nbytes: int, buffer_size: int) -> list[str]:
     return [f"{key}:c{i}" for i in range(n)]
 
 
-def split_by_bytes(nbytes: list[int], buffer_size: int) -> list[list[int]]:
-    """Partition tensor indices into groups that fit within the staging buffer.
+def split_by_bytes(
+    nbytes: list[int],
+    buffer_size: int,
+    *,
+    ptrs: list[int] | None = None,
+) -> list[list[int]]:
+    """Partition tensor indices into groups that fit within ``buffer_size``.
 
     Args:
         nbytes:      Per-tensor byte counts (same order as the tensor list being transferred).
-        buffer_size: Capacity of the staging buffer in bytes.
+        buffer_size: Capacity of the staging or leased buffer in bytes.
+        ptrs:        Optional per-tensor memory addresses. Passing ``ptrs`` selects address
+                     mode (ascending ``ptrs`` order with tight unaligned packing); ``None``
+                     orders by ascending ``nbytes`` with 256-byte slot alignment.
 
     Returns:
         List of groups, each group is a list of indices into ``nbytes``.
-        Every group's 256-byte-aligned cumulative size fits within ``buffer_size``.
-        A tensor whose nbytes > buffer_size gets its own singleton group;
-        the caller handles it via the chunked ``:c{i}`` sub-key path.
-        Indices are processed in ascending size order so that large tensors do not
-        fragment the packing of small tensors.
-
-    Call this before acquiring the staging-buffer lock; it does only integer arithmetic.
+        Oversized tensors get singleton groups without closing the current group.
     """
+    if ptrs is not None:
+        if len(ptrs) != len(nbytes):
+            raise ValueError(f"Length of ptrs ({len(ptrs)}) must match nbytes ({len(nbytes)})")
+        order = sorted(range(len(nbytes)), key=lambda i: ptrs[i])
+    else:
+        order = sorted(range(len(nbytes)), key=lambda i: nbytes[i])
+
     groups: list[list[int]] = []
     current: list[int] = []
     current_total = 0
 
-    for i in sorted(range(len(nbytes)), key=lambda i: nbytes[i]):
+    for i in order:
         nb = nbytes[i]
-        aligned = (nb + _DEFAULT_ALIGN - 1) // _DEFAULT_ALIGN * _DEFAULT_ALIGN
         if nb > buffer_size:
-            if current:
-                groups.append(current)
-                current, current_total = [], 0
             groups.append([i])
-        elif current and current_total + aligned > buffer_size:
+            continue
+
+        step = nb if ptrs is not None else (nb + _DEFAULT_ALIGN - 1) // _DEFAULT_ALIGN * _DEFAULT_ALIGN
+
+        if not current or current_total + step > buffer_size:
+            current, current_total = [i], step
             groups.append(current)
-            current, current_total = [i], aligned
         else:
             current.append(i)
-            current_total += aligned
+            current_total += step
 
-    if current:
-        groups.append(current)
     return groups
 
 

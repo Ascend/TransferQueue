@@ -179,6 +179,18 @@ class TestSplitByBytes:
         covered = sorted(idx for g in groups for idx in g)
         assert covered == list(range(len(nbytes)))
 
+    def test_address_mode_orders_by_ptr_with_tight_packing(self):
+        # The last 24 bytes fill the group exactly, even with an oversized tensor in between.
+        nbytes = [100, 700, 200, 2000, 24]
+        ptrs = [2300, 1200, 1000, 3000, 5000]
+        assert split_by_bytes(nbytes, 1024, ptrs=ptrs) == [[2, 1, 0, 4], [3]]
+
+    def test_ptrs_length_mismatch_raises(self):
+        with pytest.raises(ValueError, match="Length of ptrs"):
+            split_by_bytes([100, 200], 1024, ptrs=[1000])
+        with pytest.raises(ValueError, match="Length of ptrs"):
+            split_by_bytes([100], 1024, ptrs=[1000, 2000])
+
 
 # ===========================================================================
 # GdrStaging – lock only (no CUDA required)
