@@ -16,6 +16,7 @@
 """SimpleStorage payload transport contracts and backend implementations."""
 
 from .base import (
+    DirectTensorDestination,
     Operation,
     PayloadPeerInfo,
     PayloadReply,
@@ -42,6 +43,7 @@ __all__ = [
     "BufferLease",
     "BufferPoolClosedError",
     "BufferPoolIsolatedError",
+    "DirectTensorDestination",
     "MooncakeTEPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",

@@ -32,6 +32,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from transfer_queue.storage.payload_transfer.base import (
+    DirectTensorDestination,
     Operation,
     PayloadPeerInfo,
     PayloadReply,
@@ -74,6 +75,8 @@ def _default_mooncake_engine_factory() -> TransferEngineProtocol:
 @PayloadTransferFactory.register("mooncake_te")
 class MooncakeTEPayloadTransfer(PayloadTransfer):
     """Client-driven one-sided RDMA ``PayloadTransfer`` backed by Mooncake ``TransferEngine``."""
+
+    supports_direct_get: bool = True
 
     def __init__(
         self,
@@ -300,6 +303,7 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         header: RequestHeader,
         *,
         send: dict[str, Any] | None = None,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_info``."""
         client = self._client
@@ -308,11 +312,16 @@ class MooncakeTEPayloadTransfer(PayloadTransfer):
         if header.operation == Operation.GET:
             if send is not None:
                 raise ValueError("GET does not accept send field data")
-        elif send is None:
-            raise ValueError(f"{header.operation.value} requires send field data")
+        else:
+            if send is None:
+                raise ValueError(f"{header.operation.value} requires send field data")
+            if destinations is not None:
+                raise ValueError(f"{header.operation.value} does not accept GET destinations")
 
         addr = peer_info.address
-        return await client.request((str(addr["host"]), int(addr["port"])), header, send=send)
+        return await client.request(
+            (str(addr["host"]), int(addr["port"])), header, send=send, destinations=destinations
+        )
 
     def shutdown(self) -> None:
         """Shut down active server and/or client endpoints cleanly and idempotently."""
