@@ -88,7 +88,7 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 
 Variable-length `NestedTensor` fields on `PUT` and per-row tensor columns returned by `StorageUnitData` on `GET` arrive as `list[torch.Tensor]` of uniform `dtype`. Sending hundreds of small tensors through generic per-item encoding incurs per-row headers and fragmented copies.
 
-- **Sender (`_append_coalesced_tensor_segments`)**: Walks rows in order, ensures contiguity per row only when needed, and coalesces adjacent rows backed by the same `UntypedStorage` into a single `memoryview` segment. This avoids `torch.cat` allocations while preserving contiguous runs produced by prior slab allocations.
+- **Sender (`_append_coalesced_tensor_segments`)**: Delegates to `serial_utils.merge_adjacent_cpu_tensors()` to walk rows in order, ensure contiguity per row only when needed, and merge adjacent rows backed by the same `UntypedStorage` into a single `memoryview` segment. This avoids `torch.cat` allocations while preserving contiguous runs produced by prior slab allocations.
 - **Receiver (`_bind_destination_rows` / `_build_tensor_list_slabs`)**:
   - **Direct-into-final-field fast path (`destinations` provided, e.g. multi-SU `GET`)**:
     - *Output layout* — The manager allocates one CPU byte buffer per eligible column using `BatchMeta.field_schema`. A scalar or uniform column has a fixed row size. A ragged column also stores leading-dimension offsets. All fields in a routed request share the same output positions. The manager represents equally spaced positions as a `range`.
@@ -96,14 +96,14 @@ Variable-length `NestedTensor` fields on `PUT` and per-row tensor columns return
     - *Ownership* — Workers create temporary views over the NumPy allocation. After the copies finish, the caller wraps the same bytes with `torch.from_numpy` in its own PyTorch context. The result keeps the buffer alive independently of the staging pool. The underlying storage cannot grow in place. A caller that needs to grow it can clone the tensor first.
     - *Completion* — A local `PayloadReply` reports completed fields in `direct_fields` and returns ordinary values in `payload`. Each requested field must appear exactly once. For aligned, fixed-size `kv_link` groups, the manager broadcasts each representative row into its own group once all contributing requests succeed. The copies are independently writable.
     - *Fallback* — If a request cannot bind a field, only that field is repacked. The manager reads the completed rows from the column and uses ordinary values from the remaining replies. Irregular or variable-length `kv_link` groups, ambiguous uniform `(1,)` schemas and variable trailing dimensions use the original merge path. Non-tensors keep their usual decoder. Requests with a `data_parser` bypass pre-allocation.
-  - **Default bounded-slab path (no matching `destinations`, e.g. server `PUT`)**: Packs consecutive rows into bounded contiguous `torch.empty` slabs capped at `_TENSOR_LIST_SLAB_BYTES` (16 MiB); an oversized single row keeps its own slab without splitting. `finish()` slices each slab back into zero-copy row views via `serial_utils._split_tensor_list()`.
+  - **Default bounded-slab path (no matching `destinations`, e.g. server `PUT`)**: Packs consecutive rows into bounded contiguous `torch.empty` slabs capped at `_TENSOR_LIST_SLAB_BYTES` (16 MiB); an oversized single row keeps its own slab without splitting. `finish()` slices each slab back into zero-copy row views via `serial_utils.split_tensor_list()`.
     - **Why bounded 16 MiB slabs?** Per-row `torch.empty` incurs heavy Python/allocator overhead and forces small single-threaded copies. Conversely, packing an entire 200 MiB column into one PyTorch `UntypedStorage` means retaining even 1 un-cleared row in `StorageUnitData` pins the entire 200 MiB until that row is cleared. Capping slabs at 16 MiB achieves near-single-allocation copy throughput while bounding worst-case retained memory per surviving row view.
 
 ## Copy Strategy and Constants
 
 | Constant | Value | Rationale |
 |----------|-------|-----------|
-| `_TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold. Smaller copies and read-only sources use `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
+| `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into()`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
 | `_TENSOR_LIST_SLAB_BYTES` | `16 MiB` | Upper bound per contiguous receive slab for `list[Tensor]` fields, balancing copy/allocation batching against memory pinned by partial-row retention. |
 
 ## Layering: `serial_utils` vs `ZmqPayloadTransfer` vs RDMA `codec.py`
@@ -123,21 +123,17 @@ flowchart TB
 | Capability | Should live in `serial_utils`? | Fits `ZmqPayloadTransfer`? | Fits RDMA `codec.py`? |
 |---|---|---|---|
 | General `dict` / object / `BatchMeta` / `Tensor` msgpack framing & single-buffer `encode_bytes`/`decode_bytes` | **Yes (current owner)** | Yes (`ZMQMessage.serialize/deserialize`) | Yes (`frames` + control-plane metadata) |
-| Homogeneous `list[Tensor]` multi-run coalescing & `split_tensor_list` | **Yes (promote here)**: unify `PackedTensorList` + multi-run zero-copy coalescing and make `split_tensor_list` public | **Yes**: reduces multipart frame count for both `GET` columns and `PUT` `NestedTensor` lists without unnecessary `torch.cat` when rows live in multiple slabs | **Yes**: reuses coalesced segments on send and bounded slabs on receive |
-| Adaptive host copy (`np.copyto` < 2 MiB / `torch.copy_` >= 2 MiB) | **Yes (promote here)**: accelerates `pack_into` / `batch_encode_into` for KV backends too | **No**: `libzmq` copies directly from `copy=False` frames in C++ | **Yes**: hot path in `write_slice` / `consume_slice` |
+| Homogeneous `list[Tensor]` merging & `split_tensor_list` | **Yes (current owner)**: `is_plain_cpu_tensor`, `merge_adjacent_cpu_tensors`, `PackedTensorList`, and public `split_tensor_list` | **Partial**: `GET` uses single-run zero-copy or bounded `torch.cat` via `PackedTensorList`; multi-span `GET` and `PUT`/`UPDATE` packing are intentionally omitted due to ZMQ page-fault / per-run overhead and `StorageUnitData` pickle checkpoint bloat | **Yes**: reuses merged views on send and bounded slabs + `split_tensor_list` on receive |
+| Adaptive host copy (`copy_bytes_into`, `TORCH_COPY_MIN_BYTES`) | **Yes (current owner)**: accelerates `pack_into` / `batch_encode_into` for KV backends too | **No**: `libzmq` copies directly from `copy=False` frames in C++ | **Yes**: hot path in `write_slice` / `consume_slice` |
 | Row-contiguous strided 2-D view (`field[su::N]`) | **No**: `pack_into()` is only used for small control objects and MooncakeStore Non-Tensor paths (not large strided tensors) | **No**: `zmq.Frame` requires contiguous buffers per frame, and emitting 1 ZMQ frame per row regresses frame overhead | **Yes**: fuses `.contiguous()` with the unavoidable staging-window copy |
 | Flat virtual byte stream (`PayloadPlan.write_slice` / `PayloadAssembler.consume_slice`) | **No** (staging-window mechanic) | **No**: ZMQ already performs scatter-gather over multipart frames; flattening into a byte stream adds an extra copy | **Yes (core abstraction)**: required whenever RDMA streams through fixed-size `RegisteredBufferPool` windows |
 
 ## Known Limitations and Future Work (TODO)
 
-1. **Promote proven reusable primitives into `transfer_queue.utils.serial_utils`**
-   - Upgrade `serial_utils.PackedTensorList` to support multi-run adjacent-storage coalescing and expose `split_tensor_list()` publicly so `ZmqPayloadTransfer` (both `PUT` variable-length lists and `GET` columns) and RDMA `codec.py` share one zero-copy implementation and drop `zmq.py`'s `torch.cat` budget logic.
-   - Move GIL-releasing / parallel copy (`_copy_bytes_into`) into `serial_utils` so `pack_into()` and `batch_encode_into()` avoid holding the GIL on single-threaded `memoryview` assignment.
-
-2. **Zero-staging direct RDMA only for lifecycle-controlled registered pools (e.g. GDR)**
+1. **Zero-staging direct RDMA only for lifecycle-controlled registered pools (e.g. GDR)**
    - *Safety boundary*: Never dynamically register arbitrary user CPU `Tensor.data_ptr()` buffers per RPC — on timeout or cancellation, the caller could mutate or free the tensor while hardware DMA is still in flight, breaking the `RegisteredBufferPool.isolate()` memory-safety invariant.
    - *Next step*: Restrict future zero-staging RDMA extents (`(data_ptr, nbytes)`) strictly to lifecycle-controlled pre-registered pools (such as persistent GPUDirect RDMA device buffers).
 
-3. **Strided multi-threaded staging (low priority, on-demand)**
+2. **Strided multi-threaded staging (low priority, on-demand)**
    - *Current state*: `_copy_strided_into()` uses single-threaded `np.copyto`. With 1 SU, slices are contiguous (non-strided); with `>= 8` SUs, 8 concurrent client copy workers already saturate host memory bandwidth in parallel.
    - *Next step*: Only if profiling shows `2–4` SU multi-GB strided `PUT` is CPU-bound, dispatch large strided slices to ATen's built-in row-parallel `torch.Tensor.copy_()` on the 2-D `as_strided` view rather than hand-writing a custom thread partitioner.

@@ -24,7 +24,7 @@ tailored to RDMA staging windows:
 2. Homogeneous CPU ``list[torch.Tensor]`` columns (variable-length ``NestedTensor`` rows and
    ``GET`` tensor columns) stream zero-copy without ``torch.cat`` or per-row ``pickle`` headers,
    coalescing adjacent runs on send and reconstructing bounded contiguous slabs via
-   ``serial_utils._split_tensor_list`` on receive.
+   ``serial_utils.split_tensor_list`` on receive.
 """
 
 from __future__ import annotations
@@ -40,23 +40,15 @@ import torch
 from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
 from transfer_queue.utils import serial_utils
 
-# Use PyTorch multi-threaded copy_ only for >= 2 MiB transfers; below 2 MiB, GIL-releasing
-# np.copyto avoids OpenMP barrier contention across concurrent client copy workers.
-_TORCH_COPY_MIN_BYTES = 2 * 1024 * 1024
-
 # Target contiguous slab size when reconstructing homogeneous tensor lists on the receiver.
 # Keeps whole rows intact while bounding memory pinned if a subset of rows is later cleared.
 _TENSOR_LIST_SLAB_BYTES = 16 * 1024 * 1024
 
 
-def _is_plain_cpu_tensor(value: Any) -> bool:
-    return type(value) is torch.Tensor and value.layout == torch.strided and not value.is_nested and value.is_cpu
-
-
 def _try_row_contiguous_2d_u8(tensor: torch.Tensor) -> tuple[np.ndarray, int] | None:
     """Return a zero-copy 2-D ``(N, row_bytes)`` strided ``uint8`` view when dim 1.. are contiguous."""
     if (
-        not _is_plain_cpu_tensor(tensor)
+        not serial_utils.is_plain_cpu_tensor(tensor)
         or tensor.is_contiguous()
         or tensor.ndim < 2
         or tensor.shape[0] <= 0
@@ -83,37 +75,20 @@ def _try_homogeneous_cpu_tensor_list(rows: list[Any]) -> tuple[torch.dtype, list
     if not rows:
         return None
     first = rows[0]
-    if not _is_plain_cpu_tensor(first):
+    if not serial_utils.is_plain_cpu_tensor(first):
         return None
     dtype = first.dtype
     for row in rows:
-        if not _is_plain_cpu_tensor(row) or row.dtype != dtype:
+        if not serial_utils.is_plain_cpu_tensor(row) or row.dtype != dtype:
             return None
     return dtype, rows
-
-
-def _copy_bytes_into(dst: memoryview, dst_off: int, src: memoryview, src_off: int, length: int) -> None:
-    """Copy ``length`` bytes from ``src[src_off:]`` into writable ``dst[dst_off:]``."""
-    if length <= 0:
-        return
-    if not dst.readonly and length >= _TORCH_COPY_MIN_BYTES:
-        dst_t = torch.frombuffer(dst, dtype=torch.uint8, count=length, offset=dst_off)
-        src_t = torch.frombuffer(src, dtype=torch.uint8, count=length, offset=src_off)
-        try:
-            dst_t.copy_(src_t)
-            return
-        finally:
-            del dst_t, src_t
-    dst_np = np.frombuffer(dst, dtype=np.uint8, count=length, offset=dst_off)
-    src_np = np.frombuffer(src, dtype=np.uint8, count=length, offset=src_off)
-    np.copyto(dst_np, src_np)
 
 
 def _copy_into_tensor_u8(target_u8: torch.Tensor, dst_off: int, src_b: memoryview, src_off: int, length: int) -> None:
     """Copy ``length`` bytes from ``src_b[src_off:]`` into ``target_u8[dst_off:]``."""
     if length <= 0:
         return
-    if not src_b.readonly and length >= _TORCH_COPY_MIN_BYTES:
+    if not src_b.readonly and length >= serial_utils.TORCH_COPY_MIN_BYTES:
         src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=length, offset=src_off)
         try:
             target_u8[dst_off : dst_off + length].copy_(src_t)
@@ -146,7 +121,7 @@ def _copy_into_strided_u8(
     full_rows = rem // row_b
     if full_rows > 0:
         mid = full_rows * row_b
-        if not src_b.readonly and mid >= _TORCH_COPY_MIN_BYTES:
+        if not src_b.readonly and mid >= serial_utils.TORCH_COPY_MIN_BYTES:
             src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=mid, offset=src_off + pos).reshape(
                 full_rows, row_b
             )
@@ -255,41 +230,12 @@ def _append_coalesced_tensor_segments(
 ) -> tuple[int, int]:
     """Append contiguous zero-copy ``uint8`` views for ``rows``, merging adjacent runs in one storage."""
     start_cursor = cursor
-    i = 0
-    n = len(rows)
-    while i < n:
-        first = rows[i]
-        i += 1
-        if first.numel() == 0:
-            continue
-        if not first.is_contiguous():
-            first = first.contiguous()
-        run_bytes = first.nbytes
-        storage = first.untyped_storage()
-        base_ptr = first.data_ptr()
-        elem_size = first.element_size()
-
-        while i < n:
-            nxt = rows[i]
-            if nxt.numel() == 0:
-                i += 1
-                continue
-            if (
-                nxt.is_contiguous()
-                and nxt.untyped_storage().data_ptr() == storage.data_ptr()
-                and nxt.data_ptr() == base_ptr + run_bytes
-            ):
-                run_bytes += nxt.nbytes
-                i += 1
-            else:
-                break
-
-        flat = first.detach().as_strided((run_bytes // elem_size,), (1,))
+    for flat in serial_utils.merge_adjacent_cpu_tensors(rows):
         mv = memoryview(flat.view(torch.uint8).numpy())
         owned_views.append(mv)
+        run_bytes = mv.nbytes
         segments.append((cursor, run_bytes, mv))
         cursor += run_bytes
-
     return cursor, cursor - start_cursor
 
 
@@ -335,7 +281,7 @@ class PayloadPlan:
                     dst_rel = ov_start - stream_offset
                     seg_rel = ov_start - seg_start
                     if isinstance(src, memoryview):
-                        _copy_bytes_into(dst_b, dst_rel, src, seg_rel, take)
+                        serial_utils.copy_bytes_into(dst_b, dst_rel, src, seg_rel, take)
                     else:
                         _tensor, arr_2d, row_b = src
                         _copy_strided_into(dst_b, dst_rel, arr_2d, row_b, seg_rel, take)
@@ -656,7 +602,7 @@ class PayloadAssembler:
             for name, slabs in self._tensor_list_slabs.items():
                 rows: list[torch.Tensor] = []
                 for slab_t, shapes in slabs:
-                    rows.extend(serial_utils._split_tensor_list(slab_t, shapes))
+                    rows.extend(serial_utils.split_tensor_list(slab_t, shapes))
                 result[name] = rows
             self._tensor_list_slabs.clear()
         return result

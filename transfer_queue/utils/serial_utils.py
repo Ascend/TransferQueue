@@ -21,7 +21,7 @@ import math
 import pickle
 import struct
 import warnings
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
 from typing import Any, TypeAlias
@@ -32,7 +32,7 @@ import numpy as np
 import torch
 import zmq
 from msgspec import msgpack
-from tensordict import TensorDictBase
+from tensordict import NonTensorData, TensorDict
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.logging_utils import get_logger
@@ -61,6 +61,100 @@ warnings.filterwarnings(action="ignore", message=r"The given buffer is not writa
 # This enables the global _encoder/_decoder instances to be safely used across threads
 _encoder_aux_buffers: ContextVar[list[bytestr] | None] = ContextVar("encoder_aux_buffers", default=None)
 _decoder_aux_buffers: ContextVar[Sequence[bytestr] | None] = ContextVar("decoder_aux_buffers", default=None)
+
+
+# Adaptive host byte-copy thresholds shared by pack_into() and RDMA codec streaming:
+# - < 64 KiB: direct CPython memoryview slice copy avoids NumPy wrapper overhead
+# - 64 KiB..2 MiB: np.copyto releases the GIL for concurrent workers without OpenMP contention
+# - >= 2 MiB (writable buffers): torch.copy_ parallelizes across CPU threads
+_NUMPY_COPY_MIN_BYTES = 64 * 1024
+TORCH_COPY_MIN_BYTES = 2 * 1024 * 1024
+
+
+def copy_bytes_into(
+    dst: memoryview,
+    dst_off: int,
+    src: memoryview,
+    src_off: int,
+    length: int,
+    *,
+    allow_torch: bool = True,
+) -> None:
+    """Copy ``length`` bytes from 1-D byte ``memoryview`` ``src[src_off:]`` into ``dst[dst_off:]``.
+
+    Set ``allow_torch=False`` inside caller-managed Python thread pools where
+    ``torch.get_num_threads()`` is uncapped to avoid nested OpenMP contention.
+    """
+    if length <= 0:
+        return
+    if length < _NUMPY_COPY_MIN_BYTES:
+        dst[dst_off : dst_off + length] = src[src_off : src_off + length]
+        return
+    if allow_torch and not dst.readonly and not src.readonly and length >= TORCH_COPY_MIN_BYTES:
+        dst_t = torch.frombuffer(dst, dtype=torch.uint8, count=length, offset=dst_off)
+        src_t = torch.frombuffer(src, dtype=torch.uint8, count=length, offset=src_off)
+        try:
+            dst_t.copy_(src_t)
+            return
+        finally:
+            del dst_t, src_t
+    dst_np = np.frombuffer(dst, dtype=np.uint8, count=length, offset=dst_off)
+    src_np = np.frombuffer(src, dtype=np.uint8, count=length, offset=src_off)
+    try:
+        np.copyto(dst_np, src_np)
+    finally:
+        del dst_np, src_np
+
+
+def is_plain_cpu_tensor(value: Any) -> bool:
+    """Return whether ``value`` is a plain strided CPU ``torch.Tensor`` (not nested or subclass)."""
+    return type(value) is torch.Tensor and value.layout == torch.strided and not value.is_nested and value.is_cpu
+
+
+def merge_adjacent_cpu_tensors(rows: Sequence[torch.Tensor]) -> Iterator[torch.Tensor]:
+    """Yield non-empty 1-D contiguous CPU views, merging adjacent rows in the same storage."""
+    i = 0
+    n = len(rows)
+    while i < n:
+        first = rows[i]
+        i += 1
+        if first.numel() == 0:
+            continue
+        if not first.is_contiguous():
+            first = first.contiguous()
+        run_bytes = first.nbytes
+        dtype = first.dtype
+        storage = first.untyped_storage()
+        base_ptr = first.data_ptr()
+
+        while i < n:
+            nxt = rows[i]
+            if nxt.numel() == 0:
+                i += 1
+                continue
+            if (
+                nxt.dtype == dtype
+                and nxt.is_contiguous()
+                and nxt.untyped_storage() is storage
+                and nxt.data_ptr() == base_ptr + run_bytes
+            ):
+                run_bytes += nxt.nbytes
+                i += 1
+            else:
+                break
+
+        # A contiguous singleton can still have a non-unit stride. Byte views require stride 1.
+        yield first.detach().as_strided((run_bytes // first.element_size(),), (1,))
+
+
+def split_tensor_list(flat: torch.Tensor, shapes: list[tuple[int, ...]]) -> list[torch.Tensor]:
+    """Split a 1-D contiguous tensor back into zero-copy row views matching ``shapes``."""
+    if not shapes:
+        return []
+    if shapes.count(shapes[0]) == len(shapes):
+        return list(flat.view(len(shapes), *shapes[0]).unbind())
+    rows = flat.split([math.prod(shape) for shape in shapes])
+    return [row if row.shape == shape else row.view(shape) for row, shape in zip(rows, shapes, strict=True)]
 
 
 class PackedTensorList:
@@ -93,14 +187,7 @@ class PackedTensorList:
     def __reduce__(self):
         # The whole message can fall back to pickle. A slice may share storage
         # with rows outside this reply, so serialize only the selected elements.
-        return _split_tensor_list, (self.flat.clone(), self.shapes)
-
-
-def _split_tensor_list(flat: torch.Tensor, shapes: list[tuple[int, ...]]) -> list[torch.Tensor]:
-    if shapes.count(shapes[0]) == len(shapes):
-        return list(flat.view(len(shapes), *shapes[0]).unbind())
-    rows = flat.split([math.prod(shape) for shape in shapes])
-    return [row if row.shape == shape else row.view(shape) for row, shape in zip(rows, shapes, strict=True)]
+        return split_tensor_list, (self.flat.clone(), self.shapes)
 
 
 class MsgpackEncoder:
@@ -156,8 +243,10 @@ class MsgpackEncoder:
                 chunks.append((dtype, shapes, idx))
             return msgpack.Ext(CUSTOM_TYPE_TENSOR_LIST, msgpack.encode(chunks))
 
-        # Handle TensorDict explicitly for recursive zero-copy
-        if isinstance(obj, TensorDictBase):
+        # Handle plain TensorDict explicitly for recursive zero-copy; specialized TensorDictBase
+        # subclasses (NonTensorStack, LazyStackedTensorDict, SubTensorDict, @tensorclass) fall
+        # through to pickle so their concrete type and heterogeneous contents round-trip intact.
+        if type(obj) is TensorDict:
             return self._encode_tensordict(obj)
 
         # Numpy arrays: serialize natively unless the dtype contains Python objects.
@@ -191,9 +280,16 @@ class MsgpackEncoder:
         This allows msgpack to recursively call enc_hook for each tensor inside,
         enabling zero-copy serialization of nested tensors.
         """
-        # Convert to dict, preserving structure
-        # TensorDict.to_dict() returns nested dicts with tensors as leaves
-        data_dict = dict(obj.items())
+        # NonTensorData is a dataclass, so msgspec would flatten it into a plain dict
+        # without calling enc_hook; pickle it explicitly to preserve TensorDict round-trip.
+        data_dict = {
+            k: (
+                msgpack.Ext(CUSTOM_TYPE_PICKLE, pickle.dumps(v, protocol=pickle.HIGHEST_PROTOCOL))
+                if isinstance(v, NonTensorData)
+                else v
+            )
+            for k, v in obj.items()
+        }
 
         # Return a marked dict that decoder will recognize
         return {
@@ -234,17 +330,17 @@ class MsgpackEncoder:
 
     def _encode_regular_tensor_meta(self, obj: torch.Tensor) -> tuple:
         """Encode a regular tensor and return its metadata tuple."""
-        # Handle non-contiguous tensors
-
         if not obj.is_contiguous():
             obj = obj.contiguous()
 
-        # Handle GPU tensors
         if obj.device.type != "cpu":
             obj = obj.cpu()
 
-        # Zero-copy buffer extraction via uint8 view
-        arr = obj.flatten().view(torch.uint8).numpy()
+        # Zero-copy byte-level view; force stride 1 so contiguous singletons with non-unit
+        # stride (e.g. x[5:7:2]) can still be viewed as uint8.
+        numel = obj.numel()
+        flat = obj.detach().as_strided((numel,), (1,)) if numel else obj.detach().reshape(0)
+        arr = flat.view(torch.uint8).numpy()
         buf = memoryview(arr)
         idx = len(self.aux_buffers)
         self.aux_buffers.append(buf)
@@ -254,28 +350,12 @@ class MsgpackEncoder:
 
     def _encode_regular_tensor(self, obj: torch.Tensor) -> msgpack.Ext:
         """Encode a regular (non-nested) tensor with zero-copy."""
-        # Handle non-contiguous tensors
-
-        if not obj.is_contiguous():
-            obj = obj.contiguous()
-
-        # Handle GPU tensors
-        if obj.device.type != "cpu":
-            obj = obj.cpu()
-
         if obj.is_sparse:
-            # Sparse tensors fallback to pickle
+            if obj.device.type != "cpu":
+                obj = obj.cpu()
             return msgpack.Ext(CUSTOM_TYPE_PICKLE, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))
 
-        # Note: view(uint8) is a byte-level view, NOT a value conversion.
-        arr = obj.flatten().view(torch.uint8).numpy()
-        buf = memoryview(arr)
-        idx = len(self.aux_buffers)
-        self.aux_buffers.append(buf)
-
-        # Pack tensor metadata as Ext type
-        dtype = str(obj.dtype).removeprefix("torch.")
-        meta = (dtype, tuple(obj.shape), idx)
+        meta = self._encode_regular_tensor_meta(obj)
         return msgpack.Ext(CUSTOM_TYPE_TENSOR, pickle.dumps(meta, protocol=pickle.HIGHEST_PROTOCOL))
 
     def _encode_numpy(self, obj: np.ndarray) -> msgpack.Ext:
@@ -382,7 +462,7 @@ class MsgpackDecoder:
             raise ValueError(f"Tensor list frame {idx} has {actual} bytes, expected {expected}")
         canonical_dtype = str(torch_dtype).removeprefix("torch.")
         flat = self._decode_tensor((canonical_dtype, (count,), idx), writable=True)
-        return _split_tensor_list(flat, shapes)
+        return split_tensor_list(flat, shapes)
 
     def _decode_nested_tensor(self, nested_meta: dict) -> torch.Tensor:
         """Decode nested tensor from serialized sub-tensors."""
@@ -669,7 +749,10 @@ def pack_into(target_buffer: bytestr, items: Sequence[bytestr]) -> None:
             for item_mv in item_mvs:
                 nbytes = item_mv.nbytes
                 struct.pack_into(_PACK_ENTRY_FMT, target_mv, entry_offset, payload_offset, nbytes)
-                target_mv[payload_offset : payload_offset + nbytes] = item_mv
+                # Callers (including batch_encode_into inside KVStorageManager._io_executor)
+                # run in thread pools with uncapped torch threads; release the GIL via NumPy
+                # rather than launching nested OpenMP torch.copy_ teams.
+                copy_bytes_into(target_mv, payload_offset, item_mv, 0, nbytes, allow_torch=False)
                 entry_offset += _PACK_ENTRY_SIZE
                 payload_offset += nbytes
         finally:

@@ -80,6 +80,46 @@ def test_pack_into_releases_views_on_error():
     source.clear()
 
 
+@pytest.mark.parametrize(
+    ("length", "readonly_src"),
+    [
+        pytest.param(128, False, id="small-mv"),
+        pytest.param(128 * 1024, False, id="medium-numpy"),
+        pytest.param(serial_utils.TORCH_COPY_MIN_BYTES + 4096, False, id="large-torch"),
+        pytest.param(serial_utils.TORCH_COPY_MIN_BYTES + 4096, True, id="large-readonly-src"),
+    ],
+)
+def test_copy_bytes_into_and_pack_into_all_size_tiers(length, readonly_src):
+    """Adaptive copy tiers preserve offsets, support read-only sources, and release buffer exports."""
+    src_data = bytes(np.arange(length + 31, dtype=np.uint8))
+    src_buf: bytes | bytearray = src_data if readonly_src else bytearray(src_data)
+    dst_buf = bytearray(length + 40)
+
+    with memoryview(dst_buf) as dst_mv, memoryview(src_buf) as src_mv:
+        serial_utils.copy_bytes_into(dst_mv, 19, src_mv, 11, length)
+    assert all(b == 0 for b in dst_buf[:19])
+    assert dst_buf[19 : 19 + length] == src_data[11 : 11 + length]
+    assert all(b == 0 for b in dst_buf[19 + length :])
+
+    if length >= serial_utils.TORCH_COPY_MIN_BYTES and not readonly_src:
+        dst_no_torch = bytearray(length)
+        with memoryview(dst_no_torch) as dst_mv, memoryview(src_buf) as src_mv:
+            serial_utils.copy_bytes_into(dst_mv, 0, src_mv, 0, length, allow_torch=False)
+        assert dst_no_torch == src_data[:length]
+
+    # Verify pack_into + unpack_from across the same tier and that no buffer exports linger.
+    item: bytes | bytearray = src_data[:length] if readonly_src else bytearray(src_data[:length])
+    packed = bytearray(serial_utils.calc_packed_size([b"hdr", item]))
+    serial_utils.pack_into(packed, [b"hdr", item])
+    unpacked = serial_utils.unpack_from(packed)
+    assert bytes(unpacked[0]) == b"hdr"
+    assert bytes(unpacked[1]) == src_data[:length]
+    del unpacked
+    packed.clear()
+    if isinstance(item, bytearray):
+        item.clear()
+
+
 @pytest.mark.parametrize("kind", ["tensor", "numpy"])
 def test_encode_decode_bytes_keeps_backing_buffer_alive(kind):
     """``decode_bytes`` keeps the source buffer alive independently for Tensor and NumPy views."""
