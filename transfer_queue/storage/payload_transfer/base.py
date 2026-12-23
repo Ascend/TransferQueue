@@ -22,6 +22,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
+from transfer_queue.storage.payload_transfer.direct_get import DirectTensorDestination as DirectTensorDestination
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     plan_storage_unit_affinity,
@@ -86,6 +87,7 @@ class PayloadReply:
     meta: dict[str, Any] = field(default_factory=dict)
     payload: dict[str, Any] | None = None
     wire_bytes: int = 0
+    direct_fields: frozenset[str] = frozenset()
 
 
 StorageHandler: TypeAlias = Callable[[RequestHeader, dict[str, Any] | None], PayloadReply]
@@ -99,6 +101,10 @@ class PayloadTransfer(ABC):
     backend decides whether only that request failed or the peer handle must be retired
     after draining in-flight operations and retaining accessible memory.
     """
+
+    # True when ``request(..., destinations=...)`` can unpack GET CPU tensor rows directly
+    # into caller-preallocated buffers instead of allocating intermediate receive buffers.
+    supports_direct_get: bool = False
 
     # ==================== Server-side (called by SimpleStorageUnit) ====================
 
@@ -128,18 +134,23 @@ class PayloadTransfer(ABC):
         header: RequestHeader,
         *,
         send: dict[str, Any] | None = None,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Send one storage request to ``peer_info`` and await its ``PayloadReply``.
 
         Write path (``PUT`` / ``UPDATE``):
-            Pass unencoded field values in ``send``. Returns ``PayloadReply(meta=..., payload=None)``
-            after the StorageUnit commits the write. Once returned, the backend no longer reads
-            ``send`` and source buffers may be reused.
+            Pass unencoded field values in ``send`` (``destinations`` must be ``None``). Returns
+            ``PayloadReply(meta=..., payload=None)`` after the StorageUnit commits the write. Once
+            returned, the backend no longer reads ``send`` and source buffers may be reused.
 
         Read path (``GET``, ``send=None``):
             Backend allocates receive buffers and returns decoded field values in ``reply.payload``.
-            Returned field values must carry caller-owned, writable buffers safe to retain and
-            mutate after ``request()`` returns (non-tensor / NumPy values are not repacked by
+            When ``supports_direct_get`` is True and ``destinations`` supplies a matching
+            ``DirectTensorDestination`` for a field, the backend may unpack matching rows directly
+            into the destination column. Only after all copies succeed, report those fields in
+            ``reply.direct_fields`` locally. Return all other fields in ``reply.payload``. Returned
+            field values must carry caller-owned, writable buffers safe to retain and mutate after
+            ``request()`` returns (non-tensor / NumPy values are not repacked by
             ``AsyncSimpleStorageManager`` before reaching user code).
 
         Errors and in-flight memory:

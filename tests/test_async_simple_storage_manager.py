@@ -29,6 +29,7 @@ from transfer_queue.controller import TransferQueueController
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
+from transfer_queue.storage.payload_transfer import PayloadReply
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
@@ -185,6 +186,28 @@ async def mock_async_storage_manager():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        PayloadReply(payload={}),
+        PayloadReply(payload={"x": [torch.zeros(2)]}, direct_fields=frozenset({"x"})),
+        PayloadReply(payload={}, direct_fields=frozenset({"x", "other"})),
+    ],
+    ids=["missing", "duplicate", "unexpected"],
+)
+async def test_get_rejects_inconsistent_direct_completion(mock_async_storage_manager, reply):
+    """A successful request must account for each field exactly once."""
+    manager = mock_async_storage_manager
+    manager.payload_transfer = Mock(supports_direct_get=True)
+    manager._request_payload = AsyncMock(return_value=reply)
+    meta = BatchMeta(
+        global_indexes=[0], partition_ids=["p"], field_schema={"x": {"dtype": torch.float32, "shape": (2,)}}
+    )
+    with pytest.raises(ValueError, match="Inconsistent direct GET reply"):
+        await manager.get_data(meta)
+
+
+@pytest.mark.asyncio
 async def test_async_storage_manager_mock_operations(mock_async_storage_manager):
     """Test AsyncSimpleStorageManager operations with mocked ZMQ."""
     manager = mock_async_storage_manager
@@ -214,7 +237,9 @@ async def test_async_storage_manager_mock_operations(mock_async_storage_manager)
 
     manager._put_to_single_storage_unit = AsyncMock()
     manager._get_from_single_storage_unit = AsyncMock(
-        side_effect=lambda indexes, fields, **_: (fields, {field: test_data[field][indexes] for field in fields})
+        side_effect=lambda indexes, fields, **_: PayloadReply(
+            payload={field: test_data[field][indexes] for field in fields}
+        )
     )
     manager._clear_single_storage_unit = AsyncMock()
     manager.notify_data_update = AsyncMock()
@@ -367,7 +392,7 @@ async def test_get_data_routes_from_hash():
         su = target_storage_unit
         called_with[su] = list(global_indexes)
         tensors = [torch.zeros(2) for _ in global_indexes]
-        return fields, {"f": tensors}
+        return PayloadReply(payload={"f": tensors})
 
     manager._get_from_single_storage_unit = fake_get
 
@@ -397,7 +422,7 @@ async def test_get_data_sends_each_unit_the_parser_args_of_its_samples():
 
     async def fake_get(global_indexes, fields, target_storage_unit=None, data_parser=None, parser_args=None, **_):
         called_with[target_storage_unit] = (list(global_indexes), data_parser, parser_args)
-        return fields, {"f": [torch.zeros(2) for _ in global_indexes]}
+        return PayloadReply(payload={"f": [torch.zeros(2) for _ in global_indexes]})
 
     manager._get_from_single_storage_unit = fake_get
 
@@ -438,7 +463,9 @@ async def test_get_data_reads_linked_field_once_from_source():
 
     async def fake_get(global_indexes, fields, target_storage_unit=None, **kwargs):
         calls.append((list(global_indexes), list(fields)))
-        return fields, {f: [torch.tensor([gi * 10.0 + (f == "response")]) for gi in global_indexes] for f in fields}
+        return PayloadReply(
+            payload={f: [torch.tensor([gi * 10.0 + (f == "response")]) for gi in global_indexes] for f in fields}
+        )
 
     manager._get_from_single_storage_unit = fake_get
 
@@ -782,7 +809,7 @@ async def test_get_data_parses_a_linked_field_on_its_source_unit_once_per_distin
     async def fake_get(global_indexes, fields, target_storage_unit=None, data_parser=None, parser_args=None, **_):
         requests.append((target_storage_unit, list(global_indexes), list(fields), parser_args))
         rows = list(zip(global_indexes, parser_args, strict=True))
-        return fields, {f: [f"{f}_{gi}_{arg}" for gi, arg in rows] for f in fields}
+        return PayloadReply(payload={f: [f"{f}_{gi}_{arg}" for gi, arg in rows] for f in fields})
 
     manager._get_from_single_storage_unit = fake_get
 
@@ -830,7 +857,7 @@ async def test_get_data_reads_the_fields_a_row_links_to_one_source_together():
 
     async def fake_get(global_indexes, fields, target_storage_unit=None, data_parser=None, parser_args=None, **_):
         requests.append((list(global_indexes), sorted(fields)))
-        return fields, {f: [f"{f}_{gi}" for gi in global_indexes] for f in fields}
+        return PayloadReply(payload={f: [f"{f}_{gi}" for gi in global_indexes] for f in fields})
 
     manager._get_from_single_storage_unit = fake_get
 

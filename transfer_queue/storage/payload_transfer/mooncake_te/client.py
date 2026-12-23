@@ -35,11 +35,11 @@ import functools
 import threading
 import time
 import weakref
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from transfer_queue.storage.payload_transfer.base import Operation, PayloadReply, RequestHeader
+from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, Operation, PayloadReply, RequestHeader
 from transfer_queue.storage.payload_transfer.buffer_pool import (
     BufferLease,
     BufferPoolClosedError,
@@ -554,7 +554,12 @@ class MooncakeTEClient:
             )
 
     async def request(
-        self, peer_key: tuple[str, int], header: RequestHeader, *, send: dict[str, Any] | None = None
+        self,
+        peer_key: tuple[str, int],
+        header: RequestHeader,
+        *,
+        send: dict[str, Any] | None = None,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_key``."""
         self._check_usable()
@@ -583,7 +588,7 @@ class MooncakeTEClient:
         try:
             self._check_usable()
             if header.operation == Operation.GET:
-                return await self._do_get(state, peer_key, header, deadline)
+                return await self._do_get(state, peer_key, header, deadline, destinations=destinations)
             assert send is not None
             return await self._do_put(state, peer_key, header, send, deadline)
         finally:
@@ -789,14 +794,21 @@ class MooncakeTEClient:
                 plan.close()
 
     @staticmethod
-    def _decode_inline_get(resp: FinalResp) -> tuple[dict[str, Any], dict[str, Any]]:
+    def _decode_inline_get(
+        resp: FinalResp,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
+    ) -> PayloadReply:
         if resp.stream_meta is None or resp.inline is None:
             raise TransferError("Malformed inline GET FinalResp: missing stream_meta or inline bytes", transient=False)
-        asm = PayloadAssembler(resp.stream_meta, expected_total_bytes=len(resp.inline))
+        asm = PayloadAssembler(
+            resp.stream_meta,
+            expected_total_bytes=len(resp.inline),
+            destinations=destinations,
+        )
         if len(resp.inline) > 0:
             with memoryview(resp.inline) as mv:
                 asm.consume_slice(mv, 0, len(resp.inline))
-        return decode_bytes(resp.meta), asm.finish()
+        return asm.finish_get(decode_bytes(resp.meta), len(resp.inline) + len(resp.meta))
 
     async def _do_get(
         self,
@@ -804,6 +816,8 @@ class MooncakeTEClient:
         peer_key: tuple[str, int],
         header: RequestHeader,
         deadline: float,
+        *,
+        destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         self._require_pool()
         loop = asyncio.get_running_loop()
@@ -845,9 +859,7 @@ class MooncakeTEClient:
                 assert recv_lease is not None
                 recv_lease.release()
                 recv_lease = None
-                meta, payload = await loop.run_in_executor(self._copy_executor, self._decode_inline_get, msg)
-                inline_len = len(msg.inline) if msg.inline is not None else 0
-                return PayloadReply(meta=meta, payload=payload, wire_bytes=inline_len + len(msg.meta))
+                return await loop.run_in_executor(self._copy_executor, self._decode_inline_get, msg, destinations)
 
             if not isinstance(msg, WindowReady) or msg.stream_meta is None or msg.meta is None or msg.total_bytes < 0:
                 conn.close()
@@ -859,7 +871,7 @@ class MooncakeTEClient:
                 self._copy_executor,
                 lambda: (
                     decode_bytes(meta_bytes),
-                    PayloadAssembler(stream_meta, expected_total_bytes=total_bytes),
+                    PayloadAssembler(stream_meta, expected_total_bytes=total_bytes, destinations=destinations),
                 ),
             )
             stream_offset = 0
@@ -940,8 +952,9 @@ class MooncakeTEClient:
                     if recv_lease is not None:
                         recv_lease.release()
                         recv_lease = None
-                    payload = await loop.run_in_executor(self._copy_executor, assembler.finish)
-                    return PayloadReply(meta=meta, payload=payload, wire_bytes=total_bytes + len(meta_bytes))
+                    return await loop.run_in_executor(
+                        self._copy_executor, assembler.finish_get, meta, total_bytes + len(meta_bytes)
+                    )
 
                 next_msg = await self._recv_msg(
                     conn,
