@@ -17,10 +17,12 @@ import logging
 import os
 import shutil
 import subprocess
+from importlib.metadata import version
 from typing import Any
 
 import ray
 from omegaconf import DictConfig
+from packaging.version import Version
 
 from transfer_queue.storage.bootstrap.provider import StorageBootstrapProvider
 from transfer_queue.utils.yuanrong_utils import get_local_ip_addresses, kill_actors_and_placement_group
@@ -80,14 +82,16 @@ def start_datasystem_worker(
     worker_args: str = "",
     enable_rdma: bool = False,
     ucx_env_vars: dict | None = None,
-) -> None:
-    """Start Yuanrong datasystem worker in metastore mode.
+) -> str | None:
+    """Start a worker and return the address of any standalone Coordinator started with it.
 
     Args:
         worker_address: Worker address in format host:port
-        metastore_address: Metastore address in format host:port
-        is_head: Whether this node should start metastore service
+        metastore_address: Shared Metastore or Coordinator address in format host:port
+        is_head: Whether this node should start the coordination service
         worker_args: Additional arguments to append to dscli start command
+        enable_rdma: Enable RDMA for worker communication.
+        ucx_env_vars: UCX environment overrides for the worker.
 
     Raises:
         RuntimeError: If dscli command fails
@@ -95,13 +99,20 @@ def start_datasystem_worker(
     if not shutil.which("dscli"):
         raise RuntimeError("dscli executable not found in PATH. Please run `pip install openyuanrong-datasystem`.")
 
-    cmd = ["dscli", "start", "-w", "--worker_address", worker_address]
-    cmd.extend(["--metastore_address", metastore_address])
-    if is_head:
-        cmd.extend(["--start_metastore_service", "true"])
+    ds_version = Version(version("openyuanrong-datasystem"))
+    use_coordinator = ds_version >= Version("0.10.1")
+    start_coordinator = use_coordinator and is_head
+    cmd = ["dscli", "start", "-a" if start_coordinator else "-w", "--worker_address", worker_address]
+    if use_coordinator:
+        cmd.extend(["--coordinator_address", metastore_address])
+    else:
+        cmd.extend(["--metastore_address", metastore_address])
+        if is_head:
+            cmd.extend(["--start_metastore_service", "true"])
 
-    # Built-in default options
-    cmd.extend(["--arena_per_tenant", "1", "--enable_worker_worker_batch_get", "true"])
+    cmd.extend(["--arena_per_tenant", "1"])
+    if ds_version < Version("0.10.0"):
+        cmd.extend(["--enable_worker_worker_batch_get", "true"])
 
     # Append worker_args if provided
     if worker_args:
@@ -151,27 +162,26 @@ def start_datasystem_worker(
     except subprocess.TimeoutExpired as err:
         raise RuntimeError(f"dscli start timed out: {err}") from err
 
+    mode = "coordinator" if use_coordinator else "metastore"
     if ds_result.returncode == 0 and "[  OK  ]" in ds_result.stdout:
-        logger.info(
-            f"dscli started Yuanrong datasystem ({node_type}, metastore mode) at {worker_address} successfully."
-        )
+        logger.info(f"dscli started Yuanrong datasystem ({node_type}, {mode} mode) at {worker_address} successfully.")
+        return metastore_address if start_coordinator else None
     else:
         raise RuntimeError(
-            f"Failed to start datasystem ({node_type}, metastore mode) at {worker_address}. "
+            f"Failed to start datasystem ({node_type}, {mode} mode) at {worker_address}. "
             f"Return code: {ds_result.returncode}, Output: {ds_result.stdout}"
         )
 
 
-def stop_datasystem_worker(worker_address: str) -> None:
-    """Stop Yuanrong datasystem worker.
-
-    Args:
-        worker_address: Worker address in format host:port
-    """
+def stop_datasystem_worker(worker_address: str, coordinator_address: str | None = None) -> None:
+    """Stop the worker and any Coordinator started by this actor."""
     if worker_address:
+        cmd = ["dscli", "stop", "--worker_address", worker_address]
+        if coordinator_address:
+            cmd.extend(["--coordinator_address", coordinator_address])
         try:
             result = subprocess.run(
-                ["dscli", "stop", "--worker_address", worker_address],
+                cmd,
                 timeout=90,
                 capture_output=True,
             )
@@ -245,6 +255,7 @@ class YuanrongWorkerActor:
         self.head_node_ip = node_ips[0]
         self.metastore_address = f"{self.head_node_ip}:{metastore_port}"
         self.is_head = self.my_ip == self.head_node_ip
+        self.started_coordinator: str | None = None
 
         logger.info(
             f"YuanrongWorkerActor initialized on node {self.my_ip}: "
@@ -262,7 +273,7 @@ class YuanrongWorkerActor:
             RuntimeError: If dscli command fails
         """
         logger.info(f"Starting datasystem worker at {self.worker_address}...")
-        start_datasystem_worker(
+        self.started_coordinator = start_datasystem_worker(
             self.worker_address,
             metastore_address=self.metastore_address,
             is_head=self.is_head,
@@ -289,7 +300,7 @@ class YuanrongWorkerActor:
     def stop(self) -> None:
         """Stop the datasystem worker on this node."""
         logger.info(f"Stopping datasystem worker at {self.worker_address}...")
-        stop_datasystem_worker(self.worker_address)
+        stop_datasystem_worker(self.worker_address, self.started_coordinator)
         logger.info(f"Datasystem worker stopped successfully at {self.worker_address}")
 
 

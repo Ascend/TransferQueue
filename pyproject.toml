@@ -124,7 +124,8 @@ test = [
     "pytest-mock",
 ]
 yuanrong = [
-    "openyuanrong-datasystem==0.8.1"
+    "openyuanrong-datasystem>=0.8.1,<=0.10.1",
+    "packaging",
 ]
 mooncake = [
     "mooncake-transfer-engine>=0.3.13",
