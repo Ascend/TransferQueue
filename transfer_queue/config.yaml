@@ -7,6 +7,9 @@ metrics:
   # HTTP port for /metrics endpoint (0 = auto-assign free port)
   port: 0
 
+# Optional external object store for auxiliary rollout outputs (disabled by default).
+aux_object_store: null
+
 controller:
   # Select python or rust.
   backend: python

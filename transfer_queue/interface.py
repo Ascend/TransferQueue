@@ -46,7 +46,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
-from transfer_queue import data_dump
+from transfer_queue import aux_output, data_dump
 from transfer_queue.client import TransferQueueClient
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.kv_lock import _close_lock_managers, _lock_settings, _start_lock_managers
@@ -89,7 +89,9 @@ def _initialize_client(conf: DictConfig) -> TransferQueueClient:
     global _TQ_CLIENT
     if _TQ_CLIENT is None:
         _TQ_CLIENT = TransferQueueClient(
-            client_id=f"TransferQueueClient_{os.getpid()}", controller_info=conf.controller.zmq_info
+            client_id=f"TransferQueueClient_{os.getpid()}",
+            controller_info=conf.controller.zmq_info,
+            aux_object_store=conf.get("aux_object_store"),
         )
         backend_name = conf.backend.storage_backend
         _TQ_CLIENT.initialize_storage_manager(manager_type=backend_name, config=conf.backend[backend_name])
@@ -173,6 +175,7 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     controller_cls: Any
     if controller_backend not in ("python", "rust"):
         raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
+    aux_output.normalize_aux_store_config(final_conf.get("aux_object_store"))
 
     sampler = resolve_sampler(final_conf.controller.sampler)
 
@@ -1055,7 +1058,12 @@ async def async_kv_batch_put(
         tq_client.validate_tags(tags)
 
     # 1. translate user-specified key to BatchMeta
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=True)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys,
+        partition_id=partition_id,
+        create=True,
+        _write_fields=fields.keys() if fields is not None else None,
+    )
 
     if batch_meta.size != len(keys):
         raise RuntimeError(
@@ -1328,7 +1336,7 @@ async def async_kv_clear(keys: list[str] | str, partition_id: str, fields: list[
         )
         return
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False, _raw=True)
 
     if batch_meta.size > 0:
         await tq_client.async_clear_samples(batch_meta)
