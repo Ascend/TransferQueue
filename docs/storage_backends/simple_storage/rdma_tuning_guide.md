@@ -43,10 +43,10 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (`mo
 | `MC_TRANSFER_TIMEOUT` | Environment | `30` (s, Mooncake C++) | Native Mooncake TE timeout. Server automatically sets `confirm_grace_timeout_s = MC_TRANSFER_TIMEOUT + 5s`. |
 | `MC_RDMA_NOTIFY_ENABLED` | Environment | `0` *(set by TQ)* | Disables Mooncake's unused RDMA notification channel (otherwise enabled by default in Mooncake 0.3.14+, pinning `32 MiB` per `RdmaEndPoint` and running a background polling thread). Set `MC_RDMA_NOTIFY_ENABLED=1` explicitly before init if another component in the same process uses Mooncake RDMA notifications. |
 | `MC_FORCE_TCP` / `MC_FORCE_HCA` | Environment | *(unset)* | Standard Mooncake transport overrides (`MC_FORCE_TCP` unconditionally takes precedence over `MC_FORCE_HCA` and HCA discovery). |
-| `SERVER_MAX_ISOLATED_BUFFERS` | `mooncake_te/server.py` | `8` | Safety cap on replacement staging buffers a StorageUnit may allocate after unconfirmed client disconnects/timeouts before entering sticky fatal state. |
-| `_COPY_EXECUTOR_WORKERS` | `mooncake_te/client.py` | `8` | Client thread pool size for host staging copies. |
-| `_CLIENT_COPY_TORCH_THREADS` | `mooncake_te/client.py` | `2` | Per-worker PyTorch OpenMP thread cap on client `_copy_executor` (`min(2, TQ_NUM_THREADS, CPU_COUNT)`). Prevents `8 × 8 = 64` OpenMP thread oversubscription per client while preserving multi-MB `torch.copy_` throughput on GET. |
-| `_rdma_executor` workers | `mooncake_te/client.py` | `max(4, pool.num_slots)` | Thread pool for blocking native `transfer_sync_write` / `transfer_sync_read` calls; automatically sized to active buffer concurrency. |
+| `SERVER_MAX_ISOLATED_BUFFERS` | `rdma/server.py` | `8` | Safety cap on replacement staging buffers a StorageUnit may allocate after unconfirmed client disconnects/timeouts before entering sticky fatal state. |
+| `_COPY_EXECUTOR_WORKERS` | `rdma/client.py` | `8` | Client thread pool size for host staging copies. |
+| `_CLIENT_COPY_TORCH_THREADS` | `rdma/client.py` | `2` | Per-worker PyTorch OpenMP thread cap on client `_copy_executor` (`min(2, TQ_NUM_THREADS, CPU_COUNT)`). Prevents `8 × 8 = 64` OpenMP thread oversubscription per client while preserving multi-MB `torch.copy_` throughput on GET. |
+| `_rdma_executor` workers | `rdma/client.py` | `max(4, pool.num_slots)` | Thread pool for blocking native RDMA calls; automatically sized to active buffer concurrency. |
 
 ### 1.3 NIXL / UCX (`nixl`) Specific Options
 

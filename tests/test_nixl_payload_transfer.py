@@ -49,10 +49,14 @@ from transfer_queue.storage.payload_transfer import (
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import prepare_payload_plan
 from transfer_queue.storage.payload_transfer.direct_get import Column
-from transfer_queue.storage.payload_transfer.nixl import server as nixl_server
 from transfer_queue.storage.payload_transfer.nixl import transfer as nixl_transfer
 from transfer_queue.storage.payload_transfer.nixl import utils as nixl_utils
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.nixl.engine import NixlClientEngine
+from transfer_queue.storage.payload_transfer.rdma import PreDmaTransferError
+from transfer_queue.storage.payload_transfer.rdma import client as rdma_client
+from transfer_queue.storage.payload_transfer.rdma import server as rdma_server
+from transfer_queue.storage.payload_transfer.rdma.signaling import (
+    FinalResp,
     PutReq,
     WindowReady,
     _decode_message,
@@ -360,6 +364,195 @@ async def test_factory_wire_compat_and_ucx_env_scoping(tmp_path: Path, monkeypat
 # =============================================================================
 
 
+def _startup_endpoint() -> tuple[NixlPayloadTransfer, _StubNixlAgent]:
+    agent = _StubNixlAgent("startup", ["UCX"])
+    endpoint = NixlPayloadTransfer(
+        owner_id="startup",
+        config={"local_hostname": "127.0.0.1", "client_buffer_pool_bytes": 65536, "server_buffer_bytes": 32768},
+        agent_factory=lambda *_: agent,
+    )
+    return endpoint, agent
+
+
+@pytest.mark.parametrize("role,fail_at", [("client", 1), ("client", 2), ("server", 1)])
+def test_executor_startup_failure_deregisters_pool(role, fail_at):
+    """A partially constructed endpoint must release its registered pool before returning the error."""
+    endpoint, agent = _startup_endpoint()
+    first = MagicMock()
+    outcomes = [first] * (fail_at - 1) + [RuntimeError("executor startup failed")]
+    with (
+        patch("concurrent.futures.ThreadPoolExecutor", side_effect=outcomes),
+        pytest.raises(RuntimeError, match="executor startup failed"),
+    ):
+        if role == "client":
+            endpoint.start_client()
+        else:
+            endpoint.listen(handle=MagicMock())
+    assert not agent.registrations and len(agent.deregister_calls) == 1
+    if fail_at == 2:
+        first.shutdown.assert_called_once()
+    endpoint.shutdown()
+
+
+def test_signaling_loop_failure_wakes_listener_and_deregisters_pool():
+    """Even a failure before the signaling loop starts must wake listen() for rollback."""
+    endpoint, agent = _startup_endpoint()
+    error = OSError("event loop creation failed")
+    errors = []
+
+    def listen():
+        try:
+            endpoint.listen(handle=MagicMock())
+        except OSError as exc:
+            errors.append(exc)
+
+    with patch.object(asyncio, "new_event_loop", side_effect=error):
+        caller = threading.Thread(target=listen, daemon=True)
+        caller.start()
+        caller.join(timeout=3)
+    assert not caller.is_alive(), "listen() is still waiting for the failed signaling thread"
+    assert errors == [error]
+    assert not agent.registrations and len(agent.deregister_calls) == 1
+    endpoint.shutdown()
+
+
+@pytest.mark.parametrize("fail_at", ["initialize_xfer", "transfer"])
+@pytest.mark.asyncio
+async def test_cancel_after_native_failure_preserves_slot_ownership(fail_at):
+    """Cancellation can hide the worker error from asyncio. Only a pre-DMA failure permits reuse."""
+    cli = _nixl("cancel")
+    cli.start_client()
+    client, pool = cli._client, cli.buffer_pool
+    assert client is not None and pool is not None
+    may_have_posted = fail_at == "transfer"
+    submit = client._rdma_executor.submit
+
+    def finish_before_delivery(fn):
+        # Hold asyncio until the worker finishes so cancellation wins over result delivery.
+        future = submit(fn)
+        error = future.exception(timeout=3)
+        assert isinstance(error, TransferError)
+        assert isinstance(error, PreDmaTransferError) == (not may_have_posted)
+        assert lease.isolated == may_have_posted
+        return future
+
+    try:
+        with (
+            _reap_test_retained_arenas(),
+            pool.acquire(timeout=0) as lease,
+            patch("transfer_queue.storage.payload_transfer.nixl.engine._RETAINED_XFER_HANDLES", []),
+            patch.object(cli.agent, fail_at, side_effect=RuntimeError(fail_at)) as failure,
+            patch.object(client._rdma_executor, "submit", finish_before_delivery),
+        ):
+            task = asyncio.create_task(
+                client._rdma_transfer(
+                    op="READ",
+                    remote_endpoint="peer",
+                    lease_id=1,
+                    remote_meta=b"peer",
+                    local_lease=lease,
+                    local_ptr=lease.ptr,
+                    remote_addr=lease.ptr,
+                    length=1,
+                    deadline=time.monotonic() + 5,
+                )
+            )
+            asyncio.get_running_loop().call_soon(task.cancel)
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            failure.assert_called_once()
+        if may_have_posted:
+            assert cli.fatal_error is not None and lease.isolated
+        else:
+            assert cli.fatal_error is None and not lease.isolated
+            assert pool.free_slots == pool.num_slots and not pool.closed
+    finally:
+        cli.shutdown()
+
+
+def test_unsubmitted_handle_cleanup_preserves_early_exit():
+    """A release failure after setup must neither submit DMA nor replace the early exit."""
+    agent = _StubNixlAgent("cleanup", ["UCX"])
+    cfg = nixl_utils.NixlSettings.from_config(owner_id="cleanup", agent_factory=lambda *_: agent)
+    engine = NixlClientEngine(cfg)
+    with (
+        patch.object(agent, "initialize_xfer", wraps=agent.initialize_xfer) as prepare,
+        patch.object(agent, "release_xfer_handle", side_effect=RuntimeError("release failed")) as release,
+        patch.object(agent, "transfer") as post,
+    ):
+        executed = engine.transfer_blocking(
+            op="READ",
+            remote_endpoint="peer",
+            lease_id=1,
+            remote_meta=b"peer",
+            local_ptr=0,
+            remote_addr=0,
+            length=1,
+            deadline=time.monotonic() + 5,
+            is_stopped=lambda: prepare.called,
+        )
+        assert not executed
+        post.assert_not_called()
+        release.assert_called_once()
+    engine.close()
+
+
+@pytest.mark.parametrize("size", [8, 20_000], ids=["inline", "multi-window"])
+@pytest.mark.asyncio
+async def test_update_disconnect_after_commit_is_not_retryable(size):
+    """Losing the final response must not invite a second non-idempotent UPDATE."""
+    srv, cli = _nixl("update-server"), _nixl("update-client")
+    value = torch.zeros(size)
+
+    def handle(header, data):
+        if header.operation == Operation.UPDATE:
+            value.add_(data["x"])
+            return PayloadReply()
+        return PayloadReply(payload={"x": value})
+
+    try:
+        peer = srv.listen(handle=handle)
+        cli.start_client()
+        server = srv._server
+        assert server is not None
+        send = server._try_send
+
+        async def drop_final(conn, msg, *, deadline=None):
+            if isinstance(msg, FinalResp):
+                server._force_close_conn(conn)
+                return False
+            return await send(conn, msg, deadline=deadline)
+
+        with patch.object(server, "_try_send", drop_final), pytest.raises(TransferError) as exc:
+            await cli.request(peer, RequestHeader(Operation.UPDATE), send={"x": torch.ones(size)})
+        assert not exc.value.transient
+        reply = await cli.request(peer, RequestHeader(Operation.GET))
+        assert reply.payload is not None
+        torch.testing.assert_close(reply.payload["x"], torch.ones(size))
+    finally:
+        cli.shutdown()
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_first_get_setup_failure_refreshes_unconsumed_metadata():
+    """An abort before the first READ must let the next request load the peer's window metadata."""
+    srv, cli = _nixl("meta-server"), _nixl("meta-client")
+    value = torch.arange(1024)
+    try:
+        peer = srv.listen(handle=lambda *_: PayloadReply(payload={"x": value}))
+        cli.start_client()
+        with patch.object(rdma_client, "PayloadAssembler", side_effect=MemoryError), pytest.raises(MemoryError):
+            await cli.request(peer, RequestHeader(Operation.GET))
+        reply = await cli.request(peer, RequestHeader(Operation.GET))
+        assert reply.payload is not None
+        torch.testing.assert_close(reply.payload["x"], value)
+        assert srv._server is not None and srv._server.isolated_buffer_count == 0
+    finally:
+        cli.shutdown()
+        srv.shutdown()
+
+
 @pytest.mark.asyncio
 async def test_server_isolation_metadata_failure_and_fatal_cap(monkeypatch):
     """Replacement get_agent_metadata() failure releases new_lease; exceeding SERVER_MAX_ISOLATED_BUFFERS goes fatal."""
@@ -392,7 +585,7 @@ async def test_server_isolation_metadata_failure_and_fatal_cap(monkeypatch):
             srv_meta.shutdown()
 
         # 2. Exceeding SERVER_MAX_ISOLATED_BUFFERS enters sticky fatal.
-        monkeypatch.setattr(nixl_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
+        monkeypatch.setattr(rdma_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
         srv_cap = _nixl("srv-cap", confirm_grace_timeout_s=0.1)
         try:
             peer2 = srv_cap.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))

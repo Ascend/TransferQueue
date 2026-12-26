@@ -64,9 +64,10 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.direct_get import Column
-from transfer_queue.storage.payload_transfer.mooncake_te import server as mc_server
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.rdma import config as rdma_config
+from transfer_queue.storage.payload_transfer.rdma import server as rdma_server
+from transfer_queue.storage.payload_transfer.rdma.signaling import (
     GetReq,
     PutReq,
     WindowReady,
@@ -523,7 +524,7 @@ def test_config_and_host_resolution(tmp_path, monkeypatch):
         }
     }
     cfg = mc_utils.MooncakeTESettings.from_config(
-        owner_id="nested-check", config=mc_utils.extract_mooncake_te_config(nested_cfg)
+        owner_id="nested-check", config=rdma_config.extract_backend_config(nested_cfg, "mooncake_te")
     )
     assert cfg.protocol == "rdma"
     assert cfg.devices == "mlx5_1,mlx5_2"
@@ -548,11 +549,14 @@ def test_config_and_host_resolution(tmp_path, monkeypatch):
             },
         )
     assert (
-        mc_utils.extract_mooncake_te_config({"payload_transfer": {"backend": "mooncake_te", "protocol": "tcp"}}) == {}
+        rdma_config.extract_backend_config(
+            {"payload_transfer": {"backend": "mooncake_te", "protocol": "tcp"}}, "mooncake_te"
+        )
+        == {}
     )
 
-    monkeypatch.setattr(mc_utils.resource, "getrlimit", lambda _r: (64 * 1024, 64 * 1024))
-    hint = mc_utils._memlock_hint(64 * 1024 * 1024)
+    monkeypatch.setattr(rdma_config.resource, "getrlimit", lambda _r: (64 * 1024, 64 * 1024))
+    hint = rdma_config.memlock_hint(64 * 1024 * 1024)
     assert "RLIMIT_MEMLOCK" in hint and "ulimit -l unlimited" in hint
 
     # Linux-guarded RoCE IPv4 lookup for IPv6-only management hosts.
@@ -974,7 +978,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
 @pytest.mark.asyncio
 async def test_su_exceeding_max_isolated_buffers_enters_sticky_fatal(monkeypatch):
     """Exceeding SERVER_MAX_ISOLATED_BUFFERS keeps buffers pinned, drains queue, and returns 1-RTT fatal ErrorResp."""
-    monkeypatch.setattr(mc_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
+    monkeypatch.setattr(rdma_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
     with _reap_test_retained_arenas():
         fabric2 = FakeRdmaFabric()
         srv_cap = _te(
@@ -1083,13 +1087,13 @@ async def test_get_mid_stream_disconnect_is_transient_but_timeout_is_not():
         orig_expose = srv._server._expose_and_wait_ack
         calls = 0
 
-        async def _drop_before_second(conn, lease_id, ready_msg, deadline, confirm_grace_s):
+        async def _drop_before_second(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s):
             nonlocal calls
             calls += 1
             if calls == 2:
                 srv._server._force_close_conn(conn)  # type: ignore[union-attr]
-                return await orig_expose(conn, lease_id, ready_msg, deadline, confirm_grace_s)
-            return await orig_expose(conn, lease_id, ready_msg, deadline, confirm_grace_s)
+                return await orig_expose(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s)
+            return await orig_expose(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s)
 
         srv._server._expose_and_wait_ack = _drop_before_second  # type: ignore[method-assign]
         with pytest.raises(TransferError) as exc_info:
@@ -1114,10 +1118,10 @@ async def test_get_mid_stream_disconnect_is_transient_but_timeout_is_not():
         cli_slow.start_client()
         try:
 
-            async def _stall_second(conn, lease_id, ready_msg, deadline, confirm_grace_s):
+            async def _stall_second(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s):
                 if ready_msg.stream_meta is None:
                     await asyncio.sleep(0.25)
-                return await orig_expose(conn, lease_id, ready_msg, deadline, confirm_grace_s)
+                return await orig_expose(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s)
 
             srv._server._expose_and_wait_ack = _stall_second  # type: ignore[method-assign]
             with pytest.raises(TransferTimeout) as to_exc:
@@ -1135,8 +1139,6 @@ async def test_get_mid_stream_disconnect_is_transient_but_timeout_is_not():
 @pytest.mark.parametrize("scenario", ["inline_timeout", "window_timeout", "window_shutdown"])
 async def test_server_slow_client_reply_cleanup(monkeypatch, scenario):
     """A stalled reader must not keep the SU alive or pin a clean window on shutdown."""
-    from transfer_queue.storage.payload_transfer.mooncake_te import server as mc_server
-
     inline = scenario == "inline_timeout"
     shutdown_during_send = scenario == "window_shutdown"
     large = torch.zeros(8 << 20, dtype=torch.uint8)
@@ -1151,7 +1153,7 @@ async def test_server_slow_client_reply_cleanup(monkeypatch, scenario):
 
     backpressure_seen = threading.Event()
     stalled_writer: asyncio.StreamWriter | None = None
-    orig_cfg_sock = mc_server.configure_tcp_socket
+    orig_cfg_sock = rdma_server.configure_tcp_socket
 
     def _small_buf_configure(writer: asyncio.StreamWriter) -> None:
         orig_cfg_sock(writer)
@@ -1168,7 +1170,7 @@ async def test_server_slow_client_reply_cleanup(monkeypatch, scenario):
 
         monkeypatch.setattr(writer, "drain", _observe_drain)
 
-    monkeypatch.setattr(mc_server, "configure_tcp_socket", _small_buf_configure)
+    monkeypatch.setattr(rdma_server, "configure_tcp_socket", _small_buf_configure)
     fabric = FakeRdmaFabric()
     srv = _te(
         "srv-slow-reply",
@@ -1620,13 +1622,13 @@ async def test_manager_direct_get_e2e_fallbacks_and_retry(monkeypatch):
 
         su1_hook[0] = _sentinel_first
 
-        async def _drop_before_second_window(conn, lease_id, ready_msg, deadline, confirm_grace_s):
+        async def _drop_before_second_window(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s):
             nonlocal dropped_once
             if not dropped_once and ready_msg.stream_meta is None:
                 dropped_once = True
                 target_srv._force_close_conn(conn)
-                return mc_server._ExposeStatus.NOT_EXPOSED, None
-            return await orig_expose(conn, lease_id, ready_msg, deadline, confirm_grace_s)
+                return rdma_server._ExposeStatus.NOT_EXPOSED, None
+            return await orig_expose(conn, lease_id, ready_msg, meta_version, deadline, confirm_grace_s)
 
         monkeypatch.setattr(target_srv, "_expose_and_wait_ack", _drop_before_second_window)
         out_retry = await mgr.get_data(dense_meta)

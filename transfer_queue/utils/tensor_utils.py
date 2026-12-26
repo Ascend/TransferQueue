@@ -168,7 +168,7 @@ def merge_contiguous_memory(ptrs: list[int], sizes: list[int]) -> tuple[list[int
 
     Example:
         >>> merge_contiguous_memory([0, 10, 30], [10, 20, 10])
-        ([0, 30], [30, 10])
+        ([0], [40])
 
         >>> merge_contiguous_memory([0, 5, 20], [5, 5, 10])
         ([0, 20], [10, 10])

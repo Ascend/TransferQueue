@@ -13,16 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Client-side active one-sided NIXL endpoint for ``NixlPayloadTransfer``.
+"""Shared active one-sided RDMA client state machine for ``RdmaPayloadTransfer``.
 
-- Client initiates all one-sided NIXL transfers (``WRITE`` for PUT/UPDATE, ``READ`` for GET)
+- Client initiates all one-sided RDMA transfers (``WRITE`` for PUT/UPDATE, ``READ`` for GET)
   over a fixed-slot pre-registered ``RegisteredBufferPool`` and never exposes local memory to SUs.
 - Per-SU requests serialize per event loop over 1-in-1-out persistent TCP signaling connections
-  from ``transfer_queue.storage.payload_transfer.signaling``.
-- Server NIXL metadata (``WindowReady.remote_meta``) is imported lazily once per SU and refreshed
-  automatically if an SU replaces an isolated staging window.
+  from ``transfer_queue.storage.payload_transfer.rdma.signaling``.
 - Supports 1-RTT TCP inline transfers for payloads <= ``inline_threshold_bytes`` and Direct-GET
   unpacking directly into caller-preallocated output columns via ``PayloadAssembler``.
+- Delegates native RDMA execution, optional lazy remote metadata loading, and engine teardown to
+  a thin ``RdmaClientEngine`` adapter.
 """
 
 from __future__ import annotations
@@ -34,8 +34,9 @@ import threading
 import time
 import weakref
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Literal, Protocol
 
 from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, Operation, PayloadReply, RequestHeader
 from transfer_queue.storage.payload_transfer.buffer_pool import (
@@ -50,13 +51,8 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.nixl.utils import (
-    NixlAgentProtocol,
-    NixlSettings,
-    init_agent_and_pool,
-    normalize_agent_name,
-)
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.rdma.config import RdmaSettings
+from transfer_queue.storage.payload_transfer.rdma.signaling import (
     DEFAULT_STREAM_READER_LIMIT,
     ClientSignalingConnection,
     ErrorResp,
@@ -77,10 +73,54 @@ logger = get_logger(__name__)
 _COPY_EXECUTOR_WORKERS = 8
 _CLIENT_COPY_TORCH_THREADS = 2
 
-# Retains unreleased in-flight NIXL xfer handles after fatal isolation so nixl_xfer_handle.__del__
-# does not invoke releaseXferReq() while DMA may still be active.
-_RETAINED_XFER_HANDLES_LOCK = threading.Lock()
-_RETAINED_XFER_HANDLES: list[Any] = []
+
+class PreDmaTransferError(TransferError):
+    """Error raised by ``RdmaClientEngine.transfer_blocking`` *before* posting hardware DMA.
+
+    Because the local staging buffer was never exposed to native DMA, ``RdmaClient`` releases
+    the lease cleanly without isolating the slot or poisoning the client.
+    """
+
+
+class PreDmaTransferTimeout(PreDmaTransferError, TransferTimeout):
+    """Timeout raised by ``RdmaClientEngine.transfer_blocking`` before posting hardware DMA."""
+
+
+class RdmaClientEngine(Protocol):
+    """Thin backend engine hook plugged into ``RdmaClient``."""
+
+    backend_name: str
+    label: str
+
+    def allocate_pool(self) -> RegisteredBufferPool:
+        """Allocate a registered staging pool owned by the client."""
+
+    def transfer_blocking(
+        self,
+        *,
+        op: Literal["WRITE", "READ"],
+        remote_endpoint: str,
+        lease_id: int,
+        remote_meta: bytes | None,
+        local_ptr: int,
+        remote_addr: int,
+        length: int,
+        deadline: float,
+        is_stopped: Callable[[], bool],
+    ) -> bool:
+        """Execute one synchronous one-sided RDMA transfer inside ``_rdma_executor``.
+
+        Returns ``True`` when the transfer completed, or ``False`` if it expired/stopped before
+        posting DMA. Raising ``PreDmaTransferError`` signals a clean pre-DMA abort; any other
+        exception indicates potential in-flight DMA and causes ``RdmaClient`` to isolate the
+        staging slot and enter sticky fatal state.
+        """
+
+    def wake_waiters(self) -> None:
+        """Wake blocked workers on shutdown or fatal error. Safe to call repeatedly."""
+
+    def close(self) -> None:
+        """Tear down backend engine state after executors drain and before closing the pool."""
 
 
 async def _run_copy_on_lease(
@@ -129,6 +169,15 @@ async def _run_copy_on_lease(
         raise
 
 
+def _pack_inline_sync(plan: PayloadPlan) -> bytes:
+    """Pack a small payload into contiguous ``bytes`` for 1-RTT inline TCP PUT."""
+    buf = bytearray(plan.total_bytes)
+    if plan.total_bytes > 0:
+        with memoryview(buf) as mv:
+            plan.write_slice(mv, 0, plan.total_bytes)
+    return bytes(buf)
+
+
 @dataclass
 class _LoopClientState:
     loop_ref: weakref.ReferenceType[asyncio.AbstractEventLoop]
@@ -136,69 +185,55 @@ class _LoopClientState:
     locks: dict[tuple[str, int], asyncio.Lock] = field(default_factory=dict)
 
 
-class NixlClient:
-    """Dedicated client-side NIXL agent + 1-in-1-out TCP signaling endpoint."""
+class RdmaClient:
+    """Dedicated client-side one-sided RDMA + 1-in-1-out TCP signaling endpoint."""
 
-    def __init__(self, cfg: NixlSettings) -> None:
+    def __init__(self, cfg: RdmaSettings, engine: RdmaClientEngine) -> None:
         self._cfg = cfg
+        self._engine = engine
+        self._label = engine.label
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
         self._fatal_reason: str | None = None
 
-        device_hint: tuple[str, ...] | str | None = (
-            cfg.affinity_plan.nic_devices
-            if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices
-            else cfg.devices
-        )
-        numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
-
-        self._agent: NixlAgentProtocol | None = None
-        self._pool: RegisteredBufferPool | None = None
-        self._agent, self._agent_name, self._pool = init_agent_and_pool(
-            cfg,
-            role="client",
-            device_hint=device_hint,
-            numa_node=numa_node,
-            pool_capacity_bytes=cfg.client_buffer_pool_bytes,
-            slot_bytes=cfg.effective_client_buffer_bytes,
-            max_isolated_slots=0,
-        )
-
-        self._meta_lock = threading.Lock()
-        self._meta_cond = threading.Condition(self._meta_lock)
-        self._loaded_peers: dict[str, bytes] = {}
-        self._loaded_peer_lease_id: dict[str, int] = {}
-        self._active_xfers: dict[str, int] = {}
-
-        self._rdma_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=max(4, self._pool.num_slots),
-            thread_name_prefix=f"tq-nixl-cli-rdma-{cfg.owner_id}",
-        )
-        copy_threads = min(_CLIENT_COPY_TORCH_THREADS, TQ_NUM_THREADS, CPU_COUNT)
-        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
-            copy_threads = min(copy_threads, len(cfg.affinity_plan.cpu_set))
-        self._copy_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=_COPY_EXECUTOR_WORKERS,
-            thread_name_prefix=f"tq-nixl-cli-copy-{cfg.owner_id}",
-            initializer=functools.partial(
-                set_pytorch_auto_parallel_threads,
-                target_num_threads=max(1, copy_threads),
-                info=f"[{cfg.owner_id}] nixl_cli_copy",
-            ),
-        )
         self._loop_lock = threading.Lock()
         self._loop_states: dict[int, _LoopClientState] = {}
 
-    @property
-    def agent(self) -> NixlAgentProtocol | None:
-        """Return the underlying NIXL agent, if active."""
-        return self._agent
+        tag = engine.backend_name
+        copy_threads = min(_CLIENT_COPY_TORCH_THREADS, TQ_NUM_THREADS, CPU_COUNT)
+        with ExitStack() as rollback:
+            rollback.callback(engine.close)
+            self._pool: RegisteredBufferPool | None = engine.allocate_pool()
+            rollback.callback(self._pool.close)
+            logger.info(
+                "[%s]: %s client pool (registered_mb=%.1f, slots=%d, slot_mb=%.1f)",
+                cfg.owner_id,
+                self._label,
+                self._pool.capacity_bytes / (1024 * 1024),
+                self._pool.num_slots,
+                self._pool.slot_bytes / (1024 * 1024),
+            )
+            self._rdma_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(4, self._pool.num_slots),
+                thread_name_prefix=f"tq-{tag}-cli-rdma-{cfg.owner_id}",
+            )
+            rollback.callback(self._rdma_executor.shutdown)
+            self._copy_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=_COPY_EXECUTOR_WORKERS,
+                thread_name_prefix=f"tq-{tag}-cli-copy-{cfg.owner_id}",
+                initializer=functools.partial(
+                    set_pytorch_auto_parallel_threads,
+                    target_num_threads=max(1, copy_threads),
+                    info=f"[{cfg.owner_id}] {tag}_cli_copy",
+                ),
+            )
+            rollback.pop_all()
 
     @property
-    def agent_name(self) -> str:
-        """Return this client's NIXL agent name."""
-        return self._agent_name
+    def engine_adapter(self) -> RdmaClientEngine:
+        """Return the backend engine adapter plugged into this client."""
+        return self._engine
 
     @property
     def buffer_pool(self) -> RegisteredBufferPool | None:
@@ -210,23 +245,20 @@ class NixlClient:
         """Return a fresh terminal error if this client entered fatal state."""
         return TransferError(self._fatal_reason, transient=False) if self._fatal_reason is not None else None
 
+    def _is_stopped(self) -> bool:
+        return self._closed or self._fatal_reason is not None
+
     def _check_usable(self) -> None:
         if self._fatal_reason is not None:
             raise TransferError(self._fatal_reason, transient=False)
         if self._closed:
-            raise TransferError("NIXL client is shut down", transient=False)
+            raise TransferError(f"{self._label} client is shut down", transient=False)
 
     def _require_pool(self) -> RegisteredBufferPool:
         self._check_usable()
         if self._pool is None:
-            raise TransferError("NIXL client is shut down", transient=False)
+            raise TransferError(f"{self._label} client is shut down", transient=False)
         return self._pool
-
-    def _require_agent(self) -> NixlAgentProtocol:
-        self._check_usable()
-        if self._agent is None:
-            raise TransferError("NIXL client is shut down", transient=False)
-        return self._agent
 
     def _check_deadline(self, deadline: float, label: str, *, wire_bytes: int = 0) -> None:
         if time.monotonic() >= deadline:
@@ -238,17 +270,16 @@ class NixlClient:
         first = False
         with self._state_lock:
             if self._fatal_reason is None:
-                self._fatal_reason = f"[{self._cfg.owner_id}] NIXL client fatal: {reason}"
+                self._fatal_reason = f"[{self._cfg.owner_id}] {self._label} client fatal: {reason}"
                 self._closed = True
                 first = True
             msg = self._fatal_reason
         if first:
-            logger.critical("[%s]: NIXL client entering fatal state: %s", self._cfg.owner_id, reason)
+            logger.critical("[%s]: %s client entering fatal state: %s", self._cfg.owner_id, self._label, reason)
             if self._pool is not None:
                 self._pool.close()
             self._close_all_connections()
-            with self._meta_cond:
-                self._meta_cond.notify_all()
+            self._engine.wake_waiters()
         return TransferError(msg, transient=False)
 
     def _close_all_connections(self) -> None:
@@ -306,15 +337,17 @@ class NixlClient:
         rem = deadline - time.monotonic()
         host, port = peer_key
         if rem <= 0:
-            raise TransferTimeout(f"Timed out connecting to NIXL peer {host}:{port}", transient=True)
+            raise TransferTimeout(f"Timed out connecting to {self._label} peer {host}:{port}", transient=True)
         try:
             reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(host, port, limit=DEFAULT_STREAM_READER_LIMIT), timeout=rem
             )
         except asyncio.TimeoutError as exc:
-            raise TransferTimeout(f"Timed out connecting to NIXL peer {host}:{port}", transient=True) from exc
+            raise TransferTimeout(f"Timed out connecting to {self._label} peer {host}:{port}", transient=True) from exc
         except OSError as exc:
-            raise TransferError(f"Failed connecting to NIXL peer {host}:{port}: {exc}", transient=True) from exc
+            raise TransferError(
+                f"Failed connecting to {self._label} peer {host}:{port}: {exc}", transient=True
+            ) from exc
         configure_tcp_socket(writer)
         conn = ClientSignalingConnection(
             peer_key,
@@ -337,7 +370,7 @@ class NixlClient:
             raise TransferTimeout("Timed out acquiring client staging slot", transient=True) from exc
         except (BufferPoolClosedError, BufferPoolIsolatedError) as exc:
             self._check_usable()
-            raise TransferError(f"NIXL client buffer pool unavailable: {exc}", transient=False) from exc
+            raise TransferError(f"{self._label} client buffer pool unavailable: {exc}", transient=False) from exc
 
     async def _send_msg(
         self,
@@ -346,7 +379,7 @@ class NixlClient:
         deadline: float,
         *,
         wire_bytes: int = 0,
-        label: str = "NIXL send timed out",
+        label: str = "RDMA send timed out",
         transient_after_wire: bool = True,
         retry_disconnect_after_wire: bool | None = None,
         on_wire: Callable[[], None] | None = None,
@@ -388,7 +421,7 @@ class NixlClient:
         deadline: float,
         *,
         wire_bytes: int = 0,
-        label: str = "NIXL reply timed out",
+        label: str = "RDMA reply timed out",
         transient: bool = True,
         retry_disconnect: bool | None = None,
         close_on_pre_timeout: bool = True,
@@ -429,6 +462,8 @@ class NixlClient:
             conn.close()
             return
         if lease_id is None and awaiting_next_ready:
+            # Non-final WindowAck already hit the wire; SU may have exposed the next WindowReady while
+            # local unpack was finishing. Briefly catch and settle it so SU avoids isolating its window.
             try:
                 in_flight = await asyncio.wait_for(conn.recv(), timeout=0.5)
             except Exception:
@@ -443,6 +478,7 @@ class NixlClient:
         if lease_id is None:
             conn.close()
             return
+        # Clean early abort (no indeterminate DMA): settle the window so SU keeps it reusable.
         try:
             await asyncio.wait_for(conn.send(WindowAck(lease_id=lease_id, written_len=0, is_last=True)), timeout=2.0)
         except Exception:
@@ -451,79 +487,11 @@ class NixlClient:
         if close_after_settle:
             conn.close()
 
-    def _begin_peer_xfer(
-        self,
-        agent: NixlAgentProtocol,
-        server_agent: str,
-        lease_id: int,
-        remote_meta: bytes | None,
-        deadline: float,
-    ) -> None:
-        """Ensure ``server_agent`` metadata is loaded monotonically and refcount active transfers."""
-        with self._meta_cond:
-            loaded_lease_id = self._loaded_peer_lease_id.get(server_agent, 0)
-            if lease_id < loaded_lease_id:
-                raise TransferError(
-                    f"Stale NIXL lease_id={lease_id} < loaded {loaded_lease_id} for peer {server_agent!r}",
-                    transient=True,
-                )
-            if remote_meta is not None and self._loaded_peers.get(server_agent) != remote_meta:
-                if server_agent in self._loaded_peers:
-                    while self._active_xfers.get(server_agent, 0) > 0:
-                        self._check_usable()
-                        rem = deadline - time.monotonic()
-                        if rem <= 0:
-                            raise TransferTimeout(
-                                f"Timed out waiting for in-flight NIXL transfers before reloading peer {server_agent}",
-                                transient=True,
-                            )
-                        self._meta_cond.wait(timeout=min(rem, 0.05))
-                    self._check_usable()
-                    # Re-check monotonic lease_id after waking up so a stale thread never overwrites a newer window.
-                    loaded_lease_id = self._loaded_peer_lease_id.get(server_agent, 0)
-                    if lease_id < loaded_lease_id:
-                        raise TransferError(
-                            f"Stale NIXL lease_id={lease_id} < loaded {loaded_lease_id} for peer {server_agent!r}",
-                            transient=True,
-                        )
-                    if self._loaded_peers.get(server_agent) != remote_meta:
-                        try:
-                            agent.remove_remote_agent(server_agent)
-                        except Exception:
-                            logger.warning("Failed to unload stale NIXL remote agent %s before reload", server_agent)
-                        self._loaded_peers.pop(server_agent, None)
-                        self._loaded_peer_lease_id.pop(server_agent, None)
-                if self._loaded_peers.get(server_agent) != remote_meta:
-                    loaded_name = normalize_agent_name(agent.add_remote_agent(remote_meta))
-                    if loaded_name != server_agent:
-                        raise TransferError(
-                            f"NIXL remote agent metadata mismatch: expected {server_agent!r}, got {loaded_name!r}",
-                            transient=False,
-                        )
-                    self._loaded_peers[server_agent] = remote_meta
-            if server_agent not in self._loaded_peers:
-                raise TransferError(
-                    f"Missing NIXL remote metadata for peer {server_agent!r}",
-                    transient=False,
-                )
-            if lease_id > self._loaded_peer_lease_id.get(server_agent, 0):
-                self._loaded_peer_lease_id[server_agent] = lease_id
-            self._active_xfers[server_agent] = self._active_xfers.get(server_agent, 0) + 1
-
-    def _end_peer_xfer(self, server_agent: str) -> None:
-        with self._meta_cond:
-            rem = self._active_xfers.get(server_agent, 0) - 1
-            if rem <= 0:
-                self._active_xfers.pop(server_agent, None)
-                self._meta_cond.notify_all()
-            else:
-                self._active_xfers[server_agent] = rem
-
-    async def _nixl_transfer(
+    async def _rdma_transfer(
         self,
         *,
-        kind: str,
-        server_agent: str,
+        op: Literal["WRITE", "READ"],
+        remote_endpoint: str,
         lease_id: int,
         remote_meta: bytes | None,
         local_lease: BufferLease,
@@ -533,111 +501,44 @@ class NixlClient:
         deadline: float,
         wire_bytes: int = 0,
     ) -> None:
-        """Execute one native NIXL ``WRITE`` / ``READ`` with two-layer timeout and DMA isolation."""
+        """Execute one native RDMA ``WRITE`` / ``READ`` with two-layer timeout and DMA isolation."""
         self._check_usable()
         self._check_deadline(
             deadline,
-            f"NIXL {kind.upper()} timed out before submission (peer={server_agent})",
+            f"{self._label} {op} timed out before submission (peer={remote_endpoint})",
             wire_bytes=wire_bytes,
         )
-        agent = self._require_agent()
         loop = asyncio.get_running_loop()
-        op = "WRITE" if kind == "write" else "READ"
-        backends_list = list(self._cfg.backends)
 
         def do_native() -> bool:
-            if self._closed or self._fatal_reason is not None or time.monotonic() >= deadline:
+            if self._is_stopped() or time.monotonic() >= deadline:
                 return False
-            began_peer_xfer = False
-            dma_posted = False
-            handle = None
-            state = "INIT"
-            settled = False
             try:
-                self._begin_peer_xfer(agent, server_agent, lease_id, remote_meta, deadline)
-                began_peer_xfer = True
-                local_descs = agent.get_xfer_descs([(local_ptr, length, 0)], "DRAM")
-                remote_descs = agent.get_xfer_descs([(remote_addr, length, 0)], "DRAM")
-                handle = agent.initialize_xfer(op, local_descs, remote_descs, server_agent, backends=backends_list)
-                if self._closed or self._fatal_reason is not None or time.monotonic() >= deadline:
-                    agent.release_xfer_handle(handle)
-                    handle = None
-                    settled = True
-                    return False
-                dma_posted = True
-                state = agent.transfer(handle)
-                polls = 0
-                while state == "PROC":
-                    if self._closed or self._fatal_reason is not None:
-                        raise self._trigger_fatal(
-                            f"NIXL {op} interrupted while in flight (peer={server_agent}, len={length})",
-                            isolate_lease=local_lease,
-                        )
-                    if time.monotonic() >= deadline:
-                        raise self._trigger_fatal(
-                            f"NIXL {op} timed out in flight (peer={server_agent}, len={length})",
-                            isolate_lease=local_lease,
-                        )
-                    if polls < 4:
-                        time.sleep(0)
-                    elif polls < 20:
-                        time.sleep(0.00005)
-                    else:
-                        time.sleep(0.0002)
-                    polls += 1
-                    state = agent.check_xfer_state(handle)
-                if state != "DONE":
-                    settled = True
-                    try:
-                        agent.release_xfer_handle(handle)
-                    except Exception:
-                        pass
-                    raise self._trigger_fatal(
-                        f"NIXL {op} entered state {state!r} (peer={server_agent}, len={length})",
-                        isolate_lease=local_lease,
-                    )
-                settled = True
-                agent.release_xfer_handle(handle)
-                return True
-            except TransferError:
-                if not dma_posted:
-                    if handle is not None:
-                        try:
-                            agent.release_xfer_handle(handle)
-                        except Exception:
-                            pass
-                        handle = None
-                    settled = True
+                return self._engine.transfer_blocking(
+                    op=op,
+                    remote_endpoint=remote_endpoint,
+                    lease_id=lease_id,
+                    remote_meta=remote_meta,
+                    local_ptr=local_ptr,
+                    remote_addr=remote_addr,
+                    length=length,
+                    deadline=deadline,
+                    is_stopped=self._is_stopped,
+                )
+            except PreDmaTransferError:
+                self._check_usable()
                 raise
             except BaseException as exc:
-                if not dma_posted:
-                    if handle is not None:
-                        try:
-                            agent.release_xfer_handle(handle)
-                        except Exception:
-                            pass
-                        handle = None
-                    settled = True
-                    raise TransferError(
-                        f"NIXL {op} setup failed (peer={server_agent}, len={length}): {exc}",
-                        transient=False,
-                    ) from exc
                 raise self._trigger_fatal(
-                    f"NIXL {op} raised (peer={server_agent}, len={length}): {exc}",
+                    f"{self._label} {op} failed (peer={remote_endpoint}, len={length}): {exc}",
                     isolate_lease=local_lease,
                 ) from exc
-            finally:
-                if began_peer_xfer and settled:
-                    self._end_peer_xfer(server_agent)
-                elif handle is not None and not settled:
-                    with _RETAINED_XFER_HANDLES_LOCK:
-                        _RETAINED_XFER_HANDLES.append(handle)
 
         try:
             raw_fut = self._rdma_executor.submit(do_native)
         except RuntimeError as exc:
             self._check_usable()
-            raise TransferError("NIXL client is shut down", transient=False) from exc
+            raise TransferError(f"{self._label} client is shut down", transient=False) from exc
 
         done_fut = asyncio.wrap_future(raw_fut, loop=loop)
 
@@ -650,17 +551,19 @@ class NixlClient:
             except asyncio.TimeoutError:
                 if raw_fut.cancel():
                     raise TransferTimeout(
-                        f"NIXL {op} timed out in queue before native submission (peer={server_agent})",
+                        f"{self._label} {op} timed out in queue before native submission (peer={remote_endpoint})",
                         wire_bytes=wire_bytes,
                         transient=(self._fatal_reason is None),
                     ) from None
-                # Already entered native NIXL: let the worker thread enforce deadline and isolate safely.
+                # Already entered native transfer: let the worker thread settle or isolate safely.
                 executed = await asyncio.shield(done_fut)
         except asyncio.CancelledError:
             done_fut.add_done_callback(lambda f: f.exception() if not f.cancelled() else None)
-            if not raw_fut.cancel() and not (raw_fut.done() and raw_fut.exception() is None):
+            # PreDmaTransferError guarantees nothing was posted. If DMA may still be in flight,
+            # do_native must isolate the slot before the future completes, even if cancellation hides the error.
+            if not raw_fut.cancel() and not raw_fut.done():
                 self._trigger_fatal(
-                    f"NIXL {op} cancelled with native op in flight (peer={server_agent})",
+                    f"{self._label} {op} cancelled with native op in flight (peer={remote_endpoint})",
                     isolate_lease=local_lease,
                 )
             raise
@@ -668,7 +571,7 @@ class NixlClient:
         if not executed:
             self._check_usable()
             raise TransferTimeout(
-                f"NIXL {op} expired before entering native transfer (peer={server_agent})",
+                f"{self._label} {op} expired before entering native transfer (peer={remote_endpoint})",
                 wire_bytes=wire_bytes,
                 transient=(self._fatal_reason is None),
             )
@@ -747,7 +650,7 @@ class NixlClient:
                 ),
                 deadline,
                 wire_bytes=wire_bytes,
-                label=f"NIXL {op_name} timed out (inline)",
+                label=f"{self._label} {op_name} timed out (inline)",
                 transient_after_wire=False,
                 on_wire=mark_sent,
             )
@@ -755,7 +658,7 @@ class NixlClient:
                 conn,
                 deadline,
                 wire_bytes=wire_bytes,
-                label=f"NIXL {op_name} timed out awaiting reply (inline)",
+                label=f"{self._label} {op_name} timed out awaiting reply (inline)",
                 transient=False,
             )
         except BaseException as exc:
@@ -794,7 +697,7 @@ class NixlClient:
             lease: BufferLease | None = await self._acquire_slot(deadline)
             put_conn: ClientSignalingConnection | None = None
             active_lease_id: int | None = None
-            pending_remote_meta = False
+            remote_meta: bytes | None = None
 
             def clear_lease() -> None:
                 nonlocal active_lease_id
@@ -814,35 +717,33 @@ class NixlClient:
                     ),
                     deadline,
                     wire_bytes=wire_bytes,
-                    label=f"NIXL {op_name} timed out sending PutReq",
+                    label=f"{self._label} {op_name} timed out sending PutReq",
                     transient_after_wire=True,
                 )
                 ready = await self._recv_msg(
                     put_conn,
                     deadline,
                     wire_bytes=wire_bytes,
-                    label=f"NIXL {op_name} timed out waiting for WindowReady",
+                    label=f"{self._label} {op_name} timed out waiting for WindowReady",
                     transient=True,
                 )
                 if not isinstance(ready, WindowReady):
                     put_conn.close()
                     raise TransferError(f"Unexpected PUT start reply: {type(ready).__name__}", transient=False)
 
-                active_lease_id = ready.lease_id
-                pending_remote_meta = ready.remote_meta is not None
                 stream_offset = 0
 
                 while stream_offset < built_plan.total_bytes:
-                    su_agent, su_addr, su_win = ready.segment, ready.addr, ready.window_len
+                    active_lease_id = ready.lease_id
+                    su_endpoint, su_addr, su_win = ready.segment, ready.addr, ready.window_len
                     remote_meta = ready.remote_meta
-                    pending_remote_meta = remote_meta is not None
                     if su_win <= 0:
                         raise TransferError(f"Invalid PUT window_len={su_win}", transient=False)
                     su_written = 0
 
                     while su_written < su_win and stream_offset < built_plan.total_bytes:
                         self._check_deadline(
-                            deadline, f"NIXL {op_name} timed out before chunk write", wire_bytes=wire_bytes
+                            deadline, f"{self._label} {op_name} timed out before chunk write", wire_bytes=wire_bytes
                         )
                         assert lease is not None
                         take = min(lease.size, su_win - su_written, built_plan.total_bytes - stream_offset)
@@ -859,9 +760,9 @@ class NixlClient:
                             plan = None
                             raise
 
-                        await self._nixl_transfer(
-                            kind="write",
-                            server_agent=su_agent,
+                        await self._rdma_transfer(
+                            op="WRITE",
+                            remote_endpoint=su_endpoint,
                             lease_id=ready.lease_id,
                             remote_meta=remote_meta,
                             local_lease=lease,
@@ -872,7 +773,6 @@ class NixlClient:
                             wire_bytes=wire_bytes,
                         )
                         remote_meta = None
-                        pending_remote_meta = False
                         su_written += take
                         stream_offset += take
 
@@ -888,7 +788,7 @@ class NixlClient:
                         WindowAck(lease_id=commit_id, written_len=su_written, is_last=is_last),
                         deadline,
                         wire_bytes=wire_bytes,
-                        label=f"NIXL {op_name} timed out sending WindowAck",
+                        label=f"{self._label} {op_name} timed out sending WindowAck",
                         transient_after_wire=(not is_last),
                         on_wire=clear_lease,
                     )
@@ -896,26 +796,22 @@ class NixlClient:
                         put_conn,
                         deadline,
                         wire_bytes=wire_bytes,
-                        label=f"NIXL {op_name} timed out awaiting commit reply",
+                        label=f"{self._label} {op_name} timed out awaiting commit reply",
                         transient=(not is_last),
                     )
                     if is_last:
                         if not isinstance(reply, FinalResp):
                             put_conn.close()
                             raise TransferError(f"Unexpected final PUT reply: {type(reply).__name__}", transient=False)
-                        if pending_remote_meta:
-                            put_conn.close()
                         return PayloadReply(meta=decode_bytes(reply.meta), payload=None, wire_bytes=wire_bytes)
                     if not isinstance(reply, WindowReady) or reply.lease_id <= commit_id:
                         put_conn.close()
                         raise TransferError(f"Unexpected PUT continuation reply: {reply!r}", transient=False)
                     ready = reply
-                    active_lease_id = ready.lease_id
-                    pending_remote_meta = ready.remote_meta is not None
 
                 raise TransferError("PUT loop ended without FinalResp", transient=False)
             except BaseException as exc:
-                await self._settle_on_error(put_conn, active_lease_id, exc, close_after_settle=pending_remote_meta)
+                await self._settle_on_error(put_conn, active_lease_id, exc, close_after_settle=remote_meta is not None)
                 raise
             finally:
                 if lease is not None:
@@ -961,7 +857,7 @@ class NixlClient:
         conn: ClientSignalingConnection | None = None
         active_lease_id: int | None = None
         awaiting_next_ready = False
-        pending_remote_meta = False
+        remote_meta: bytes | None = None
 
         def mark_ack_sent(*, expect_next: bool) -> None:
             nonlocal active_lease_id, awaiting_next_ready
@@ -978,11 +874,11 @@ class NixlClient:
                     confirm_grace_s=self._cfg.confirm_grace_timeout_s,
                 ),
                 deadline,
-                label="NIXL GET timed out sending GetReq",
+                label=f"{self._label} GET timed out sending GetReq",
                 transient_after_wire=True,
             )
             msg = await self._recv_msg(
-                conn, deadline, label="NIXL GET timed out waiting for WindowReady", transient=True
+                conn, deadline, label=f"{self._label} GET timed out waiting for WindowReady", transient=True
             )
 
             if isinstance(msg, FinalResp):
@@ -996,8 +892,9 @@ class NixlClient:
                 raise TransferError(f"Invalid initial GET WindowReady: {msg!r}", transient=False)
 
             active_lease_id = msg.lease_id
-            pending_remote_meta = msg.remote_meta is not None
-            server_agent, total_bytes, meta_bytes, stream_meta = msg.segment, msg.total_bytes, msg.meta, msg.stream_meta
+            # The SU sends each window's metadata once per connection. Reconnect if setup fails before the first READ.
+            remote_meta = msg.remote_meta
+            su_endpoint, total_bytes, meta_bytes, stream_meta = msg.segment, msg.total_bytes, msg.meta, msg.stream_meta
             meta, assembler = await loop.run_in_executor(
                 self._copy_executor,
                 lambda: (
@@ -1016,8 +913,6 @@ class NixlClient:
                     )
                 assert active_lease_id is not None
                 cur_id = active_lease_id
-                remote_meta = msg.remote_meta
-                pending_remote_meta = pending_remote_meta or (remote_meta is not None)
 
                 if chunk_len == 0:
                     if msg.is_last and stream_offset != total_bytes:
@@ -1026,7 +921,7 @@ class NixlClient:
                         conn,
                         WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last),
                         deadline,
-                        label="NIXL GET timed out sending WindowAck",
+                        label=f"{self._label} GET timed out sending WindowAck",
                         transient_after_wire=False,
                         retry_disconnect_after_wire=True,
                         on_wire=functools.partial(mark_ack_sent, expect_next=not msg.is_last),
@@ -1036,9 +931,9 @@ class NixlClient:
                     while pulled < chunk_len:
                         assert recv_lease is not None
                         take = min(chunk_len - pulled, recv_lease.size)
-                        await self._nixl_transfer(
-                            kind="read",
-                            server_agent=server_agent,
+                        await self._rdma_transfer(
+                            op="READ",
+                            remote_endpoint=su_endpoint,
                             lease_id=cur_id,
                             remote_meta=remote_meta,
                             local_lease=recv_lease,
@@ -1048,8 +943,7 @@ class NixlClient:
                             deadline=deadline,
                         )
                         remote_meta = None
-                        pending_remote_meta = False
-                        self._check_deadline(deadline, "NIXL GET timed out after chunk read settled")
+                        self._check_deadline(deadline, f"{self._label} GET timed out after chunk read settled")
 
                         is_last_slice_of_chunk = (pulled + take) >= chunk_len
                         if is_last_slice_of_chunk:
@@ -1062,7 +956,7 @@ class NixlClient:
                                 conn,
                                 WindowAck(lease_id=cur_id, written_len=0, is_last=msg.is_last),
                                 deadline,
-                                label="NIXL GET timed out sending WindowAck",
+                                label=f"{self._label} GET timed out sending WindowAck",
                                 transient_after_wire=False,
                                 retry_disconnect_after_wire=True,
                                 on_wire=functools.partial(mark_ack_sent, expect_next=not msg.is_last),
@@ -1084,7 +978,7 @@ class NixlClient:
 
                 stream_offset += chunk_len
                 if msg.is_last:
-                    if pending_remote_meta:
+                    if remote_meta is not None:
                         conn.close()
                     if recv_lease is not None:
                         recv_lease.release()
@@ -1096,7 +990,7 @@ class NixlClient:
                 next_msg = await self._recv_msg(
                     conn,
                     deadline,
-                    label="NIXL GET timed out waiting for next chunk",
+                    label=f"{self._label} GET timed out waiting for next chunk",
                     transient=False,
                     retry_disconnect=True,
                     close_on_pre_timeout=False,
@@ -1107,14 +1001,15 @@ class NixlClient:
                     raise TransferError(f"Unexpected GET continuation reply: {next_msg!r}", transient=False)
                 msg = next_msg
                 active_lease_id = msg.lease_id
-                pending_remote_meta = pending_remote_meta or (msg.remote_meta is not None)
+                if msg.remote_meta is not None:
+                    remote_meta = msg.remote_meta
         except BaseException as exc:
             await self._settle_on_error(
                 conn,
                 active_lease_id,
                 exc,
                 awaiting_next_ready=awaiting_next_ready,
-                close_after_settle=pending_remote_meta,
+                close_after_settle=remote_meta is not None,
             )
             raise
         finally:
@@ -1122,40 +1017,19 @@ class NixlClient:
                 recv_lease.release()
 
     def shutdown(self) -> None:
-        """Close signaling connections, drain executors, unload idle peers, and close or pin staging memory."""
+        """Close signaling connections, drain executors, tear down engine state, and close or pin pool."""
         with self._shutdown_lock:
             if self._closed and self._pool is None:
                 return
             self._closed = True
             pool = self._pool
-            agent = self._agent
             self._close_all_connections()
-            with self._meta_cond:
-                self._meta_cond.notify_all()
+            self._engine.wake_waiters()
 
             self._copy_executor.shutdown(wait=True, cancel_futures=False)
             self._rdma_executor.shutdown(wait=True, cancel_futures=True)
 
-            if agent is not None:
-                with self._meta_cond:
-                    for peer_name in list(self._loaded_peers):
-                        if self._active_xfers.get(peer_name, 0) == 0:
-                            try:
-                                agent.remove_remote_agent(peer_name)
-                            except Exception:
-                                logger.debug("Failed to remove NIXL remote agent %s on shutdown", peer_name)
-                            self._loaded_peers.pop(peer_name, None)
-                            self._loaded_peer_lease_id.pop(peer_name, None)
-
+            self._engine.close()
             self._pool = None
-            self._agent = None
             if pool is not None:
                 pool.close()
-
-
-def _pack_inline_sync(plan: PayloadPlan) -> bytes:
-    buf = bytearray(plan.total_bytes)
-    if plan.total_bytes > 0:
-        with memoryview(buf) as mv:
-            plan.write_slice(mv, 0, plan.total_bytes)
-    return bytes(buf)
