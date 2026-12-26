@@ -38,7 +38,11 @@ jobs:
     - name: Run Unit Tests
       run: |
         ulimit -n 65536 || true
-        pytest tests --ignore=tests/e2e
+        # Run NIXL tests in a separate pytest process: nixl and openyuanrong-datasystem
+        # bundle incompatible libabsl/libprotobuf/libucp C++ libraries that segfault if
+        # both are loaded into the same Python interpreter.
+        pytest tests --ignore=tests/e2e --ignore=tests/test_nixl_payload_transfer.py
+        pytest tests/test_nixl_payload_transfer.py
 
   e2e-tests:
     runs-on: ubuntu-latest
