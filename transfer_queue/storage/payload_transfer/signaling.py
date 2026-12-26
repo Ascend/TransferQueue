@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Lightweight 1-in-1-out TCP signaling protocol for ``MooncakeTEPayloadTransfer``.
+"""Lightweight 1-in-1-out TCP signaling protocol shared by one-sided RDMA payload transfers.
 
 Wire frame format: 4-byte magic (``b"TQRD"``) + 4-byte unsigned big-endian payload length +
 MessagePack-encoded tagged array ``[tag, field_0, ...]``. Each client-to-SU TCP connection carries
@@ -64,7 +64,11 @@ class GetReq:
 
 @dataclass(slots=True)
 class WindowReady:
-    """Server -> Client authorization exposing the SU fixed RDMA window for one PUT/GET chunk."""
+    """Server -> Client authorization exposing the SU fixed RDMA window for one PUT/GET chunk.
+
+    ``remote_meta`` carries optional transport-specific remote memory/connection metadata
+    (for example NIXL agent/registration metadata sent once per connection or window replacement).
+    """
 
     lease_id: int
     segment: str
@@ -74,6 +78,7 @@ class WindowReady:
     is_last: bool = True
     stream_meta: dict[str, Any] | None = None
     meta: bytes | None = None
+    remote_meta: bytes | None = None
 
 
 @dataclass(slots=True)
@@ -134,17 +139,31 @@ def _encode_message(msg: SignalingMessage) -> bytes:
     elif isinstance(msg, GetReq):
         wire = (2, msg.params, msg.deadline_s, msg.confirm_grace_s)
     elif isinstance(msg, WindowReady):
-        wire = (
-            3,
-            msg.lease_id,
-            msg.segment,
-            msg.addr,
-            msg.window_len,
-            msg.total_bytes,
-            msg.is_last,
-            msg.stream_meta,
-            msg.meta,
-        )
+        if msg.remote_meta is None:
+            wire = (
+                3,
+                msg.lease_id,
+                msg.segment,
+                msg.addr,
+                msg.window_len,
+                msg.total_bytes,
+                msg.is_last,
+                msg.stream_meta,
+                msg.meta,
+            )
+        else:
+            wire = (
+                3,
+                msg.lease_id,
+                msg.segment,
+                msg.addr,
+                msg.window_len,
+                msg.total_bytes,
+                msg.is_last,
+                msg.stream_meta,
+                msg.meta,
+                msg.remote_meta,
+            )
     elif isinstance(msg, WindowAck):
         wire = (4, msg.lease_id, msg.written_len, msg.is_last)
     elif isinstance(msg, FinalResp):

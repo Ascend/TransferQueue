@@ -264,6 +264,15 @@ def close():
         if _TQ_STORAGE is not None and _TQ_STORAGE.handles is not None:
             backend_name, handles = _TQ_STORAGE.backend, _TQ_STORAGE.handles
             if backend_name == "SimpleStorage":
+                # Close the local payload client while StorageUnits are still alive so active
+                # signaling connections and RDMA pools tear down cleanly before killing actors.
+                if _TQ_CLIENT:
+                    try:
+                        _TQ_CLIENT.close()
+                    except Exception as exc:
+                        logger.warning(f"Failed to gracefully close SimpleStorage client: {exc}")
+                    finally:
+                        _TQ_CLIENT = None
                 # Only the initializing process owns and shuts down these storage actors.
                 storage_handles = list(handles.values())
                 try:

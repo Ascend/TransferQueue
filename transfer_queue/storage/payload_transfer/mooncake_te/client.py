@@ -52,7 +52,15 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
-from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
+from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
+    MooncakeTESettings,
+    TransferEngineProtocol,
+    init_engine_and_pool,
+    parse_bind_host_and_engine_host,
+    resolve_effective_protocol,
+    resolve_endpoint_host,
+)
+from transfer_queue.storage.payload_transfer.signaling import (
     DEFAULT_STREAM_READER_LIMIT,
     ClientSignalingConnection,
     ErrorResp,
@@ -63,14 +71,6 @@ from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
     WindowAck,
     WindowReady,
     configure_tcp_socket,
-)
-from transfer_queue.storage.payload_transfer.mooncake_te.utils import (
-    MooncakeTESettings,
-    TransferEngineProtocol,
-    init_engine_and_pool,
-    parse_bind_host_and_engine_host,
-    resolve_effective_protocol,
-    resolve_endpoint_host,
 )
 from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger

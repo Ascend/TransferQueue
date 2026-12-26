@@ -50,6 +50,10 @@ _OPTIONAL_RUNTIME_SCHEMA: dict[str, Any] = {
                     "request_timeout_s": None,
                     "confirm_grace_timeout_s": None,
                 },
+                "nixl": {
+                    "request_timeout_s": None,
+                    "confirm_grace_timeout_s": None,
+                },
             },
         },
         "MooncakeStore": {"client_name": None},
@@ -505,6 +509,8 @@ class TQThroughputTester:
                 if proto in {"RDMA", "TCP"}:
                     return f"SimpleStorage (MooncakeTE {proto})"
                 return "SimpleStorage (MooncakeTE)"
+            if pt_cls == "NixlPayloadTransfer" or pt_backend == "nixl":
+                return "SimpleStorage (NIXL)"
             if pt_backend == "zmq":
                 return "SimpleStorage (ZMQ)"
             return f"SimpleStorage ({pt_backend})"

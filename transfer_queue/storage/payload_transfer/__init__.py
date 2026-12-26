@@ -37,6 +37,7 @@ from .errors import (
     TransferTimeout,
 )
 from .mooncake_te import MooncakeTEPayloadTransfer
+from .nixl import NixlPayloadTransfer
 from .zmq import ZmqPayloadTransfer
 
 __all__ = [
@@ -45,6 +46,7 @@ __all__ = [
     "BufferPoolIsolatedError",
     "DirectTensorDestination",
     "MooncakeTEPayloadTransfer",
+    "NixlPayloadTransfer",
     "Operation",
     "PayloadPeerInfo",
     "PayloadReply",
