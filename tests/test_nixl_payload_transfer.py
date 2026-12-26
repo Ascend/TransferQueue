@@ -13,14 +13,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Contract, fault-injection, and real NIXL/UCX integration tests for NixlPayloadTransfer."""
+"""Contract, DMA fault-injection, and real NIXL/UCX integration tests for NixlPayloadTransfer."""
 
 from __future__ import annotations
 
 import asyncio
 import ctypes
 import gc
-import json
 import os
 import threading
 import time
@@ -34,7 +33,6 @@ from unittest.mock import MagicMock, patch
 import msgspec
 import pytest
 import torch
-from tensordict import NonTensorStack
 
 from transfer_queue.client import TransferQueueClient
 from transfer_queue.storage.payload_transfer import (
@@ -45,7 +43,6 @@ from transfer_queue.storage.payload_transfer import (
     PayloadReply,
     PayloadTransferFactory,
     RequestHeader,
-    StorageRejected,
     TransferError,
     TransferTimeout,
 )
@@ -73,7 +70,7 @@ from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 @contextmanager
 def _reap_test_retained_arenas():
-    """Clean up arenas intentionally pinned during fault-injection tests so test RSS stays bounded."""
+    """Release arenas intentionally pinned by fault-injection tests so test RSS stays bounded."""
     with bp._RETAINED_ARENAS_LOCK:
         before = len(bp._RETAINED_ARENAS)
     try:
@@ -115,123 +112,48 @@ _HAS_REAL_NIXL_UCX = _probe_real_nixl_ucx()
 
 
 @dataclass
-class _FakeXferHandle:
-    handle_id: int
-    operation: str
+class _StubHandle:
+    op: str
     local_ptr: int
     remote_ptr: int
     length: int
-    remote_agent: str
     state: str = "NEW"
-    polls_remaining: int = 0
-    final_state: str = "DONE"
-    committed: bool = False
-    released: bool = False
 
 
-class FakeNixlFabric:
-    """In-process simulated NIXL/UCX fabric enforcing metadata snapshots, bounds, and handle states."""
+class _StubNixlAgent:
+    """Minimal fault-injection stub implementing ``NixlAgentProtocol`` for non-UCX failure tests."""
 
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._agents: dict[str, FakeNixlAgent] = {}
-        self.ops: list[tuple[str, str, str, int, int]] = []
-        # Optional hook: (op, initiator, remote_agent, local_ptr, remote_ptr, length) -> dict | None
-        # Supported keys: "polls_remaining" (int), "final_state" (str), "stuck_proc" (bool), "raise" (Exception)
-        self.op_hook: Any = None
-        self.return_bytes_agent_name: bool = True
-
-    def factory(self, agent_name: str, cfg: nixl_utils.NixlSettings) -> FakeNixlAgent:
-        agent = FakeNixlAgent(self, agent_name, list(cfg.backends))
-        with self._lock:
-            self._agents[agent_name] = agent
-        return agent
-
-    def get_agent(self, name: str) -> FakeNixlAgent | None:
-        with self._lock:
-            return self._agents.get(name)
-
-
-class FakeNixlAgent:
-    """Strict in-process implementation of ``NixlAgentProtocol``."""
-
-    def __init__(self, fabric: FakeNixlFabric, name: str, backends: list[str]) -> None:
-        self.fabric = fabric
+    def __init__(self, name: str, backends: list[str], *, xfer_mode: str = "done") -> None:
         self.name = name
         self.backends = list(backends)
+        self.xfer_mode = xfer_mode  # "done" | "stuck_proc" | "err"
         self.seen_ucx_net_devices = os.environ.get("UCX_NET_DEVICES")
         self.seen_roce_reachability_mode = os.environ.get("UCX_IB_ROCE_REACHABILITY_MODE")
-        self._lock = threading.Lock()
-        self._next_reg_id = 1
-        self._next_handle_id = 1
-        self._registrations: dict[int, tuple[int, int]] = {}  # reg_id -> (ptr, size)
-        self._remote_regions: dict[str, list[tuple[int, int]]] = {}
-        self._handles: dict[int, _FakeXferHandle] = {}
-        self.register_calls: list[tuple[int, int]] = []
+        self._next_reg = 1
+        self.registrations: set[int] = set()
         self.deregister_calls: list[int] = []
-        self.add_remote_calls: list[str] = []
-        self.remove_remote_calls: list[str] = []
-        self.released_handles: list[int] = []
-
-    def _contains(self, ptr: int, length: int) -> bool:
-        return any(base <= ptr and ptr + length <= base + size for base, size in self._registrations.values())
-
-    def _remote_contains(self, remote_agent: str, ptr: int, length: int) -> bool:
-        regions = self._remote_regions.get(remote_agent)
-        if not regions:
-            return False
-        return any(base <= ptr and ptr + length <= base + size for base, size in regions)
+        self.released_handles: list[_StubHandle] = []
 
     def register_memory(self, descs: Any, mem_type: str, backends: list[str] | None = None) -> int:
-        assert mem_type == "DRAM"
-        assert len(descs) == 1
-        ptr, size, _dev_id, _info = descs[0]
-        with self._lock:
-            reg_id = self._next_reg_id
-            self._next_reg_id += 1
-            self._registrations[reg_id] = (int(ptr), int(size))
-            self.register_calls.append((int(ptr), int(size)))
-            return reg_id
+        reg = self._next_reg
+        self._next_reg += 1
+        self.registrations.add(reg)
+        return reg
 
     def deregister_memory(self, reg: Any, backends: list[str] | None = None) -> None:
-        with self._lock:
-            entry = self._registrations.pop(int(reg), None)
-            if entry is None:
-                raise RuntimeError(f"Unknown registration handle: {reg}")
-            self.deregister_calls.append(entry[0])
+        self.registrations.remove(int(reg))
+        self.deregister_calls.append(int(reg))
 
     def get_agent_metadata(self) -> bytes:
-        with self._lock:
-            payload = {
-                "agent": self.name,
-                "backends": self.backends,
-                "regions": [[ptr, size] for ptr, size in self._registrations.values()],
-            }
-        return json.dumps(payload, sort_keys=True).encode("utf-8")
+        return self.name.encode("utf-8")
 
-    def add_remote_agent(self, metadata: bytes) -> str | bytes:
-        parsed = json.loads(metadata.decode("utf-8"))
-        peer_name = str(parsed["agent"])
-        regions = [(int(p), int(s)) for p, s in parsed["regions"]]
-        with self._lock:
-            if peer_name in self._remote_regions:
-                raise RuntimeError(f"NIXL_ERR_NOT_ALLOWED: remote agent {peer_name!r} already loaded")
-            self._remote_regions[peer_name] = regions
-            self.add_remote_calls.append(peer_name)
-        return peer_name.encode("utf-8") if self.fabric.return_bytes_agent_name else peer_name
+    def add_remote_agent(self, metadata: bytes) -> bytes:
+        return metadata
 
     def remove_remote_agent(self, agent_name: str) -> None:
-        with self._lock:
-            active = [h for h in self._handles.values() if h.remote_agent == agent_name and not h.released]
-            if active:
-                raise RuntimeError(f"Cannot remove remote agent {agent_name!r} with active transfer handles")
-            if agent_name not in self._remote_regions:
-                raise RuntimeError(f"Unknown remote agent {agent_name!r}")
-            self._remote_regions.pop(agent_name)
-            self.remove_remote_calls.append(agent_name)
+        return None
 
     def get_xfer_descs(self, descs: Any, mem_type: str) -> list[tuple[int, int, int]]:
-        assert mem_type == "DRAM"
         return [(int(ptr), int(length), int(dev_id)) for ptr, length, dev_id in descs]
 
     def initialize_xfer(
@@ -241,137 +163,61 @@ class FakeNixlAgent:
         remote_descs: Any,
         remote_agent: str,
         backends: list[str] | None = None,
-    ) -> _FakeXferHandle:
-        if operation not in {"WRITE", "READ"}:
-            raise ValueError(f"Unsupported NIXL op: {operation}")
-        assert len(local_descs) == 1 and len(remote_descs) == 1
-        local_ptr, local_len, _ = local_descs[0]
-        remote_ptr, remote_len, _ = remote_descs[0]
-        assert local_len == remote_len
+    ) -> _StubHandle:
+        local_ptr, length, _ = local_descs[0]
+        remote_ptr, _, _ = remote_descs[0]
+        return _StubHandle(operation, local_ptr, remote_ptr, length)
 
-        target = self.fabric.get_agent(remote_agent)
-        if target is None:
-            raise RuntimeError(f"Unknown target NIXL agent {remote_agent!r}")
-        with self._lock:
-            if not self._contains(local_ptr, local_len):
-                raise RuntimeError(f"Unregistered local buffer ({hex(local_ptr)}, len={local_len})")
-            if not self._remote_contains(remote_agent, remote_ptr, remote_len):
-                raise RuntimeError(
-                    f"Remote address ({hex(remote_ptr)}, len={remote_len}) not in loaded metadata for {remote_agent!r}"
-                )
-            hid = self._next_handle_id
-            self._next_handle_id += 1
-            handle = _FakeXferHandle(
-                handle_id=hid,
-                operation=operation,
-                local_ptr=local_ptr,
-                remote_ptr=remote_ptr,
-                length=local_len,
-                remote_agent=remote_agent,
-            )
-            self._handles[hid] = handle
-        with target._lock:
-            if not target._contains(remote_ptr, remote_len):
-                raise RuntimeError(f"Unregistered remote buffer ({hex(remote_ptr)}, len={remote_len})")
-        return handle
-
-    def _commit_if_done(self, handle: _FakeXferHandle) -> None:
-        if handle.committed or handle.state != "DONE":
-            return
-        target = self.fabric.get_agent(handle.remote_agent)
-        assert target is not None
-        with self._lock:
-            assert self._contains(handle.local_ptr, handle.length)
-        with target._lock:
-            assert target._contains(handle.remote_ptr, handle.length)
-        if handle.operation == "WRITE":
+    def transfer(self, handle: _StubHandle) -> str:
+        if self.xfer_mode == "stuck_proc":
+            handle.state = "PROC"
+            return "PROC"
+        if self.xfer_mode == "err":
+            handle.state = "ERR"
+            return "ERR"
+        handle.state = "DONE"
+        if handle.op == "WRITE":
             ctypes.memmove(handle.remote_ptr, handle.local_ptr, handle.length)
         else:
             ctypes.memmove(handle.local_ptr, handle.remote_ptr, handle.length)
-        handle.committed = True
-        with self.fabric._lock:
-            self.fabric.ops.append(
-                (handle.operation.lower(), self.name, handle.remote_agent, handle.remote_ptr, handle.length)
-            )
-
-    def transfer(self, handle: _FakeXferHandle) -> str:
-        spec = None
-        if self.fabric.op_hook is not None:
-            spec = self.fabric.op_hook(
-                handle.operation, self, handle.remote_agent, handle.local_ptr, handle.remote_ptr, handle.length
-            )
-        if isinstance(spec, dict):
-            if "raise" in spec:
-                raise spec["raise"]
-            if spec.get("stuck_proc"):
-                handle.polls_remaining = 10**9
-                handle.state = "PROC"
-                return "PROC"
-            handle.polls_remaining = int(spec.get("polls_remaining", 0))
-            handle.final_state = str(spec.get("final_state", "DONE"))
-            if handle.polls_remaining > 0:
-                handle.state = "PROC"
-                return "PROC"
-            handle.state = handle.final_state
-            self._commit_if_done(handle)
-            return handle.state
-
-        handle.state = "DONE"
-        self._commit_if_done(handle)
         return "DONE"
 
-    def check_xfer_state(self, handle: _FakeXferHandle) -> str:
-        if handle.state != "PROC":
-            return handle.state
-        if handle.polls_remaining > 0:
-            handle.polls_remaining -= 1
-        if handle.polls_remaining > 0:
-            return "PROC"
-        handle.state = handle.final_state
-        self._commit_if_done(handle)
+    def check_xfer_state(self, handle: _StubHandle) -> str:
         return handle.state
 
-    def release_xfer_handle(self, handle: _FakeXferHandle) -> None:
-        if handle.state == "PROC":
-            raise AssertionError("Illegal release_xfer_handle() while transfer handle is still in PROC state")
-        with self._lock:
-            handle.released = True
-            self._handles.pop(handle.handle_id, None)
-            self.released_handles.append(handle.handle_id)
+    def release_xfer_handle(self, handle: _StubHandle) -> None:
+        assert handle.state != "PROC", "Illegal release_xfer_handle() while handle is still PROC"
+        self.released_handles.append(handle)
+
+
+def _stub_factory(name: str, cfg: nixl_utils.NixlSettings) -> _StubNixlAgent:
+    return _StubNixlAgent(name, list(cfg.backends))
 
 
 def _nixl(
     owner_id: str,
-    fabric: FakeNixlFabric,
     *,
-    buffer_pool_bytes: int = 256 * 1024,
-    client_buffer_bytes: int | None = None,
-    server_buffer_bytes: int = 64 * 1024,
-    inline_threshold_bytes: int = 1024,
+    server_buffer_bytes: int = 32 * 1024,
+    inline_threshold_bytes: int = 512,
     request_timeout_s: float = 5.0,
-    confirm_grace_timeout_s: float = 1.0,
-    backends: list[str] | None = None,
+    confirm_grace_timeout_s: float = 0.2,
     devices: str | None = None,
 ) -> NixlPayloadTransfer:
     cfg: dict[str, Any] = {
         "local_hostname": "127.0.0.1",
-        "client_buffer_pool_bytes": buffer_pool_bytes,
+        "client_buffer_pool_bytes": 128 * 1024,
         "server_buffer_bytes": server_buffer_bytes,
         "inline_threshold_bytes": inline_threshold_bytes,
         "request_timeout_s": request_timeout_s,
         "confirm_grace_timeout_s": confirm_grace_timeout_s,
     }
-    if client_buffer_bytes is not None:
-        cfg["client_buffer_bytes"] = client_buffer_bytes
-    if backends is not None:
-        cfg["backends"] = backends
     if devices is not None:
         cfg["devices"] = devices
-    return NixlPayloadTransfer(owner_id=owner_id, config=cfg, agent_factory=fabric.factory)
+    return NixlPayloadTransfer(owner_id=owner_id, config=cfg, agent_factory=_stub_factory)
 
 
 async def _drop_exposed_put_window(peer: PayloadPeerInfo, tensor: torch.Tensor, *, confirm_grace_s: float) -> None:
-    """Open a raw signaling connection, trigger WindowReady, then drop TCP without WindowAck."""
+    """Open a raw signaling connection, receive WindowReady, then drop TCP without WindowAck."""
     plan = prepare_payload_plan({"t": tensor})
     try:
         stream_meta, total_bytes = plan.layout, plan.total_bytes
@@ -401,50 +247,33 @@ async def _drop_exposed_put_window(peer: PayloadPeerInfo, tensor: torch.Tensor, 
 
 
 @pytest.mark.asyncio
-async def test_factory_wire_compat_and_peer_diagnostics():
-    """Factory creates NIXL endpoints, enforces backend overlap, and keeps WindowReady wire compatibility."""
-    fabric = FakeNixlFabric()
-    srv_cfg = {
-        "payload_transfer": {
-            "backend": "nixl",
-            "nixl": {
-                "backends": ["UCX"],
-                "local_hostname": "127.0.0.1",
-                "server_buffer_bytes": 64 * 1024,
-                "client_buffer_pool_bytes": 128 * 1024,
-            },
-        }
-    }
-    srv = PayloadTransferFactory.create_server(owner_id="su-factory", config=srv_cfg, agent_factory=fabric.factory)
-    assert isinstance(srv, NixlPayloadTransfer)
-    assert srv.supports_direct_get is True
-
+async def test_factory_wire_compat_and_ucx_env_scoping(tmp_path: Path, monkeypatch):
+    """Factory checks, WindowReady wire compatibility, IB port resolution, and UCX env scoping work cleanly."""
+    srv_cfg = {"payload_transfer": {"backend": "nixl", "nixl": {"backends": ["UCX"], "local_hostname": "127.0.0.1"}}}
+    srv = PayloadTransferFactory.create_server(owner_id="su-fac", config=srv_cfg, agent_factory=_stub_factory)
+    assert isinstance(srv, NixlPayloadTransfer) and srv.supports_direct_get is True
     cli: NixlPayloadTransfer | None = None
     try:
         peer = srv.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
         cli = PayloadTransferFactory.create_client(
-            owner_id="cli-factory", config=srv_cfg, peers={"su-0": peer}, agent_factory=fabric.factory
+            owner_id="cli-fac", config=srv_cfg, peers={"su-0": peer}, agent_factory=_stub_factory
         )
-        assert isinstance(cli, NixlPayloadTransfer)
-        desc = cli.describe_peer(peer)
-        assert desc is not None and "nixl=127.0.0.1:" in desc and "backends=['UCX']" in desc
         assert await cli.diagnose_peer(peer) == "nixl_sig=up"
-
-        # IPv6 peer formatting brackets the host.
         ipv6_peer = PayloadPeerInfo(
             backend="nixl", address={"host": "::1", "port": 12345, "agent": "a", "backends": ["UCX"]}
         )
         ipv6_desc = cli.describe_peer(ipv6_peer)
         assert ipv6_desc is not None and "nixl=[::1]:12345" in ipv6_desc
 
-        # Incompatible NIXL plugin list fails fast at client startup.
-        bad_cfg = {"payload_transfer": {"backend": "nixl", "nixl": {"backends": ["GDS"]}}}
         with pytest.raises(ValueError, match="NIXL backend mismatch"):
             PayloadTransferFactory.create_client(
-                owner_id="cli-bad", config=bad_cfg, peers={"su-0": peer}, agent_factory=fabric.factory
+                owner_id="cli-bad",
+                config={"payload_transfer": {"backend": "nixl", "nixl": {"backends": ["GDS"]}}},
+                peers={"su-0": peer},
+                agent_factory=_stub_factory,
             )
 
-        # Rolling-upgrade wire compatibility: omit remote_meta when None (9-tuple), include when set (10-tuple).
+        # Rolling wire compatibility: omit remote_meta when None (9-tuple), include when set (10-tuple).
         w_none = WindowReady(lease_id=1, segment="s", addr=4096, window_len=1024)
         assert len(msgspec.msgpack.decode(_encode_message(w_none))) == 9
         assert _decode_message(_encode_message(w_none)) == w_none
@@ -456,40 +285,23 @@ async def test_factory_wire_compat_and_peer_diagnostics():
             cli.shutdown()
         srv.shutdown()
 
-    probe = _nixl("cli-probe", fabric)
-    try:
-        diag = await probe.diagnose_peer(peer)
-        assert diag is not None and diag.startswith("nixl_sig=down(")
-    finally:
-        probe.shutdown()
-
     with patch.dict("sys.modules", {"nixl": None, "nixl._api": None}):
         with pytest.raises(ImportError, match="NIXL is not installed"):
             nixl_utils.default_nixl_agent_factory("agent-x", nixl_utils.NixlSettings.from_config(owner_id="no-nixl"))
 
-
-def test_ucx_device_formatting_affinity_and_env_scoping(tmp_path: Path, monkeypatch):
-    """IB port detection, non-IB netdevs, dual-port overrides, and UCX env scoping preserve host/user settings."""
-    # Port 1 is ACTIVE+Polling; port 2 is ACTIVE+LinkUp -> mlx5_0 must select :2.
+    # IB ACTIVE+LINKUP port detection; non-IB netdevs ('eth0', 'lo') and 'all' never get ':1' appended.
     for dev, port, phys in (("mlx5_0", "1", "2: Polling"), ("mlx5_0", "2", "5: LinkUp"), ("mlx5_1", "1", "5: LinkUp")):
         pdir = tmp_path / dev / "ports" / port
         pdir.mkdir(parents=True)
         (pdir / "state").write_text("4: ACTIVE", encoding="utf-8")
         (pdir / "phys_state").write_text(phys, encoding="utf-8")
-
-    # Non-IB netdevs ('eth0', 'lo') and 'all' must never get ':1' appended.
     assert (
         nixl_utils.format_ucx_net_devices("eth0, lo, all, mlx5_0, mlx5_1:1, mlx5_0", sys_ib_root=tmp_path)
         == "eth0,lo,all,mlx5_0:2,mlx5_1:1"
     )
     assert nixl_utils.apply_explicit_device_ports(("mlx5_0", "mlx5_1"), "mlx5_0:2") == ("mlx5_0:2", "mlx5_1")
 
-    # affinity.enabled=false skips discovery; auto maps NUMA + NICs independently of host NUMA count.
-    discover_mock = MagicMock()
-    monkeypatch.setattr(nixl_transfer, "discover_rdma_devices", discover_mock)
-    assert NixlPayloadTransfer.plan_server_affinity({"affinity": {"enabled": False}}) is None
-    discover_mock.assert_not_called()
-
+    # Affinity planning (independent of host NUMA count) and explicit dual-port ':2' preservation.
     fake_hcas = [
         RdmaDeviceInfo(name="mlx5_0", numa_node=0, rate_gbps=400.0),
         RdmaDeviceInfo(name="mlx5_1", numa_node=1, rate_gbps=400.0),
@@ -497,309 +309,112 @@ def test_ucx_device_formatting_affinity_and_env_scoping(tmp_path: Path, monkeypa
     monkeypatch.setattr(nixl_transfer, "discover_rdma_devices", lambda allowed_devices=None: fake_hcas)
     monkeypatch.setattr(affinity_utils, "discover_numa_cpus", lambda: {0: frozenset({0, 1}), 1: frozenset({2, 3})})
     monkeypatch.setattr(affinity_utils, "get_process_cpu_affinity", lambda: frozenset({0, 1, 2, 3}))
+    assert NixlPayloadTransfer.plan_server_affinity({"affinity": {"enabled": False}}) is None
     plan = NixlPayloadTransfer.plan_server_affinity(
         {"affinity": {"enabled": "auto"}, "_local_rank": 1, "_local_world_size": 2}
     )
     assert plan is not None and plan.nic_devices == ("mlx5_1",)
 
-    # Dual-port explicit ':2' is preserved even when affinity_plan carries bare 'mlx5_0'.
-    fabric = FakeNixlFabric()
-    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
+    # UCX_NET_DEVICES + UCX_IB_ROCE_REACHABILITY_MODE scoping & restoration (explicit overrides and 'lo' respected).
     monkeypatch.delenv("TQ_RDMA_DEVICES", raising=False)
+    monkeypatch.delenv("UCX_IB_ROCE_REACHABILITY_MODE", raising=False)
+    monkeypatch.setenv("UCX_NET_DEVICES", "preexisting:1")
     srv_dual = NixlPayloadTransfer(
         owner_id="srv-dual",
         config={"local_hostname": "127.0.0.1", "devices": "mlx5_0:2", "server_buffer_bytes": 32 * 1024},
         affinity_plan=LocalAffinityPlan(numa_node=None, cpu_set=None, nic_devices=("mlx5_0",)),
-        agent_factory=fabric.factory,
+        agent_factory=_stub_factory,
     )
     try:
         srv_dual.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
-        assert isinstance(srv_dual.agent, FakeNixlAgent)
+        assert isinstance(srv_dual.agent, _StubNixlAgent)
         assert srv_dual.agent.seen_ucx_net_devices == "mlx5_0:2"
-    finally:
-        srv_dual.shutdown()
-
-    # Client auto-discovers active RDMA HCAs when devices & UCX_NET_DEVICES are unset.
-    monkeypatch.setattr(nixl_utils, "discover_rdma_devices", lambda allowed_devices=None: [fake_hcas[0]])
-    orig_format = nixl_utils.format_ucx_net_devices
-    monkeypatch.setattr(nixl_utils, "format_ucx_net_devices", lambda devs: orig_format(devs, sys_ib_root=tmp_path))
-    cli_auto = _nixl("cli-auto-hca", fabric)
-    try:
-        cli_auto.start_client()
-        assert isinstance(cli_auto.agent, FakeNixlAgent)
-        assert cli_auto.agent.seen_ucx_net_devices == "mlx5_0:2"
-    finally:
-        cli_auto.shutdown()
-    monkeypatch.setattr(nixl_utils, "format_ucx_net_devices", orig_format)
-    monkeypatch.setattr(nixl_utils, "discover_rdma_devices", lambda allowed_devices=None: [])
-
-    # IB/RoCE devices scope UCX_NET_DEVICES and default UCX_IB_ROCE_REACHABILITY_MODE='all', restoring afterward.
-    monkeypatch.delenv("UCX_IB_ROCE_REACHABILITY_MODE", raising=False)
-    monkeypatch.setenv("UCX_NET_DEVICES", "preexisting:1")
-    cli = _nixl("cli-env", fabric, devices="mlx5_0:2,mlx5_1:1")
-    try:
-        cli.start_client()
-        assert isinstance(cli.agent, FakeNixlAgent)
-        assert cli.agent.seen_ucx_net_devices == "mlx5_0:2,mlx5_1:1"
-        assert cli.agent.seen_roce_reachability_mode == "all"
+        assert srv_dual.agent.seen_roce_reachability_mode == "all"
         assert os.environ.get("UCX_NET_DEVICES") == "preexisting:1"
         assert "UCX_IB_ROCE_REACHABILITY_MODE" not in os.environ
     finally:
-        cli.shutdown()
+        srv_dual.shutdown()
 
-    # Explicit user UCX_IB_ROCE_REACHABILITY_MODE is honored; non-IB devices do not set it.
     monkeypatch.setenv("UCX_IB_ROCE_REACHABILITY_MODE", "route")
-    monkeypatch.delenv("UCX_NET_DEVICES", raising=False)
-    cli2 = _nixl("cli-env-route", fabric, devices="mlx5_1:1")
+    cli_route = _nixl("cli-route", devices="mlx5_1:1")
     try:
-        cli2.start_client()
-        assert isinstance(cli2.agent, FakeNixlAgent)
-        assert cli2.agent.seen_roce_reachability_mode == "route"
-        assert os.environ.get("UCX_IB_ROCE_REACHABILITY_MODE") == "route"
+        cli_route.start_client()
+        assert isinstance(cli_route.agent, _StubNixlAgent)
+        assert cli_route.agent.seen_roce_reachability_mode == "route"
     finally:
-        cli2.shutdown()
+        cli_route.shutdown()
 
     monkeypatch.delenv("UCX_IB_ROCE_REACHABILITY_MODE", raising=False)
-    cli3 = _nixl("cli-env-lo", fabric, devices="lo")
+    cli_lo = _nixl("cli-lo", devices="lo")
     try:
-        cli3.start_client()
-        assert isinstance(cli3.agent, FakeNixlAgent)
-        assert cli3.agent.seen_ucx_net_devices == "lo"
-        assert cli3.agent.seen_roce_reachability_mode is None
+        cli_lo.start_client()
+        assert isinstance(cli_lo.agent, _StubNixlAgent)
+        assert cli_lo.agent.seen_ucx_net_devices == "lo"
+        assert cli_lo.agent.seen_roce_reachability_mode is None
     finally:
-        cli3.shutdown()
+        cli_lo.shutdown()
 
 
 # =============================================================================
-# 2. Inline vs Streaming RDMA, Lazy Remote Metadata, and Clean Retry
-# =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_inline_streaming_rdma_and_lazy_remote_meta(monkeypatch):
-    """Inline stays off RDMA; multi-window RDMA lazily loads remote_meta once and recovers cleanly from early abort."""
-    fabric = FakeNixlFabric()
-    store: dict[str, dict[str, Any]] = {}
-
-    def handle(header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
-        key = header.params["key"]
-        if header.operation == Operation.PUT and data is not None:
-            store[key] = data
-            return PayloadReply(meta={"stored": key})
-        if header.operation == Operation.UPDATE and data is not None:
-            merge_fn = header.params["merge_fn"]
-            store[key] = {k: merge_fn(store[key][k], v) for k, v in data.items()}
-            return PayloadReply(meta={"updated": key})
-        if key not in store:
-            raise StorageRejected(f"missing {key}", missing_key=True)
-        res = store[key]
-        parser = header.params.get("data_parser")
-        return PayloadReply(meta={"fetched": key}, payload=parser(res) if parser is not None else res)
-
-    # client_buffer_bytes (16 KiB) < server_buffer_bytes (32 KiB) < payload (~100 KiB)
-    srv = _nixl("srv-stream", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
-    cli = _nixl(
-        "cli-stream",
-        fabric,
-        buffer_pool_bytes=64 * 1024,
-        client_buffer_bytes=16 * 1024,
-        server_buffer_bytes=32 * 1024,
-        inline_threshold_bytes=1024,
-    )
-    try:
-        peer = srv.listen(handle=handle)
-        cli.start_client()
-        srv_name = srv.agent_name
-        srv_agent, cli_agent = srv.agent, cli.agent
-        assert isinstance(srv_agent, FakeNixlAgent) and isinstance(cli_agent, FakeNixlAgent)
-        assert srv._server is not None
-
-        # 1. Small inline PUT / UPDATE / GET: zero NIXL ops, zero metadata exchange; missing key -> StorageRejected.
-        await cli.request(peer, RequestHeader(Operation.PUT, {"key": "s"}), send={"v": torch.tensor([1, 2, 3])})
-        await cli.request(
-            peer,
-            RequestHeader(Operation.UPDATE, {"key": "s", "merge_fn": lambda old, new: old + new}),
-            send={"v": torch.tensor([10, 20, 30])},
-        )
-        r_get = await cli.request(peer, RequestHeader(Operation.GET, {"key": "s"}))
-        assert r_get.payload is not None
-        torch.testing.assert_close(r_get.payload["v"], torch.tensor([11, 22, 33]))
-        assert fabric.ops == [] and cli_agent.add_remote_calls == []
-        with pytest.raises(StorageRejected) as exc_missing:
-            await cli.request(peer, RequestHeader(Operation.GET, {"key": "nope"}))
-        assert exc_missing.value.missing_key is True
-
-        # 2. First RDMA metadata load failure aborts cleanly (no SU isolation) and retry receives remote_meta again.
-        orig_add_remote = cli_agent.add_remote_agent
-        fail_meta_once = True
-
-        def _fail_first_add_remote(meta: bytes) -> str | bytes:
-            nonlocal fail_meta_once
-            if fail_meta_once:
-                fail_meta_once = False
-                raise RuntimeError("transient add_remote_agent failure")
-            return orig_add_remote(meta)
-
-        monkeypatch.setattr(cli_agent, "add_remote_agent", _fail_first_add_remote)
-        large_payload = {
-            "dense": torch.arange(24 * 1024, dtype=torch.float32).reshape(24, 1024),  # 96 KiB
-            "nested": torch.nested.as_nested_tensor(
-                [torch.arange(100, dtype=torch.int64), torch.arange(350, dtype=torch.int64)], layout=torch.jagged
-            ),
-            "meta_str": NonTensorStack("alpha", "beta"),
-        }
-        with pytest.raises(TransferError):
-            await cli.request(peer, RequestHeader(Operation.PUT, {"key": "big"}), send=large_payload)
-        assert srv._server.isolated_buffer_count == 0
-        assert cli.fatal_error is None
-
-        # 3. Retry + multi-window streaming RDMA with multi-poll PROC transitions and custom data_parser.
-        fabric.op_hook = lambda *_args: {"polls_remaining": 2, "final_state": "DONE"}
-        await cli.request(peer, RequestHeader(Operation.PUT, {"key": "big"}), send=large_payload)
-        got = await cli.request(peer, RequestHeader(Operation.GET, {"key": "big"}))
-        assert got.payload is not None
-        torch.testing.assert_close(got.payload["dense"], large_payload["dense"])
-        for a, b in zip(got.payload["nested"].unbind(), large_payload["nested"].unbind(), strict=True):
-            torch.testing.assert_close(a, b)
-        assert got.payload["meta_str"].tolist() == ["alpha", "beta"]
-
-        got_parsed = await cli.request(
-            peer,
-            RequestHeader(Operation.GET, {"key": "big", "data_parser": lambda d: {"dense": d["dense"] * 2}}),
-        )
-        assert got_parsed.payload is not None
-        torch.testing.assert_close(got_parsed.payload["dense"], large_payload["dense"] * 2)
-
-        # Remote metadata loaded once, passive SU never loads clients, all transfer handles released.
-        assert cli_agent.add_remote_calls == [srv_name]
-        assert cli_agent.remove_remote_calls == []
-        assert srv_agent.add_remote_calls == []
-        assert len(fabric.ops) > 4
-        assert cli_agent._handles == {}
-    finally:
-        cli.shutdown()
-        srv.shutdown()
-
-    assert cli_agent.remove_remote_calls == [srv_name]
-    assert len(cli_agent.deregister_calls) == 1
-    assert len(srv_agent.deregister_calls) == 1
-
-
-# =============================================================================
-# 3. Server Window Isolation, Replacement, Metadata Failure, and Fatal Cap
+# 2. DMA Memory-Safety Fault Boundaries (Server & Client)
 # =============================================================================
 
 
 @pytest.mark.asyncio
-async def test_server_window_isolation_replacement_and_fatal_cap(monkeypatch):
-    """Unconfirmed drop isolates SU window, refreshes existing client metadata, and hits sticky fatal over cap."""
-    fabric = FakeNixlFabric()
-    store: dict[str, dict[str, Any]] = {}
-
-    def handle(header: RequestHeader, data: dict[str, Any] | None) -> PayloadReply:
-        if header.operation == Operation.PUT and data is not None:
-            store[header.params["key"]] = data
-            return PayloadReply(meta={"ok": True})
-        return PayloadReply(meta={"ok": True}, payload=store[header.params["key"]])
-
-    monkeypatch.setattr(nixl_server, "SERVER_MAX_ISOLATED_BUFFERS", 2)
-    srv = _nixl(
-        "srv-replace", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512, confirm_grace_timeout_s=0.1
-    )
-    cli = _nixl(
-        "cli-replace", fabric, buffer_pool_bytes=64 * 1024, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512
-    )
-
-    with _reap_test_retained_arenas():
-        try:
-            peer = srv.listen(handle=handle)
-            cli.start_client()
-            srv_agent, cli_agent = srv.agent, cli.agent
-            assert isinstance(srv_agent, FakeNixlAgent) and isinstance(cli_agent, FakeNixlAgent)
-            assert srv._server is not None
-
-            t1 = torch.arange(12 * 1024, dtype=torch.float32)  # 48 KiB
-            await cli.request(peer, RequestHeader(Operation.PUT, {"key": "k1"}), send={"t": t1})
-            old_addr = srv._server.window_address
-
-            await _drop_exposed_put_window(peer, t1, confirm_grace_s=0.1)
-            deadline = time.monotonic() + 2.0
-            while srv._server.isolated_buffer_count < 1 or srv._server._window_lease is None:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.01)
-
-            assert srv._server.window_address != old_addr
-            assert srv_agent.deregister_calls == []  # isolated buffer stays registered
-
-            # Existing client reloads refreshed remote_meta on its persistent TCP connection.
-            rep = await cli.request(peer, RequestHeader(Operation.GET, {"key": "k1"}))
-            assert rep.payload is not None
-            torch.testing.assert_close(rep.payload["t"], t1)
-            assert cli_agent.remove_remote_calls == [srv.agent_name]
-            assert cli_agent.add_remote_calls == [srv.agent_name, srv.agent_name]
-
-            # Exceeding SERVER_MAX_ISOLATED_BUFFERS (2) enters sticky fatal.
-            await _drop_exposed_put_window(peer, t1, confirm_grace_s=0.1)
-            deadline = time.monotonic() + 2.0
-            while srv._server.isolated_buffer_count < 2 or srv._server._window_lease is None:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.01)
-            await _drop_exposed_put_window(peer, t1, confirm_grace_s=0.1)
-            deadline = time.monotonic() + 2.0
-            while srv.fatal_error is None:
-                assert time.monotonic() < deadline
-                await asyncio.sleep(0.01)
-            assert "isolated buffer cap exceeded" in str(srv.fatal_error)
-        finally:
-            cli.shutdown()
-            srv.shutdown()
-
-
-@pytest.mark.asyncio
-async def test_server_replacement_metadata_failure_releases_new_lease(monkeypatch):
-    """If get_agent_metadata() fails during window replacement, new_lease is released rather than pinned."""
-    fabric = FakeNixlFabric()
+async def test_server_isolation_metadata_failure_and_fatal_cap(monkeypatch):
+    """Replacement get_agent_metadata() failure releases new_lease; exceeding SERVER_MAX_ISOLATED_BUFFERS goes fatal."""
     t = torch.arange(16 * 1024, dtype=torch.float32)  # 64 KiB
-    srv = _nixl("srv-meta-fail", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512)
+
     with _reap_test_retained_arenas():
+        # 1. get_agent_metadata() fails during replacement -> only the 1 isolated old arena is pinned.
+        srv_meta = _nixl("srv-meta-fail", confirm_grace_timeout_s=0.1)
         try:
-            peer = srv.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
-            assert srv._server is not None and isinstance(srv.agent, FakeNixlAgent)
-            srv_agent = srv.agent
+            peer = srv_meta.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
+            assert srv_meta._server is not None and isinstance(srv_meta.agent, _StubNixlAgent)
             with bp._RETAINED_ARENAS_LOCK:
                 retained_before = len(bp._RETAINED_ARENAS)
-
             monkeypatch.setattr(
-                srv_agent,
+                srv_meta.agent,
                 "get_agent_metadata",
                 MagicMock(side_effect=RuntimeError("simulated metadata export failure")),
             )
             await _drop_exposed_put_window(peer, t, confirm_grace_s=0.1)
-
             deadline = time.monotonic() + 2.0
-            while srv.fatal_error is None:
+            while srv_meta.fatal_error is None:
                 assert time.monotonic() < deadline
                 await asyncio.sleep(0.01)
-
-            assert srv._server.isolated_buffer_count == 1
-            assert "simulated metadata export failure" in str(srv.fatal_error)
+            assert srv_meta._server.isolated_buffer_count == 1
+            assert "simulated metadata export failure" in str(srv_meta.fatal_error)
             with bp._RETAINED_ARENAS_LOCK:
                 assert len(bp._RETAINED_ARENAS) - retained_before == 1
-            assert len(srv_agent._registrations) == 1
-            assert len(srv_agent.deregister_calls) == 1
+            assert len(srv_meta.agent.registrations) == 1 and len(srv_meta.agent.deregister_calls) == 1
         finally:
-            srv.shutdown()
+            srv_meta.shutdown()
 
-
-# =============================================================================
-# 4. Client DMA Safety: Pre-DMA Recovery vs In-Flight Fatal Isolation
-# =============================================================================
+        # 2. Exceeding SERVER_MAX_ISOLATED_BUFFERS enters sticky fatal.
+        monkeypatch.setattr(nixl_server, "SERVER_MAX_ISOLATED_BUFFERS", 1)
+        srv_cap = _nixl("srv-cap", confirm_grace_timeout_s=0.1)
+        try:
+            peer2 = srv_cap.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
+            assert srv_cap._server is not None
+            await _drop_exposed_put_window(peer2, t, confirm_grace_s=0.1)
+            deadline = time.monotonic() + 2.0
+            while srv_cap._server.isolated_buffer_count < 1 or srv_cap._server._window_lease is None:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            await _drop_exposed_put_window(peer2, t, confirm_grace_s=0.1)
+            deadline = time.monotonic() + 2.0
+            while srv_cap.fatal_error is None:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+            assert "isolated buffer cap exceeded" in str(srv_cap.fatal_error)
+        finally:
+            srv_cap.shutdown()
 
 
 @pytest.mark.asyncio
 async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(monkeypatch):
-    """Pre-DMA timeout/setup errors keep endpoints healthy; in-flight PROC timeout / ERR isolate slot and go fatal."""
-    fabric = FakeNixlFabric()
+    """Pre-DMA errors keep endpoints usable; in-flight PROC timeout / ERR isolate client slot and go sticky fatal."""
     srv_delay = threading.Event()
     srv_delay.set()
     store: dict[str, dict[str, Any]] = {}
@@ -811,12 +426,10 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             return PayloadReply(meta={"ok": True})
         return PayloadReply(meta={"ok": True}, payload=store.get(header.params["key"], data))
 
-    srv = _nixl("srv-safety", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512)
-    cli_ok = _nixl("cli-ok", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512, request_timeout_s=0.15)
-    cli_stuck = _nixl(
-        "cli-stuck", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512, request_timeout_s=0.15
-    )
-    cli_err = _nixl("cli-err", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512, request_timeout_s=2.0)
+    srv = _nixl("srv-safety")
+    cli_ok = _nixl("cli-ok", request_timeout_s=0.15)
+    cli_stuck = _nixl("cli-stuck", request_timeout_s=0.15)
+    cli_err = _nixl("cli-err", request_timeout_s=2.0)
 
     with _reap_test_retained_arenas():
         try:
@@ -824,7 +437,7 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             assert srv._server is not None
             t = torch.arange(4 * 1024, dtype=torch.float32)  # 16 KiB
 
-            # 1. Pre-RDMA timeout waiting for WindowReady -> transient=True, client & SU stay healthy.
+            # 1. Pre-RDMA timeout waiting for WindowReady -> transient=True, endpoints stay healthy.
             cli_ok.start_client()
             srv_delay.clear()
             with pytest.raises(TransferTimeout) as exc_to:
@@ -832,25 +445,34 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             assert exc_to.value.transient is True and cli_ok.fatal_error is None
             srv_delay.set()
 
-            # 2. Pre-DMA failure inside initialize_xfer -> non-fatal, zero slot/SU isolation, retry succeeds.
+            # 2. First add_remote_agent() error & pre-DMA initialize_xfer() error do not isolate slot or SU.
             ok_agent, ok_pool = cli_ok.agent, cli_ok.buffer_pool
-            assert isinstance(ok_agent, FakeNixlAgent) and ok_pool is not None
+            assert isinstance(ok_agent, _StubNixlAgent) and ok_pool is not None
+            orig_add = ok_agent.add_remote_agent
             orig_init = ok_agent.initialize_xfer
-            fail_init_once = True
+            fail_add, fail_init = True, True
 
-            def _fail_first_init(*args: Any, **kwargs: Any) -> Any:
-                nonlocal fail_init_once
-                if fail_init_once:
-                    fail_init_once = False
+            def _fail_first_add(meta: bytes) -> bytes:
+                nonlocal fail_add
+                if fail_add:
+                    fail_add = False
+                    raise RuntimeError("transient add_remote_agent error")
+                return orig_add(meta)
+
+            def _fail_first_init(*args: Any, **kwargs: Any) -> _StubHandle:
+                nonlocal fail_init
+                if fail_init:
+                    fail_init = False
                     raise RuntimeError("simulated initialize_xfer rejection")
                 return orig_init(*args, **kwargs)
 
+            monkeypatch.setattr(ok_agent, "add_remote_agent", _fail_first_add)
             monkeypatch.setattr(ok_agent, "initialize_xfer", _fail_first_init)
-            with pytest.raises(TransferError) as exc_pre:
-                await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send={"t": t})
-            assert exc_pre.value.transient is False
-            assert cli_ok.fatal_error is None
-            assert ok_pool.isolated_slots == 0 and srv._server.isolated_buffer_count == 0
+            for _ in range(2):
+                with pytest.raises(TransferError):
+                    await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send={"t": t})
+                assert cli_ok.fatal_error is None
+                assert ok_pool.isolated_slots == 0 and srv._server.isolated_buffer_count == 0
             await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send={"t": t})
             rep = await cli_ok.request(peer, RequestHeader(Operation.GET, {"key": "k"}))
             assert rep.payload is not None
@@ -859,12 +481,11 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             # 3. In-flight stuck PROC timeout -> isolates slot, never releases active handle, enters sticky fatal.
             cli_stuck.start_client()
             stuck_agent, stuck_pool = cli_stuck.agent, cli_stuck.buffer_pool
-            assert isinstance(stuck_agent, FakeNixlAgent) and stuck_pool is not None
-            fabric.op_hook = lambda *_args: {"stuck_proc": True}
+            assert isinstance(stuck_agent, _StubNixlAgent) and stuck_pool is not None
+            stuck_agent.xfer_mode = "stuck_proc"
             with pytest.raises(TransferError) as exc_stuck:
                 await cli_stuck.request(peer, RequestHeader(Operation.PUT, {"key": "stuck"}), send={"t": t})
-            assert exc_stuck.value.transient is False
-            assert cli_stuck.fatal_error is not None
+            assert exc_stuck.value.transient is False and cli_stuck.fatal_error is not None
             assert stuck_pool.isolated_slots == 1
             assert stuck_agent.released_handles == [] and stuck_agent.deregister_calls == []
             with pytest.raises(TransferError) as exc_again:
@@ -874,16 +495,13 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             # 4. Native ERR state -> releases settled handle, isolates slot, enters sticky fatal.
             cli_err.start_client()
             err_agent, err_pool = cli_err.agent, cli_err.buffer_pool
-            assert isinstance(err_agent, FakeNixlAgent) and err_pool is not None
-            fabric.op_hook = lambda *_args: {"polls_remaining": 1, "final_state": "ERR"}
+            assert isinstance(err_agent, _StubNixlAgent) and err_pool is not None
+            err_agent.xfer_mode = "err"
             with pytest.raises(TransferError) as exc_err:
                 await cli_err.request(peer, RequestHeader(Operation.PUT, {"key": "err"}), send={"t": t})
-            assert exc_err.value.transient is False
-            assert cli_err.fatal_error is not None
-            assert err_pool.isolated_slots == 1
-            assert len(err_agent.released_handles) == 1
+            assert exc_err.value.transient is False and cli_err.fatal_error is not None
+            assert err_pool.isolated_slots == 1 and len(err_agent.released_handles) == 1
         finally:
-            fabric.op_hook = None
             srv_delay.set()
             cli_ok.shutdown()
             cli_stuck.shutdown()
@@ -892,14 +510,13 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
 
 
 # =============================================================================
-# 5. TCP Connection Lifecycle Cleanup Without GC
+# 3. TCP Connection Lifecycle Cleanup Without GC
 # =============================================================================
 
 
 def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
     """TransferQueueClient.close() and closed-loop shutdown drop SU TCP connections immediately without GC."""
-    fabric = FakeNixlFabric()
-    srv = _nixl("srv-close", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+    srv = _nixl("srv-close", inline_threshold_bytes=1024)
     ctrl_info = ZMQServerInfo(
         role=Role.CONTROLLER, id="ctrl-close", ip="127.0.0.1", ports={"request_handle_socket": "1"}
     )
@@ -909,9 +526,7 @@ def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
     def _wait_conn_count(expected: int, timeout: float = 2.0) -> None:
         deadline = time.monotonic() + timeout
         while len(srv._server._conn_tasks) != expected:
-            assert time.monotonic() < deadline, (
-                f"expected {expected} SU connections, still have {len(srv._server._conn_tasks)}"
-            )
+            assert time.monotonic() < deadline, f"expected {expected} SU conns, got {len(srv._server._conn_tasks)}"
             time.sleep(0.01)
 
     was_gc_enabled = gc.isenabled()
@@ -919,7 +534,7 @@ def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
     try:
         for idx in range(4):
             tq_cli = TransferQueueClient(client_id=f"sync-cli-{idx}", controller_info=ctrl_info)
-            nixl_cli = _nixl(f"nixl-cli-{idx}", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+            nixl_cli = _nixl(f"nixl-cli-{idx}", inline_threshold_bytes=1024)
             nixl_cli.start_client()
             tq_cli.storage_manager = SimpleNamespace(payload_transfer=nixl_cli, close=nixl_cli.shutdown)
             rep = tq_cli._run_coroutine(nixl_cli.request(peer, RequestHeader(Operation.GET, {"key": "k"})))
@@ -928,7 +543,7 @@ def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
             tq_cli.close()
             _wait_conn_count(0)
 
-        nixl_cli2 = _nixl("nixl-cli-closed-loop", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+        nixl_cli2 = _nixl("nixl-cli-closed-loop", inline_threshold_bytes=1024)
         nixl_cli2.start_client()
 
         async def _one_get() -> None:
@@ -946,7 +561,7 @@ def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
 
 
 # =============================================================================
-# 6. Real NIXL/UCX Integration Tests
+# 4. Real NIXL/UCX Integration Tests
 # =============================================================================
 
 

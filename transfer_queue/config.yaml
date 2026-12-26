@@ -55,9 +55,8 @@ backend:
         # Encoded payloads up to this size per StorageUnit travel inline over TCP (160 KiB).
         inline_threshold_bytes: 163840
       nixl:
-        # NIXL backend plugin names to initialize (default: UCX).
-        backends:
-          - UCX
+        # NIXL backend plugin names to initialize (default: [UCX]).
+        backends: [UCX]
         # Local signaling bind host override (null = auto-detect).
         local_hostname: null
         # Comma-separated RDMA HCA whitelist mapped to UCX_NET_DEVICES (null = auto-discover).

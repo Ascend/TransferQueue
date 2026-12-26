@@ -1,6 +1,6 @@
 # SimpleStorage RDMA Hyperparameter & Tuning Guide
 
-This guide documents all tuning parameters for SimpleStorage RDMA `PayloadTransfer` deployments—covering both **backend-agnostic RDMA/SimpleStorage parameters** and **Mooncake TransferEngine (`mooncake_te`) specific parameters**—along with empirical tuning conclusions from a 2-node 8×400G RoCE cluster.
+This guide documents all tuning parameters for SimpleStorage RDMA `PayloadTransfer` deployments—covering **backend-agnostic RDMA/SimpleStorage parameters**, **Mooncake TransferEngine (`mooncake_te`)**, and **NIXL/UCX (`nixl`)**—along with empirical tuning conclusions from a 2-node 8×400G RoCE cluster.
 
 ---
 
@@ -8,7 +8,7 @@ This guide documents all tuning parameters for SimpleStorage RDMA `PayloadTransf
 
 ### 1.1 Generic SimpleStorage & RDMA Parameters
 
-These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Mooncake TE and future UCX/NIXL adapters).
+These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (`mooncake_te` and `nixl`).
 
 | Parameter / Constant | Location | Default | Purpose & Impact |
 |---|---|---|---|
@@ -47,6 +47,32 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (Moo
 | `_COPY_EXECUTOR_WORKERS` | `mooncake_te/client.py` | `8` | Client thread pool size for host staging copies. |
 | `_CLIENT_COPY_TORCH_THREADS` | `mooncake_te/client.py` | `2` | Per-worker PyTorch OpenMP thread cap on client `_copy_executor` (`min(2, TQ_NUM_THREADS, CPU_COUNT)`). Prevents `8 × 8 = 64` OpenMP thread oversubscription per client while preserving multi-MB `torch.copy_` throughput on GET. |
 | `_rdma_executor` workers | `mooncake_te/client.py` | `max(4, pool.num_slots)` | Thread pool for blocking native `transfer_sync_write` / `transfer_sync_read` calls; automatically sized to active buffer concurrency. |
+
+### 1.3 NIXL / UCX (`nixl`) Specific Options
+
+Install the optional extra (`nixl >= 1.5.0`) on storage and client nodes:
+
+```bash
+pip install "TransferQueue[nixl]"
+```
+
+Enable under `backend.SimpleStorage.payload_transfer`:
+
+```yaml
+backend:
+  storage_backend: SimpleStorage
+  SimpleStorage:
+    payload_transfer:
+      backend: nixl
+      nixl:
+        backends: [UCX]
+        devices: null # optional HCA whitelist, e.g. "mlx5_0,mlx5_1"
+```
+
+`nixl` shares the same staging/inline options (`local_hostname`, `client_buffer_pool_bytes`, `client_buffer_bytes`, `server_buffer_bytes`, `inline_threshold_bytes`) and NUMA/NIC `affinity` rules as `mooncake_te`, with two UCX-specific behaviors:
+
+- **`devices` -> `UCX_NET_DEVICES`**: Configured or affinity-selected IB/RoCE HCAs automatically resolve their first `ACTIVE` + `LINKUP` port (`<hca>:<port>`) while preserving non-IB netdevs (`lo`, `eth0`, `all`) and explicit `:port` overrides; the env var is scoped around `nixl_agent()` creation and restored afterward.
+- **Multi-rail RoCE (`UCX_IB_ROCE_REACHABILITY_MODE`)**: When IB/RoCE HCAs are active and `UCX_IB_ROCE_REACHABILITY_MODE` is unset, TQ temporarily scopes it to `all` during `nixl_agent()` creation so multi-NIC policy-routed RoCE fabrics work out of the box (explicit user overrides such as `route` or `local_subnet` are always preserved).
 
 ---
 
