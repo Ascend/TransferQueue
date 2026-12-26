@@ -6,10 +6,11 @@ Control operations (`CLEAR_DATA`, `DUMP_ROWS`, `LOAD_ROWS`, checkpoints, metrics
 
 ## Prerequisites
 
-Install NIXL with UCX support on storage and client nodes (verified with `nixl >= 1.5.0`):
+Install TransferQueue with the optional `nixl` extra (or install `nixl` directly, verified with `nixl >= 1.5.0`) on storage and client nodes:
 
 ```bash
-pip install nixl
+pip install "TransferQueue[nixl]"
+# or: pip install nixl
 ```
 
 For RDMA deployments, make sure:
@@ -79,7 +80,7 @@ StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`
 
 - **Client-driven one-sided NIXL transfers**: Only each StorageUnit exposes a single fixed pre-registered staging buffer (`server_buffer_bytes`). Clients initiate all one-sided `WRITE` (`PUT`/`UPDATE`) and `READ` (`GET`) transfers and never expose local memory addresses or register remote clients on the StorageUnit, so crashing or respawning clients leak zero per-peer state on StorageUnits.
 - **Shared 1-in-1-out TCP signaling + lazy metadata exchange**: Reuses SimpleStorage's shared `signaling` channel (`PutReq` / `GetReq` -> `WindowReady` -> NIXL `WRITE`/`READ` -> `WindowAck` -> `FinalResp`). Each StorageUnit attaches `agent.get_agent_metadata()` to `WindowReady.remote_meta` once per TCP connection and automatically refreshes it whenever an isolated staging window is replaced—requiring no extra ZMQ bootstrap RPC or NIXL `notif` framing.
-- **Zero-copy streaming & Direct-GET**: Payloads larger than `inline_threshold_bytes` stream via `codec` (`PayloadPlan` / `PayloadAssembler`) and `NixlPayloadTransfer` sets `supports_direct_get = True`, unpacking eligible `GET` tensors directly into caller-preallocated `TensorDict` columns while eliminating intermediate slabs.
+- **Streaming & Direct-GET without intermediate receive slabs**: Payloads larger than `inline_threshold_bytes` stream via `codec` (`PayloadPlan` / `PayloadAssembler`) and `NixlPayloadTransfer` sets `supports_direct_get = True`, unpacking eligible `GET` tensors directly from the registered staging buffer into caller-preallocated `TensorDict` columns without intermediate receive slabs or a second repack copy.
 - **DMA memory safety**: Both client and server back their staging memory with `RegisteredBufferPool`.
   - On the **StorageUnit**, if confirmation is lost after exposing the staging window (client disconnect or grace timeout), the StorageUnit permanently isolates (`lease.isolate()`) that buffer and allocates a fresh replacement window up to the internal cap (`SERVER_MAX_ISOLATED_BUFFERS = 8`), refreshing `WindowReady.remote_meta` so existing and new clients reload cleanly via `remove_remote_agent` + `add_remote_agent`.
   - On the **Client**, pre-transfer timeouts cancel queued futures cleanly without tainting the endpoint; an in-flight `"PROC"` timeout, `"ERR"` state, or cancellation isolates the active buffer (leaving live handles unreleased) and enters a sticky fatal state so live-DMA memory is never reused.

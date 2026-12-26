@@ -33,7 +33,7 @@ jobs:
         rustup show active-toolchain
         python -m pip install --upgrade pip
         pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-        pip install -e ".[test,build,yuanrong]"
+        pip install -e ".[test,build,yuanrong,nixl]"
         pip install "mooncake-transfer-engine-non-cuda>=0.3.13"
     - name: Run Unit Tests
       run: |
@@ -62,7 +62,7 @@ jobs:
         rustup show active-toolchain
         python -m pip install --upgrade pip
         pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-        pip install -e ".[test,build,yuanrong]"
+        pip install -e ".[test,build,yuanrong,nixl]"
         pip install "mooncake-transfer-engine-non-cuda>=0.3.13"
     - name: Run SimpleStorage E2E Tests
       run: |
@@ -73,6 +73,11 @@ jobs:
         ulimit -n 65536 || true
         TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_kv_interface_e2e.py
+    - name: Run SimpleStorage NIXL Backend Specific E2E Tests
+      run: |
+        ulimit -n 65536 || true
+        TQ_TEST_BACKEND=SimpleStorage_NIXL pytest tests/e2e/test_e2e_lifecycle_consistency.py
+        TQ_TEST_BACKEND=SimpleStorage_NIXL pytest tests/e2e/test_kv_interface_e2e.py
     - name: Run MooncakeStore Backend Specific E2E Tests
       run: |
         TQ_TEST_BACKEND=MooncakeStore pytest tests/e2e/test_e2e_lifecycle_consistency.py
