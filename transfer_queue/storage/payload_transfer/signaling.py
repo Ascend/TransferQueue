@@ -324,5 +324,12 @@ class ClientSignalingConnection:
         try:
             self.writer.close()
         except Exception:
-            pass
+            # If the owning event loop is already closed, close the underlying OS socket
+            # directly so the peer observes TCP EOF immediately instead of waiting for GC.
+            raw_sock = getattr(self.writer.transport, "_sock", None)
+            if raw_sock is not None:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
         self._on_closed(self.peer_key, self)

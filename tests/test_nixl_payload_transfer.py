@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import gc
 import json
 import os
 import threading
@@ -37,6 +38,7 @@ from omegaconf import OmegaConf
 from tensordict import NonTensorStack, TensorDict
 
 import transfer_queue.interface as tq_interface
+from transfer_queue.client import TransferQueueClient
 from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.storage.managers import base as mgr_base
 from transfer_queue.storage.managers.simple_storage_manager import AsyncSimpleStorageManager
@@ -68,6 +70,7 @@ from transfer_queue.storage.payload_transfer.signaling import (
     write_signaling_frame,
 )
 from transfer_queue.storage.simple_storage import StorageUnitData
+from transfer_queue.utils import affinity_utils
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.rdma_utils import RdmaDeviceInfo
@@ -438,16 +441,13 @@ async def test_factory_config_validation_and_peer_diagnostics():
                     "client_buffer_bytes": 64 * 1024,
                 },
             )
-        # Explicit None overrides fall back to defaults and string booleans parse accurately.
+        # Explicit None overrides fall back to defaults.
         parsed = nixl_utils.NixlSettings.from_config(
             owner_id="x",
-            config={"server_buffer_bytes": None, "inline_threshold_bytes": None, "enable_prog_thread": "false"},
+            config={"server_buffer_bytes": None, "inline_threshold_bytes": None},
         )
         assert parsed.server_buffer_bytes == nixl_utils.DEFAULT_NIXL_SERVER_BUFFER_BYTES
         assert parsed.inline_threshold_bytes == nixl_utils.DEFAULT_NIXL_INLINE_THRESHOLD_BYTES
-        assert parsed.enable_prog_thread is False
-        with pytest.raises(ValueError, match="enable_prog_thread"):
-            nixl_utils.NixlSettings.from_config(owner_id="x", config={"enable_prog_thread": "notabool"})
 
         # Signaling wire compatibility: omit remote_meta when None (9-tuple), include when set (10-tuple).
         w_none = WindowReady(lease_id=1, segment="s", addr=4096, window_len=1024)
@@ -520,12 +520,14 @@ def test_ucx_device_formatting_affinity_and_env_scoping(tmp_path: Path, monkeypa
     assert NixlPayloadTransfer.plan_server_affinity({"affinity": {"enabled": False}}) is None
     discover_mock.assert_not_called()
 
-    # affinity.enabled=auto with 2 active HCAs plans NUMA + NIC affinity.
+    # affinity.enabled=auto with 2 active HCAs plans NUMA + NIC affinity (independent of host NUMA count).
     fake_hcas = [
         RdmaDeviceInfo(name="mlx5_0", numa_node=0, rate_gbps=400.0),
         RdmaDeviceInfo(name="mlx5_1", numa_node=1, rate_gbps=400.0),
     ]
     monkeypatch.setattr(nixl_transfer, "discover_rdma_devices", lambda allowed_devices=None: fake_hcas)
+    monkeypatch.setattr(affinity_utils, "discover_numa_cpus", lambda: {0: frozenset({0, 1}), 1: frozenset({2, 3})})
+    monkeypatch.setattr(affinity_utils, "get_process_cpu_affinity", lambda: frozenset({0, 1, 2, 3}))
     plan = NixlPayloadTransfer.plan_server_affinity(
         {"affinity": {"enabled": "auto"}, "_local_rank": 1, "_local_world_size": 2}
     )
@@ -1197,6 +1199,117 @@ def test_interface_close_closes_client_before_simple_storage_shutdown(monkeypatc
     assert events == ["client.close", "ray.get:['shutdown:su-0']", "ray.kill:su-0", "locks.close"]
     assert tq_interface._TQ_CLIENT is None
     assert tq_interface._TQ_STORAGE is None
+
+
+def test_sync_client_close_and_closed_loop_release_tcp_connections_without_gc():
+    """TransferQueueClient.close() and closed-loop shutdown both drop SU TCP connections immediately without GC."""
+    fabric = FakeNixlFabric()
+    srv = _nixl("srv-close", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+    ctrl_info = ZMQServerInfo(
+        role=Role.CONTROLLER, id="ctrl-close", ip="127.0.0.1", ports={"request_handle_socket": "1"}
+    )
+    peer = srv.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}, payload={"t": torch.ones(4)}))
+    assert srv._server is not None
+
+    def _wait_conn_count(expected: int, timeout: float = 2.0) -> None:
+        deadline = time.monotonic() + timeout
+        while len(srv._server._conn_tasks) != expected:
+            assert time.monotonic() < deadline, (
+                f"expected {expected} SU connections, still have {len(srv._server._conn_tasks)}"
+            )
+            time.sleep(0.01)
+
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        # 1. Sync TransferQueueClient closes payload_transfer while its background loop is alive.
+        for idx in range(4):
+            tq_cli = TransferQueueClient(client_id=f"sync-cli-{idx}", controller_info=ctrl_info)
+            nixl_cli = _nixl(f"nixl-cli-{idx}", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+            nixl_cli.start_client()
+            tq_cli.storage_manager = SimpleNamespace(payload_transfer=nixl_cli, close=nixl_cli.shutdown)
+            rep = tq_cli._run_coroutine(nixl_cli.request(peer, RequestHeader(Operation.GET, {"key": "k"})))
+            assert rep.payload is not None
+            _wait_conn_count(1)
+            tq_cli.close()
+            _wait_conn_count(0)
+
+        # 2. Closed-loop fallback (e.g. AsyncTransferQueueClient closed after asyncio.run() exits).
+        nixl_cli2 = _nixl("nixl-cli-closed-loop", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=1024)
+        nixl_cli2.start_client()
+
+        async def _one_get() -> None:
+            rep = await nixl_cli2.request(peer, RequestHeader(Operation.GET, {"key": "k"}))
+            assert rep.payload is not None
+
+        asyncio.run(_one_get())
+        _wait_conn_count(1)
+        nixl_cli2.shutdown()
+        _wait_conn_count(0)
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+        srv.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_server_replacement_metadata_failure_releases_new_lease(monkeypatch):
+    """If get_agent_metadata() fails during window replacement, new_lease is released and not pinned."""
+    fabric = FakeNixlFabric()
+    t = torch.arange(16 * 1024, dtype=torch.float32)  # 64 KiB -> multi-window RDMA
+    srv = _nixl("srv-meta-fail", fabric, server_buffer_bytes=32 * 1024, inline_threshold_bytes=512)
+    with _reap_test_retained_arenas():
+        try:
+            peer = srv.listen(handle=lambda h, d: PayloadReply(meta={"ok": True}))
+            assert srv._server is not None and isinstance(srv.agent, FakeNixlAgent)
+            srv_agent = srv.agent
+            with bp._RETAINED_ARENAS_LOCK:
+                retained_before = len(bp._RETAINED_ARENAS)
+
+            # Fail the next get_agent_metadata() call during window replacement.
+            monkeypatch.setattr(
+                srv_agent,
+                "get_agent_metadata",
+                MagicMock(side_effect=RuntimeError("simulated metadata export failure")),
+            )
+
+            # Trigger an unconfirmed window drop so _fail_window_unconfirmed isolates the old window and replaces it.
+            plan = prepare_payload_plan({"t": t})
+            try:
+                stream_meta, total_bytes = plan.layout, plan.total_bytes
+            finally:
+                plan.close()
+            reader, writer = await asyncio.open_connection(peer.address["host"], peer.address["port"])
+            await write_signaling_frame(
+                writer,
+                PutReq(
+                    operation="PUT",
+                    params=encode_bytes({"key": "k"}),
+                    stream_meta=stream_meta,
+                    total_bytes=total_bytes,
+                    deadline_s=2.0,
+                    confirm_grace_s=0.1,
+                ),
+            )
+            ready = await read_signaling_frame(reader)
+            assert isinstance(ready, WindowReady)
+            writer.close()
+            await writer.wait_closed()
+
+            deadline = time.monotonic() + 2.0
+            while srv.fatal_error is None:
+                assert time.monotonic() < deadline
+                await asyncio.sleep(0.01)
+
+            assert srv._server.isolated_buffer_count == 1
+            assert "simulated metadata export failure" in str(srv.fatal_error)
+            # Only the 1 isolated old window arena is retained; the failed replacement arena was released & closed.
+            with bp._RETAINED_ARENAS_LOCK:
+                assert len(bp._RETAINED_ARENAS) - retained_before == 1
+            assert len(srv_agent._registrations) == 1
+            assert len(srv_agent.deregister_calls) == 1
+        finally:
+            srv.shutdown()
 
 
 # =============================================================================

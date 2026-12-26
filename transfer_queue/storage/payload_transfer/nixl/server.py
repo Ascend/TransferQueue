@@ -317,10 +317,13 @@ class NixlServer:
                 slot_bytes=self._window_bytes,
                 numa_node=self._numa_node,
             )
+            new_lease: BufferLease | None = None
             try:
                 new_lease = new_pool.acquire(timeout=0.0)
                 new_metadata = agent.get_agent_metadata()
             except BaseException:
+                if new_lease is not None:
+                    new_lease.release()
                 new_pool.close()
                 raise
         except BaseException as exc:

@@ -72,7 +72,6 @@ All options live under `backend.SimpleStorage.payload_transfer.nixl`:
 | `client_buffer_bytes` | `null` | Per-request transfer buffer size carved from the client pool. When `null`, matches `server_buffer_bytes` capped by `client_buffer_pool_bytes` (default: `16 × 32 MiB`). An explicit value must be positive and fit within both `client_buffer_pool_bytes` and `server_buffer_bytes`. |
 | `server_buffer_bytes` | `33554432` (32 MiB) | Size of the single pre-registered staging buffer per StorageUnit. A smaller `client_buffer_bytes` splits each server staging buffer into multiple transfers. |
 | `inline_threshold_bytes` | `163840` (160 KiB) | Each StorageUnit payload whose encoded size is at or below this limit travels inline over the TCP signaling channel in 1 RTT. |
-| `enable_prog_thread` | `true` | Enables NIXL's background progress thread (`enable_prog_thread`) on created agents. |
 
 StorageUnit NUMA and RDMA NIC affinity (`backend.SimpleStorage.affinity.enabled`) defaults to `"auto"`: when active RDMA HCAs are discovered, StorageUnits automatically bind to NUMA CPUs and disjoint RDMA NICs mapped to `UCX_NET_DEVICES`.
 

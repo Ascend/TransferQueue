@@ -151,18 +151,6 @@ def format_ucx_net_devices(
     return ",".join(out)
 
 
-def _parse_bool(value: Any, *, name: str) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        norm = value.strip().lower()
-        if norm in {"true", "1", "yes", "on"}:
-            return True
-        if norm in {"false", "0", "no", "off"}:
-            return False
-    raise ValueError(f"{name} must be a boolean, got {value!r}")
-
-
 class NixlAgentProtocol(Protocol):
     """Minimal protocol satisfied by ``nixl._api.nixl_agent`` and test fakes."""
 
@@ -222,7 +210,6 @@ class NixlSettings:
     inline_threshold_bytes: int = DEFAULT_NIXL_INLINE_THRESHOLD_BYTES
     request_timeout_s: float = 200.0
     confirm_grace_timeout_s: float = DEFAULT_NIXL_CONFIRM_GRACE_TIMEOUT_S
-    enable_prog_thread: bool = True
     agent_factory: AgentFactory | None = None
 
     @classmethod
@@ -268,8 +255,6 @@ class NixlSettings:
         )
         raw_grace = nixl_conf.get("confirm_grace_timeout_s")
         grace = DEFAULT_NIXL_CONFIRM_GRACE_TIMEOUT_S if raw_grace is None else float(raw_grace)
-        raw_prog = nixl_conf.get("enable_prog_thread")
-        enable_prog_thread = True if raw_prog is None else _parse_bool(raw_prog, name="enable_prog_thread")
 
         for name, val in (
             ("client_buffer_pool_bytes", pool_bytes),
@@ -306,7 +291,6 @@ class NixlSettings:
             inline_threshold_bytes=inline_threshold_bytes,
             request_timeout_s=timeout,
             confirm_grace_timeout_s=grace,
-            enable_prog_thread=enable_prog_thread,
             agent_factory=agent_factory,
         )
 
@@ -333,9 +317,11 @@ def default_nixl_agent_factory(agent_name: str, cfg: NixlSettings) -> NixlAgentP
             "payload_transfer.backend='nixl'."
         ) from exc
 
+    # StorageUnits are passive RDMA targets waiting on TCP WindowAck without polling UCX,
+    # so NIXL's background progress thread must always remain enabled.
     agent_cfg = nixl_agent_config(
         backends=list(cfg.backends),
-        enable_prog_thread=cfg.enable_prog_thread,
+        enable_prog_thread=True,
         enable_listen_thread=False,
         sync_mode=nixl_thread_sync_t.NIXL_THREAD_SYNC_STRICT,
     )

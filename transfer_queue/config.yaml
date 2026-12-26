@@ -70,8 +70,6 @@ backend:
         server_buffer_bytes: 33554432
         # Encoded payloads up to this size per StorageUnit travel inline over TCP (160 KiB).
         inline_threshold_bytes: 163840
-        # Enable the NIXL progress thread on created agents.
-        enable_prog_thread: true
 
     # Linux StorageUnit NUMA CPU & RDMA NIC affinity: auto (RDMA only), true, or false.
     affinity:

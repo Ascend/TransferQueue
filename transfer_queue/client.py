@@ -1587,20 +1587,40 @@ class TransferQueueClient(AsyncTransferQueueClient):
     def close(self) -> None:
         """Stop and join the background loop before closing shared resources.
 
-        ZMQ context destruction is not thread-safe. If the thread outlives the join
-        timeout, ``_can_destroy_zmq_context`` prevents destroying its context.
+        Payload transfers backed by asyncio transports on ``_loop`` are shut down first
+        while the loop is still running so TCP transports finish closing immediately
+        rather than lingering until GC. ZMQ context destruction is not thread-safe; if
+        the thread outlives the join timeout, ``_can_destroy_zmq_context`` prevents
+        destroying its context.
         """
+        loop = getattr(self, "_loop", None)
+        thread = getattr(self, "_thread", None)
+        if loop is not None and not loop.is_closed() and loop.is_running() and thread is not None and thread.is_alive():
+            storage_manager = getattr(self, "storage_manager", None)
+            transfer = getattr(storage_manager, "payload_transfer", None) if storage_manager is not None else None
+            if transfer is not None:
+                try:
+                    transfer.shutdown()
+                except Exception as e:
+                    logger.warning(f"[{self.client_id}]: Error shutting down payload transfer: {e}")
+                # Drain one loop turn so scheduled _SelectorSocketTransport._call_connection_lost
+                # callbacks close their OS sockets before loop.stop().
+                try:
+                    asyncio.run_coroutine_threadsafe(asyncio.sleep(0), loop).result(timeout=2.0)
+                except Exception:
+                    pass
 
-        if hasattr(self, "_loop") and self._loop is not None:
-            self._loop.call_soon_threadsafe(self._loop.stop)
+        if loop is not None:
+            if not loop.is_closed():
+                loop.call_soon_threadsafe(loop.stop)
 
-            if hasattr(self, "_thread") and self._thread is not None:
-                self._thread.join(timeout=5.0)
-                if self._thread.is_alive():
+            if thread is not None:
+                thread.join(timeout=5.0)
+                if thread.is_alive():
                     logger.warning(f"[{self.client_id}]: Background thread did not stop within timeout")
 
             try:
-                self._loop.close()
+                loop.close()
             except Exception as e:
                 logger.warning(f"[{self.client_id}]: Error closing event loop: {e}")
 
