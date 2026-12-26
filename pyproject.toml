@@ -130,6 +130,9 @@ mooncake = [
     "mooncake-transfer-engine>=0.3.13",
     "cuda-python",
 ]
+nixl = [
+    "nixl>=1.5.0",
+]
 
 # If you need to mimic `package_dir={'': '.'}`:
 [tool.setuptools.package-dir]

@@ -66,7 +66,7 @@ from transfer_queue.storage.payload_transfer.codec import (
 from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.storage.payload_transfer.mooncake_te import server as mc_server
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
-from transfer_queue.storage.payload_transfer.mooncake_te.signaling import (
+from transfer_queue.storage.payload_transfer.signaling import (
     GetReq,
     PutReq,
     WindowReady,

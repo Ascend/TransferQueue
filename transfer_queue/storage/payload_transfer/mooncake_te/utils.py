@@ -32,7 +32,7 @@ from typing import Any, Protocol
 import psutil
 
 from transfer_queue.storage.payload_transfer.buffer_pool import RegisteredBufferPool
-from transfer_queue.storage.payload_transfer.mooncake_te.signaling import DEFAULT_MAX_FRAME_BYTES
+from transfer_queue.storage.payload_transfer.signaling import DEFAULT_MAX_FRAME_BYTES
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.rdma_utils import (

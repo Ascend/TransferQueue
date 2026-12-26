@@ -77,6 +77,26 @@ BACKEND_CONFIGS = {
             },
         },
     },
+    "SimpleStorage_NIXL": {
+        "backend": {
+            "storage_backend": "SimpleStorage",
+            "SimpleStorage": {
+                "total_storage_size": 200,
+                "num_data_storage_units": 2,
+                "payload_transfer": {
+                    "backend": "nixl",
+                    "nixl": {
+                        "backends": ["UCX"],
+                        "local_hostname": "127.0.0.1",
+                        "devices": "lo",
+                        "client_buffer_pool_bytes": 8 * 1024 * 1024,
+                        "server_buffer_bytes": 256 * 1024,
+                        "inline_threshold_bytes": 4 * 1024,
+                    },
+                },
+            },
+        },
+    },
     "MooncakeStore": {
         "backend": {
             "storage_backend": "MooncakeStore",
@@ -136,12 +156,13 @@ def backend_name():
     """Get the backend name from environment variable.
 
     Environment variables:
-        TQ_TEST_BACKEND: Backend name (SimpleStorage, SimpleStorage_MooncakeTE, MooncakeStore,
-            Yuanrong, or MooncakeStore_GDR)
+        TQ_TEST_BACKEND: Backend name (SimpleStorage, SimpleStorage_MooncakeTE, SimpleStorage_NIXL,
+            MooncakeStore, Yuanrong, or MooncakeStore_GDR)
 
     To run tests for a specific backend:
         TQ_TEST_BACKEND=SimpleStorage pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=SimpleStorage_MooncakeTE pytest tests/e2e/test_e2e_lifecycle_consistency.py
+        TQ_TEST_BACKEND=SimpleStorage_NIXL pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=MooncakeStore pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=Yuanrong pytest tests/e2e/test_e2e_lifecycle_consistency.py
         TQ_TEST_BACKEND=MooncakeStore_GDR pytest tests/e2e/test_e2e_lifecycle_consistency.py

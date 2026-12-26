@@ -36,7 +36,7 @@ backend:
     # Payload backend discovery information (automatically generated during init)
     payload_peers: null
 
-    # Data-plane transport backend: zmq (default) or mooncake_te.
+    # Data-plane transport backend: zmq (default), mooncake_te, or nixl.
     payload_transfer:
       backend: zmq
       mooncake_te:
@@ -45,6 +45,21 @@ backend:
         # Local bind/segment host override (null = auto-detect).
         local_hostname: null
         # Comma-separated RDMA HCA whitelist, e.g. "mlx5_0,mlx5_1" (null = auto-discover).
+        devices: null
+        # Total pre-registered RDMA buffer pool per client (512 MiB).
+        client_buffer_pool_bytes: 536870912
+        # Per-request buffer size carved from the client pool (null = match server_buffer_bytes).
+        client_buffer_bytes: null
+        # Single pre-registered RDMA staging buffer per StorageUnit (32 MiB).
+        server_buffer_bytes: 33554432
+        # Encoded payloads up to this size per StorageUnit travel inline over TCP (160 KiB).
+        inline_threshold_bytes: 163840
+      nixl:
+        # NIXL backend plugin names to initialize (default: [UCX]).
+        backends: [UCX]
+        # Local signaling bind host override (null = auto-detect).
+        local_hostname: null
+        # Comma-separated RDMA HCA whitelist mapped to UCX_NET_DEVICES (null = auto-discover).
         devices: null
         # Total pre-registered RDMA buffer pool per client (512 MiB).
         client_buffer_pool_bytes: 536870912
