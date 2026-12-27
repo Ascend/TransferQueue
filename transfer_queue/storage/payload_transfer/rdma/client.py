@@ -120,7 +120,7 @@ class RdmaClientEngine(Protocol):
         """Wake blocked workers on shutdown or fatal error. Safe to call repeatedly."""
 
     def close(self) -> None:
-        """Tear down backend engine state after executors drain and before closing the pool."""
+        """Tear down backend engine state after executors drain and staging pools are closed."""
 
 
 async def _run_copy_on_lease(
@@ -471,6 +471,8 @@ class RdmaClient:
                 return
             if isinstance(in_flight, WindowReady):
                 lease_id = in_flight.lease_id
+                if in_flight.remote_meta is not None:
+                    close_after_settle = True
             else:
                 if not isinstance(in_flight, ErrorResp):
                     conn.close()
@@ -1017,7 +1019,7 @@ class RdmaClient:
                 recv_lease.release()
 
     def shutdown(self) -> None:
-        """Close signaling connections, drain executors, tear down engine state, and close or pin pool."""
+        """Close signaling connections, drain executors, close or pin pool, and tear down engine state."""
         with self._shutdown_lock:
             if self._closed and self._pool is None:
                 return
@@ -1029,7 +1031,7 @@ class RdmaClient:
             self._copy_executor.shutdown(wait=True, cancel_futures=False)
             self._rdma_executor.shutdown(wait=True, cancel_futures=True)
 
-            self._engine.close()
             self._pool = None
             if pool is not None:
                 pool.close()
+            self._engine.close()
