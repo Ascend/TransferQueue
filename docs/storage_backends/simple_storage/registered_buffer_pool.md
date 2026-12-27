@@ -71,7 +71,9 @@ RegisteredBufferPool(
 | `numa_node` | `None` | Best-effort `mbind(MPOL_PREFERRED)` target NUMA node on Linux (`x86_64` / `aarch64`), scoped strictly to the arena without altering caller thread CPU affinity. |
 | `max_isolated_slots` | `None` | Maximum permanently isolated slots tolerated (`0 <= max_isolated_slots <= num_slots`). `None` tolerates isolation until all `num_slots` are isolated; `0` disables the pool on the very first isolated slot. |
 
-Arenas of at least 2 MiB automatically align `base_ptr` to a 2 MiB boundary and apply `MADV_HUGEPAGE` + `MADV_DONTFORK` on Linux. This allows Transparent Huge Pages to reduce RDMA NIC page-table (MTT) entries while preventing `fork()` Copy-on-Write page remapping from desynchronizing pinned DMA pages.
+On Linux the pool uses a private anonymous mapping (`MAP_PRIVATE | MAP_ANONYMOUS`). Arenas of at least 2 MiB align `base_ptr` to a 2 MiB boundary. The pool requests `MADV_HUGEPAGE` on the registered range so it can use transparent huge pages under the host's anonymous memory policy, even when huge pages for shared memory are disabled.
+
+The pool also requests `MADV_DONTFORK` for the entire mapping before registration. Both hints are best effort. After `fork()`, create a new pool in the child. Never use a parent pool or its leases in the child.
 
 ## Acquiring Slots
 

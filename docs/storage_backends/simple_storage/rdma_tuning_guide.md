@@ -20,7 +20,7 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (`mo
 | `TQ_SIMPLE_STORAGE_MAX_ATTEMPTS` | Environment | `3` | Maximum retry attempts on transient transport errors in `AsyncSimpleStorageManager`. |
 | `_TORCH_COPY_MIN_BYTES` | `payload_transfer/codec.py` | `2 MiB` | Threshold for switching from `np.copyto` to `torch.copy_` on writable contiguous and strided copies. Multi-view scatter uses a separate [copy strategy](payload_codec.md#copy-strategy-and-constants). |
 | `_TENSOR_LIST_SLAB_BYTES` | `payload_transfer/codec.py` | `16 MiB` | Slab size for homogeneous CPU tensor lists. On PUT, the cap limits how much memory a surviving row can retain after a partial clear. On GET, fields written directly to the output bypass these slabs. A single oversized row gets its own allocation. |
-| `_SLOT_ALIGN` / `_THP_ALIGN` | `payload_transfer/buffer_pool.py` | `4 KiB` / `2 MiB` | Fixed page/THP alignment for `RegisteredBufferPool` arenas (`MADV_HUGEPAGE` + `MADV_DONTFORK` on Linux for `>= 2 MiB` arenas). Reduces RDMA NIC MTT entries and prevents `fork()` CoW corruption. |
+| `_SLOT_ALIGN` / `_THP_ALIGN` | `payload_transfer/buffer_pool.py` | `4 KiB` / `2 MiB` | Slots align to 4 KiB and arenas of at least 2 MiB align to 2 MiB. On Linux the [private arena](registered_buffer_pool.md) requests `MADV_HUGEPAGE` and `MADV_DONTFORK`. |
 
 ### 1.2 Mooncake TransferEngine (`mooncake_te`) Specific Parameters
 
