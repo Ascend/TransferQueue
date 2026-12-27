@@ -19,12 +19,16 @@ from typing import Any, NamedTuple
 import torch
 
 
+class AuxField(NamedTuple):
+    field_name: str
+    source_field: str
+    target_dtype: torch.dtype
+
+
 @dataclass(frozen=True, slots=True)
 class AuxSlotSpec:
     slot: str
-    fields: tuple[str, ...]
-    source_fields: tuple[str, ...]
-    target_dtypes: tuple[torch.dtype, ...]
+    fields: tuple[AuxField, ...]
 
 
 AUX_SLOT = "__aux__"
@@ -33,15 +37,14 @@ AUX_FIELD = "routed_experts"
 AUX_SPECS: tuple[AuxSlotSpec, ...] = (
     AuxSlotSpec(
         slot=AUX_SLOT,
-        fields=(AUX_FIELD,),
-        source_fields=("routed_experts",),
-        target_dtypes=(torch.int16,),
+        fields=(AuxField(AUX_FIELD, "routed_experts", torch.int16),),
     ),
     AuxSlotSpec(
         slot=AUX_TEACHER_SLOT,
-        fields=("teacher_ids", "teacher_logprobs"),
-        source_fields=("topk_token_ids", "topk_logprobs"),
-        target_dtypes=(torch.int32, torch.float32),
+        fields=(
+            AuxField("teacher_ids", "topk_token_ids", torch.int32),
+            AuxField("teacher_logprobs", "topk_logprobs", torch.float32),
+        ),
     ),
 )
 AUX_SLOTS: frozenset[str] = frozenset(spec.slot for spec in AUX_SPECS)

@@ -1337,14 +1337,14 @@ async def test_async_get_data_passes_data_parser_only_when_set():
 
 def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
     import json
-    import sys
-    import types
+    from collections import Counter
 
     import ray
 
     import transfer_queue as tq
     from transfer_queue import AuxRef
-    from transfer_queue.aux_output import AUX_SLOT, AUX_TEACHER_SLOT, AuxClientState
+    from transfer_queue.aux_output import AUX_SLOT, AUX_TEACHER_SLOT, AuxClientState, client_ops
+    from transfer_queue.aux_output.adapter import VllmAuxStoreAdapter
     from transfer_queue.utils import serial_utils
 
     d1, d2, dt = "verl-ns1/ns1%3A1/", "verl-ns1/ns1%3A2/", "verl-opd-default-ns1/ns1%3A1/"
@@ -1407,12 +1407,12 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             results.append((row_fields, None, None))
         return results
 
-    fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
-    fake_mod.create_aux_object_store = lambda name, extra: stores.append(FakeAuxStore(active_initial)) or stores[-1]
-    fake_mod.read_aux_fields_batch = fake_read_batch
-    for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
-        monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
-    monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
+    def create_test_adapter(object_store, extra_config):
+        store = FakeAuxStore(active_initial)
+        stores.append(store)
+        return VllmAuxStoreAdapter(store, fake_read_batch)
+
+    monkeypatch.setattr(client_ops, "create_aux_store_adapter", create_test_adapter)
 
     started_ray = not ray.is_initialized()
     if started_ray:
@@ -1466,11 +1466,17 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             pad_only = tq.kv_batch_get(keys=["pad"], partition_id="train")
             assert pad_only["routed_experts"].unbind()[0].shape == (5, 2, 3)
             assert not pad_only["routed_experts"].values().any() and not pad_only["teacher_ids"].values().any()
-            assert set(read_calls) == {(("routed_experts",), False, 1), (("topk_token_ids", "topk_logprobs"), False, 1)}
+            assert Counter(read_calls) == {
+                (("routed_experts",), False, 1): 1,
+                (("topk_token_ids", "topk_logprobs"), False, 1): 1,
+            }
 
             read_calls.clear()
             got = tq.kv_batch_get(keys=["a", "b", "pad"], partition_id="train")
-            assert set(read_calls) == {(("routed_experts",), True, 2), (("topk_token_ids", "topk_logprobs"), True, 2)}
+            assert Counter(read_calls) == {
+                (("routed_experts",), True, 2): 1,
+                (("topk_token_ids", "topk_logprobs"), True, 2): 1,
+            }
             expected_a = torch.cat([r3_h0, r3_tail]).to(torch.int16)
             expected_t_a = torch.cat([t_ht_ids[2:4], t_tail_ids])
             row_a, row_b, row_pad = got["routed_experts"].unbind()
@@ -1496,8 +1502,8 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             )
             torch.testing.assert_close(got["teacher_logprobs"].values(), -got["teacher_ids"].values().float() * 0.1)
 
-            # Replace "b" teacher slot with inline tensors: single-row GET preserves R3+inline coexistence (0 OPD RPCs),
-            # while heterogeneous cross-row teacher storage fails fast instead of silently mixing sources.
+            # With inline teacher tensors on "b", only routing requires an external read.
+            # A mixed batch omits teacher fields. Explicit selection by batch metadata raises.
             tq.kv_clear(keys=["b"], partition_id="train", fields=["teacher_ids", "teacher_logprobs"])
             inline_t_b = torch.full((4, 2), 9, dtype=torch.int32)
             tq.kv_put(

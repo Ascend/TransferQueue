@@ -12,35 +12,29 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-from .adapter import AuxStoreAdapter, create_aux_store_adapter
 from .checkpoint import load_aux_checkpoint, save_aux_checkpoint
 from .client_ops import (
     AuxClientState,
     expand_clear_fields,
     get_with_aux,
     map_exists_fields,
-    needs_aux_get,
     normalize_aux_store_config,
     normalize_kv_meta,
     prepare_aux_put,
     put_with_aux,
     strip_virtual_fields,
 )
-from .ref import AUX_FIELD, AUX_SLOT, AUX_TEACHER_SLOT, AuxRef
+from .ref import AUX_SLOT, AUX_TEACHER_SLOT, AuxRef
 
 __all__ = [
-    "AUX_FIELD",
     "AUX_SLOT",
     "AUX_TEACHER_SLOT",
     "AuxClientState",
     "AuxRef",
-    "AuxStoreAdapter",
-    "create_aux_store_adapter",
     "expand_clear_fields",
     "get_with_aux",
     "load_aux_checkpoint",
     "map_exists_fields",
-    "needs_aux_get",
     "normalize_aux_store_config",
     "normalize_kv_meta",
     "prepare_aux_put",

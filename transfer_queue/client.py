@@ -462,9 +462,7 @@ class AsyncTransferQueueClient:
             await self._check_public_write(public_rows)
 
         if has_aux:
-            return await aux_output.put_with_aux(
-                self, data, metadata, partition_id=partition_id, data_parser=data_parser
-            )
+            return await aux_output.put_with_aux(self, data, metadata, data_parser=data_parser)
 
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_put"
@@ -543,7 +541,7 @@ class AsyncTransferQueueClient:
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_get_data"
         ):
-            if self._aux is not None and aux_output.needs_aux_get(metadata):
+            if self._aux is not None:
                 results = await aux_output.get_with_aux(
                     self, metadata, data_parser=data_parser, parser_args=parser_args
                 )
