@@ -265,16 +265,9 @@ python perftest.py --backend_config=perftest_config.yaml --backend=SimpleStorage
 
 ## Output Format
 
-Each TransferQueue iteration reports two timings per operation in the log and CSV.
+`perftest.py` measures PUT in the writer and GET in the reader. GET ends when the batch is ready, before it is released. On GPUs without GDR, GET includes the copy to the GPU and CUDA synchronization.
 
-- **Actor time** measures the storage call. The writer times `kv_batch_put`. The reader times `kv_batch_get` until the result is ready, before releasing it. GPU runs without GDR include the existing host-to-device copies and CUDA synchronization.
-- **Driver time** measures the complete Ray call, from submitting the actor method through `ray.get`. This includes scheduling, RPC overhead and any result cleanup before the reader returns. The difference between driver and actor time includes all of these costs.
-
-PUT, GET and Total throughput use actor times. Total counts the payload twice and divides by `put_time + get_time`. Data generation, LIST, DELETE and the pauses between operations are outside these timings.
-
-Older TransferQueue CSVs without the two `driver_*` columns used driver time for throughput. Keep those runs separate when plotting. To reproduce the old calculation on a new run, use `driver_put_time` and `driver_get_time` as the denominators. The standalone Ray baseline still times the full RPC because Ray carries the payload in the method arguments and return value.
-
-The benchmark divides bytes by `1024**3`. The existing GB and Gb/s labels correspond to GiB and Gibit/s.
+Round-trip throughput is twice the payload size divided by `put_time + get_time`. The log labels GB and Gb/s refer to GiB and Gibit/s.
 
 ### CSV Columns
 
@@ -293,5 +286,3 @@ The benchmark divides bytes by `1024**3`. The existing GB and Gb/s labels corres
 | `put_gbit_per_sec` | PUT throughput in Gibit/s |
 | `get_gbit_per_sec` | GET throughput in Gibit/s |
 | `total_gbit_per_sec` | Round-trip throughput in Gibit/s |
-| `driver_put_time` | End-to-end PUT duration in seconds (`perftest.py` only) |
-| `driver_get_time` | End-to-end GET duration in seconds (`perftest.py` only) |

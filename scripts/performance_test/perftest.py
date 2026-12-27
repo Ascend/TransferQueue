@@ -697,8 +697,7 @@ class TQThroughputTester:
         # Create test data
         if not skip_dataset_create:
             logger.info("Creating large batch for throughput test...")
-            start_create_data = time.perf_counter()
-            data_fields, self.total_data_size_gb = ray.get(
+            _, self.total_data_size_gb = ray.get(
                 self.writer.create_test_case.remote(
                     batch_size=self.global_batch_size,
                     seq_length=self.seq_len,
@@ -706,17 +705,12 @@ class TQThroughputTester:
                     device=self.device,
                 )
             )
-            end_create_data = time.perf_counter()
-            logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
-            logger.info(f"Data creation time: {end_create_data - start_create_data:.8f}s")
 
         partition_id = "train_0"
 
         # PUT operation using kv_batch_put
         logger.info("Starting PUT operation (kv_batch_put)...")
-        start_put = time.perf_counter()
         put_time = ray.get(self.writer.put.remote(partition_id=partition_id))
-        driver_put_time = time.perf_counter() - start_put
         put_gbit_per_sec = (self.total_data_size_gb * 8) / put_time
         put_gbyte_per_sec = self.total_data_size_gb / put_time
 
@@ -731,9 +725,7 @@ class TQThroughputTester:
         # GET_DATA operation using kv_batch_get; move_to_gpu adds H2D into get_time
         move_to_gpu = self.device == "gpu" and not self.use_gdr
         logger.info("Starting GET_DATA operation (kv_batch_get)...")
-        start_get_data = time.perf_counter()
         get_time = ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
-        driver_get_time = time.perf_counter() - start_get_data
         get_gbit_per_sec = (self.total_data_size_gb * 8) / get_time
         get_gbyte_per_sec = self.total_data_size_gb / get_time
 
@@ -754,8 +746,8 @@ class TQThroughputTester:
         logger.info(f"Device: {self.device}")
         logger.info(f"GDR: {self.use_gdr}")
         logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
-        logger.info(f"PUT Time: {put_time:.8f}s (actor), {driver_put_time:.8f}s (driver)")
-        logger.info(f"GET Time: {get_time:.8f}s (actor), {driver_get_time:.8f}s (driver)")
+        logger.info(f"PUT Time: {put_time:.8f}s")
+        logger.info(f"GET Time: {get_time:.8f}s")
         logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gb/s ({put_gbyte_per_sec:.8f} GB/s)")
         logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gb/s ({get_gbyte_per_sec:.8f} GB/s)")
         logger.info(f"Total Throughput: {total_gbit_per_sec:.8f} Gb/s ({total_gbyte_per_sec:.8f} GB/s)")
@@ -781,8 +773,6 @@ class TQThroughputTester:
             "put_gbit_per_sec": put_gbit_per_sec,
             "get_gbit_per_sec": get_gbit_per_sec,
             "total_gbit_per_sec": total_gbit_per_sec,
-            "driver_put_time": driver_put_time,
-            "driver_get_time": driver_get_time,
         }
 
     def close(self) -> None:
