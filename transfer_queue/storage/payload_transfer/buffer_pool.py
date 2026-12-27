@@ -318,7 +318,12 @@ class RegisteredBufferPool:
         self._unregister_fn = unregister_fn
         self._max_isolated_slots = max_isolated_slots
 
-        self._mm: mmap.mmap | None = mmap.mmap(-1, mmap_bytes)
+        # Private anonymous mappings follow Linux's anonymous THP policy even when shmem THP is disabled.
+        self._mm: mmap.mmap | None
+        if sys.platform == "linux":
+            self._mm = mmap.mmap(-1, mmap_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+        else:
+            self._mm = mmap.mmap(-1, mmap_bytes)
         self._base_view: memoryview | None = None
         try:
             probe = (ctypes.c_char * 1).from_buffer(self._mm)

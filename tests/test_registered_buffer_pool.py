@@ -20,10 +20,13 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import gc
+import mmap
+import sys
 import threading
 import time
 import weakref
 from collections.abc import Iterator
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -136,6 +139,38 @@ def test_pool_slot_stride_and_thp_alignment():
             assert mv[0] == 0x77 and mv[-1] == 0x88
     finally:
         assert pool_thp.close() is True
+
+
+@pytest.mark.skipif(
+    sys.platform != "linux" or not hasattr(mmap, "MADV_DONTFORK") or not Path("/proc/self/smaps").exists(),
+    reason="requires Linux smaps and MADV_DONTFORK",
+)
+def test_isolated_window_retains_private_dontfork_mapping():
+    """An unconfirmed DMA window must stay mapped in the parent only, even after close()."""
+    unregistered: list[int] = []
+    pool = RegisteredBufferPool(2 * 1024 * 1024, unregister_fn=unregistered.append)
+    with pool.acquire() as lease:
+        address, size = lease.ptr, lease.size
+        lease.isolate()
+    assert not pool.close()
+    del lease, pool
+    gc.collect()
+    assert not unregistered
+
+    # Inspect the kernel's mapping flags without forking a multithreaded pytest process.
+    with open("/proc/self/smaps") as smaps:
+        for line in smaps:
+            token = line.split(maxsplit=1)[0]
+            if token.endswith(":"):
+                continue
+            start, sep, end = token.partition("-")
+            if sep and int(start, 16) <= address < int(end, 16):
+                assert address + size <= int(end, 16)
+                assert line.split()[1] == "rw-p"
+                flags = next(row for row in smaps if row.startswith("VmFlags:"))
+                assert "dc" in flags.split()  # VM_DONTCOPY
+                return
+    pytest.fail("isolated window was unmapped")
 
 
 def test_pool_close_pins_arena_and_bound_engine_on_active_lease_or_unregister_error(caplog):
