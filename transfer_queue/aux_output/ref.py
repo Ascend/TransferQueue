@@ -113,6 +113,12 @@ class AuxRef:
             flush()
         return cls(seq_len=seq_len, segs=tuple(segs))
 
+    def remap_dirs(self, dir_map: Mapping[str, str]) -> "AuxRef":
+        return AuxRef(
+            seq_len=self.seq_len,
+            segs=tuple((dir_map[seg[0]], *seg[1:]) for seg in self.segs),
+        )
+
     def to_meta(self) -> dict[str, Any]:
         return {"seq_len": self.seq_len, "segs": [list(seg) for seg in self.segs]}
 

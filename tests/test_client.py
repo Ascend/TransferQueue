@@ -1335,7 +1335,8 @@ async def test_async_get_data_passes_data_parser_only_when_set():
         await client.async_get_data(metadata, parser_args=[1])
 
 
-def test_aux_output_kv_put_get_and_clear(monkeypatch):
+def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
+    import json
     import sys
     import types
 
@@ -1374,6 +1375,9 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
         def __init__(self, initial):
             self.closed, self.objects = False, dict(initial)
 
+        def put_batch(self, keys, values):
+            self.objects.update(zip(keys, map(bytes, values), strict=True))
+
         def close(self):
             self.closed = True
 
@@ -1399,6 +1403,7 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
     fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
     fake_mod.create_aux_object_store = lambda name, extra: stores.append(FakeAuxStore(active_initial)) or stores[-1]
     fake_mod.read_aux_fields_batch = fake_read_batch
+    fake_mod._get_batch = lambda store, keys, deadline, timeout_s: {k: store.objects[k] for k in keys}
     for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
@@ -1410,7 +1415,7 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
         tq.init(
             {
                 "backend": {"storage_backend": "SimpleStorage", "SimpleStorage": {"num_data_storage_units": 1}},
-                "aux_object_store": {"object_store": "fake.Store"},
+                "aux_object_store": {"object_store": "fake.Store", "restore_key_prefix": "verl-ns1/ns1%3Ackpt%3A"},
             }
         )
         try:
@@ -1484,11 +1489,40 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
                 assert "routed_experts" in client.kv_retrieve_meta(["a", "b"], "train").field_names
                 exists.assert_not_called()
 
+            no_storage_ckpt = tmp_path / "no_storage"
+            with patch.object(client, "save_storage_checkpoint", side_effect=NotImplementedError):
+                tq.save_checkpoint(no_storage_ckpt)
+            meta = json.loads((no_storage_ckpt / "metadata.json").read_text())
+            assert meta["storage_saved"] is False and meta["aux_saved"] is True
+
+            # Save checkpoint (deduplicates shared h0 across dual-slot "a" and single-slot "b"),
+            # then restore into a fresh empty store under a new restore_key_prefix.
+            ckpt_dir = tmp_path / "tq_ckpt"
+            tq.save_checkpoint(ckpt_dir)
+            assert len(json.loads((ckpt_dir / "aux_manifest.json").read_text())["objects"]) == 4
+
+            tq.kv_clear(keys=["a", "b"], partition_id="train")
+            client._aux.close()
+            active_initial = {}
+            client._aux = AuxClientState.from_config(
+                {"object_store": "fake.Store", "restore_key_prefix": "verl-ns2/ns2%3Ackpt%3A"}, client.client_id
+            )
+            tq.load_checkpoint(ckpt_dir)
+            assert len(stores[-1].objects) == 4 and all(
+                k.startswith("verl-ns2/ns2%3Ackpt%3A") for k in stores[-1].objects
+            )
+            restored = tq.kv_batch_get(
+                keys=["a", "b"], partition_id="train", select_fields=["routed_experts", "teacher_ids"]
+            )
+            assert torch.equal(restored["routed_experts"].unbind()[0][:6], expected_a)
+            assert torch.equal(restored["teacher_ids"].unbind()[0][2:6], expected_t_a)
+            assert torch.equal(restored["teacher_ids"].unbind()[1], inline_t_b)
+
             tq.kv_clear(keys=["a"], partition_id="train", fields=["routed_experts", "teacher_ids", "teacher_logprobs"])
             assert tq.kv_exists(["a"], "train") == {"a": ["input_ids", "score"]}
         finally:
             tq.close()
-        assert len(stores) == 1 and stores[0].closed
+        assert len(stores) == 2 and all(s.closed for s in stores)
     finally:
         if started_ray:
             ray.shutdown()

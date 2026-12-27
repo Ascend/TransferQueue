@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .checkpoint import load_aux_checkpoint, save_aux_checkpoint
 from .client_ops import (
     AuxClientState,
     expand_clear_fields,
@@ -34,11 +35,13 @@ __all__ = [
     "AuxRef",
     "expand_clear_fields",
     "get_with_aux",
+    "load_aux_checkpoint",
     "map_exists_fields",
     "needs_aux_get",
     "normalize_aux_store_config",
     "normalize_kv_meta",
     "prepare_aux_put",
     "put_with_aux",
+    "save_aux_checkpoint",
     "strip_virtual_fields",
 ]

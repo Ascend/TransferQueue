@@ -53,10 +53,12 @@ def normalize_aux_store_config(cfg: Any) -> dict[str, Any] | None:
     extra_config = cfg.get("extra_config") or {}
     if not isinstance(extra_config, Mapping):
         raise ValueError("aux_object_store.extra_config must be a mapping")
+    restore_prefix = cfg.get("restore_key_prefix") or "aux-ckpt/@ckpt:"
     enabled_slots = tuple(spec.slot for spec in AUX_SPECS if bool(cfg.get(spec.config_key, True)))
     return {
         "object_store": cfg["object_store"],
         "extra_config": dict(extra_config),
+        "restore_key_prefix": str(restore_prefix),
         "enabled_slots": enabled_slots,
     }
 
