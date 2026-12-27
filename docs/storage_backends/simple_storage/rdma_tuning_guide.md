@@ -74,6 +74,11 @@ backend:
 - **`devices` -> `UCX_NET_DEVICES`**: Configured or affinity-selected IB/RoCE HCAs automatically resolve their first `ACTIVE` + `LINKUP` port (`<hca>:<port>`) while preserving non-IB netdevs (`lo`, `eth0`, `all`) and explicit `:port` overrides; the env var is scoped around `nixl_agent()` creation and restored afterward.
 - **Multi-rail RoCE (`UCX_IB_ROCE_REACHABILITY_MODE`)**: When IB/RoCE HCAs are active and `UCX_IB_ROCE_REACHABILITY_MODE` is unset, TQ temporarily scopes it to `all` during `nixl_agent()` creation so multi-NIC policy-routed RoCE fabrics work out of the box (explicit user overrides such as `route` or `local_subnet` are always preserved).
 
+### 1.4 Host OS Prerequisites
+
+- **Locked memory limit (`RLIMIT_MEMLOCK`)**: Configure `ulimit -l unlimited` (or grant container `IPC_LOCK`) so RDMA memory registration succeeds for client (`512 MiB`/client) and StorageUnit (`32 MiB`/SU) staging pools.
+- **Transparent Huge Pages (`/sys/kernel/mm/transparent_hugepage/enabled = madvise`, avoid `never`)**: Both `RegisteredBufferPool` (`>= 2 MiB` arenas, reducing NIC MTT entries) and Direct-GET's large CPU tensor allocations issue explicit `MADV_HUGEPAGE` hints. Leaving the kernel on `never` silently ignores these hints—single-GET data-ready latency is only modestly affected (~5%), but freeing multi-tens-of-GiB CPU batches falls back to millions of 4 KiB page teardowns, adding seconds of kernel CPU time and NUMA fragmentation jitter. Prefer `madvise` over `always` so huge pages apply only to buffers that opt in.
+
 ---
 
 ## 2. Empirical Tuning Conclusions (2-Node 8×400G RoCE)
@@ -177,7 +182,7 @@ Cases that switched from RDMA to Inline under the actual threshold change (4 ind
 
 - **`_TENSOR_LIST_SLAB_BYTES` (`16 MiB`)**: Comparing `8 MiB` vs `16 MiB` showed identical throughput (`Complex Medium`: `12.64 vs 12.65 Gb/s`; `Complex Large`: `18.92 vs 18.56 Gb/s`). Keeping `16 MiB` bounds memory retained in `StorageUnitData` on `PUT` under partial row eviction without hurting throughput.
 
-MooncakeTE automatically writes eligible GET fields into their final CPU storage when the request has no `data_parser`. The client uses contiguous or strided copies where possible and scatters shuffled or variable-length rows into preallocated views. See [the codec guide](payload_codec.md) for eligibility and fallback rules.
+MooncakeTE and NIXL automatically write eligible GET fields into their final CPU storage when the request has no `data_parser`. The client uses contiguous or strided copies where possible and scatters shuffled or variable-length rows into preallocated views. See [the codec guide](payload_codec.md) for eligibility and fallback rules.
 
 ---
 
