@@ -1343,45 +1343,61 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
 
     import transfer_queue as tq
     from transfer_queue import AuxRef
-    from transfer_queue.aux_output import AUX_SLOT
+    from transfer_queue.aux_output import AUX_SLOT, AUX_TEACHER_SLOT, AuxClientState
     from transfer_queue.utils import serial_utils
 
-    d1, d2 = "verl-ns1/ns1%3A1/", "verl-ns1/ns1%3A2/"
-    h0, h1 = "11" * 32, "22" * 32
-    spans = [(d1 + h0, 0, 4), (d1 + "tail-a", 4, 6), (d2 + h1, 6, 9)]
-    ref_roundtrip = AuxRef.from_spans(spans, seq_len=10)
-    assert len(ref_roundtrip.segs) == 2
-    assert AuxRef.from_meta(serial_utils.decode(serial_utils.encode(ref_roundtrip.to_meta()))).to_spans() == spans
+    d1, d2, dt = "verl-ns1/ns1%3A1/", "verl-ns1/ns1%3A2/", "verl-opd-default-ns1/ns1%3A1/"
+    h0, h1, ht = "11" * 32, "22" * 32, "33" * 32
+    for spans, seq_len in (
+        ([(d1 + h0, 0, 4), (d1 + "tail-a", 4, 6), (d2 + h1, 6, 9)], 10),
+        ([(dt + ht, 99, 128), (dt + "tail-t1", 128, 149)], 150),
+    ):
+        ref = AuxRef.from_spans(spans, seq_len=seq_len)
+        assert AuxRef.from_meta(serial_utils.decode(serial_utils.encode(ref.to_meta()))).to_spans() == spans
     with pytest.raises(ValueError):
         AuxRef.from_spans([(d1 + h0, 0, 4), (d1 + h1, 5, 8)], seq_len=9)
 
+    r3_h0 = torch.arange(24, dtype=torch.uint8).reshape(4, 2, 3).to(torch.uint16)
+    r3_tail = (torch.arange(12, dtype=torch.uint8) + 50).reshape(2, 2, 3).to(torch.uint16)
+    t_ht_ids = torch.arange(10, 18, dtype=torch.int32).reshape(4, 2)
+    t_tail_ids = torch.arange(50, 54, dtype=torch.int32).reshape(2, 2)
     payloads = {
-        d1 + h0: torch.arange(4 * 2 * 3, dtype=torch.uint8).reshape(4, 2, 3).to(torch.uint16),
-        d1 + "tail-a": (torch.arange(2 * 2 * 3, dtype=torch.uint8) + 50).reshape(2, 2, 3).to(torch.uint16),
-        d1 + h1: (torch.arange(3 * 2 * 3, dtype=torch.uint8) + 100).reshape(3, 2, 3).to(torch.uint16),
+        d1 + h0: (0, {"routed_experts": r3_h0}),
+        d1 + "tail-a": (4, {"routed_experts": r3_tail}),
+        dt + ht: (0, {"topk_token_ids": t_ht_ids, "topk_logprobs": -t_ht_ids.float() * 0.1}),
+        dt + "tail-t": (4, {"topk_token_ids": t_tail_ids, "topk_logprobs": -t_tail_ids.float() * 0.1}),
     }
-    stores = []
+    stores, read_calls = [], []
+    active_initial = {k: k.encode() for k in payloads}
 
     class FakeAuxStore:
-        closed = False
+        def __init__(self, initial):
+            self.closed, self.objects = False, dict(initial)
 
         def close(self):
             self.closed = True
 
     def fake_read_batch(store, spans_list, fields, *, out=None):
-        assert fields == ["routed_experts"]
+        field_tuple = tuple(fields)
+        read_calls.append((field_tuple, out is not None))
         results = []
         for idx, seq_spans in enumerate(spans_list):
-            combined = torch.cat([payloads[k][: hi - lo] for k, lo, hi in seq_spans], dim=0)
-            if out is not None and out[idx] is not None:
-                buf = out[idx]["routed_experts"]
-                buf.copy_(combined)
-                combined = buf
-            results.append(({"routed_experts": combined}, None, None))
+            row_fields = {}
+            for fname in field_tuple:
+                chunks = []
+                for k, lo, hi in seq_spans:
+                    start, blk = payloads[store.objects[k].decode()]
+                    chunks.append(blk[fname][lo - start : hi - start])
+                combined = torch.cat(chunks)
+                if out is not None and out[idx] is not None and fname in out[idx]:
+                    out[idx][fname].copy_(combined)
+                    combined = out[idx][fname]
+                row_fields[fname] = combined
+            results.append((row_fields, None, None))
         return results
 
     fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
-    fake_mod.create_aux_object_store = lambda name, extra_config: stores.append(FakeAuxStore()) or stores[-1]
+    fake_mod.create_aux_object_store = lambda name, extra: stores.append(FakeAuxStore(active_initial)) or stores[-1]
     fake_mod.read_aux_fields_batch = fake_read_batch
     for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
@@ -1399,47 +1415,76 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch):
         )
         try:
             ref_a = AuxRef.from_spans([(d1 + h0, 0, 4), (d1 + "tail-a", 4, 6)], seq_len=7)
-            ref_b = AuxRef.from_spans([(d1 + h1, 0, 3)], seq_len=4)
-            batch_td = TensorDict(
-                {
-                    "input_ids": torch.nested.as_nested_tensor(
-                        [torch.arange(7, dtype=torch.int64), torch.arange(4, dtype=torch.int64)], layout=torch.jagged
-                    ),
-                    AUX_SLOT: NonTensorStack(ref_a, ref_b),
-                },
-                batch_size=[2],
+            ref_b = AuxRef.from_spans([(d1 + h0, 0, 4)], seq_len=4)  # shares full block h0 with ref_a
+            tref_a = AuxRef.from_spans([(dt + ht, 2, 4), (dt + "tail-t", 4, 6)], seq_len=7)
+            tref_b = AuxRef.from_spans([(dt + ht, 1, 3)], seq_len=4)
+            ids = torch.nested.as_nested_tensor(
+                [torch.arange(7, dtype=torch.int64), torch.arange(4, dtype=torch.int64)], layout=torch.jagged
             )
-            put_meta = tq.kv_batch_put(keys=["a", "b"], partition_id="train", fields=batch_td)
-            assert sorted(put_meta.fields) == ["input_ids", "routed_experts"]
+            put_meta = tq.kv_batch_put(
+                keys=["a", "b"],
+                partition_id="train",
+                fields=TensorDict(
+                    {
+                        "input_ids": ids,
+                        AUX_SLOT: NonTensorStack(ref_a, ref_b),
+                        AUX_TEACHER_SLOT: NonTensorStack(tref_a, tref_b),
+                    },
+                    batch_size=[2],
+                ),
+            )
+            assert sorted(put_meta.fields) == ["input_ids", "routed_experts", "teacher_ids", "teacher_logprobs"]
             assert list(tq.kv_batch_get(keys=["a", "b"], partition_id="train", select_fields=["input_ids"]).keys()) == [
                 "input_ids"
             ]
             assert not stores  # lazy: neither PUT nor non-aux GET opens external store
 
-            # First GET discovers schema; mixed GET exercises cached uint16 out= preallocation + inline padding.
-            routes = tq.kv_batch_get_by_meta(put_meta)["routed_experts"]
-            expected_a = torch.cat([payloads[d1 + h0], payloads[d1 + "tail-a"]], dim=0).to(torch.int16)
-            row_a, row_b = routes.unbind()
-            assert routes.dtype == torch.int16 and routes.offsets().tolist() == [0, 7, 11]
-            assert torch.equal(row_a[:6], expected_a) and not row_a[6].any()
-            assert torch.equal(row_b[:3], payloads[d1 + h1].to(torch.int16)) and not row_b[3].any()
+            got = tq.kv_batch_get_by_meta(put_meta)
+            assert sum(1 for f, _ in read_calls if "topk_token_ids" in f or "topk_logprobs" in f) == 1
+            expected_a = torch.cat([r3_h0, r3_tail]).to(torch.int16)
+            expected_t_a = torch.cat([t_ht_ids[2:4], t_tail_ids])
+            row_a, row_b = got["routed_experts"].unbind()
+            t_ids_a, t_ids_b = got["teacher_ids"].unbind()
+            assert got["routed_experts"].dtype == torch.int16 and got["routed_experts"].offsets().tolist() == [0, 7, 11]
+            assert (
+                torch.equal(row_a[:6], expected_a) and not row_a[6].any() and torch.equal(row_b, r3_h0.to(torch.int16))
+            )
+            assert not t_ids_a[:2].any() and not t_ids_a[6:].any() and torch.equal(t_ids_a[2:6], expected_t_a)
+            assert not t_ids_b[:1].any() and not t_ids_b[3:].any() and torch.equal(t_ids_b[1:3], t_ht_ids[1:3])
+            torch.testing.assert_close(got["teacher_logprobs"].values(), -got["teacher_ids"].values().float() * 0.1)
 
-            pad_route = torch.full((3, 2, 3), 7, dtype=torch.int16)
+            # Replace "b" teacher slot with inline tensors: single-row GET tests R3+inline coexistence (0 OPD RPCs),
+            # and paired ("a", "b") GET tests mixed external+inline batching alongside cached out= R3 reads.
+            tq.kv_clear(keys=["b"], partition_id="train", fields=["teacher_ids", "teacher_logprobs"])
+            inline_t_b = torch.full((4, 2), 9, dtype=torch.int32)
             tq.kv_put(
-                key="pad",
+                key="b",
                 partition_id="train",
-                fields={"input_ids": torch.zeros(3, dtype=torch.int64), "routed_experts": pad_route},
+                fields={"teacher_ids": inline_t_b, "teacher_logprobs": torch.zeros((4, 2), dtype=torch.float32)},
             )
+            read_calls.clear()
+            assert torch.equal(tq.kv_batch_get(keys=["b"], partition_id="train")["teacher_ids"].unbind()[0], inline_t_b)
+            assert read_calls == [(("routed_experts",), True)]
             wb_meta = tq.kv_batch_put(
-                keys=["a", "pad"], partition_id="train", fields=TensorDict({"score": torch.ones(2)}, batch_size=[2])
+                keys=["a", "b"], partition_id="train", fields=TensorDict({"score": torch.ones(2)}, batch_size=[2])
             )
-            assert "routed_experts" in wb_meta.fields
-            m0, m1 = tq.kv_batch_get_by_meta(wb_meta, select_fields=["routed_experts"])["routed_experts"].unbind()
-            assert torch.equal(m0[:6], expected_a) and torch.equal(m1, pad_route)
+            mixed = tq.kv_batch_get_by_meta(wb_meta, select_fields=["routed_experts", "teacher_ids"])
+            assert torch.equal(mixed["teacher_ids"].unbind()[0][2:6], expected_t_a)
+            assert torch.equal(mixed["teacher_ids"].unbind()[1], inline_t_b)
 
-            with pytest.raises(ValueError):
-                tq.kv_clear(keys=[], partition_id="train")
-            tq.kv_clear(keys=["a"], partition_id="train", fields=["routed_experts"])
+            # An R3-only client should skip mixed-batch detection for the disabled teacher slot.
+            client = tq.get_client()
+            r3_only = AuxClientState.from_config(
+                {"object_store": "fake.Store", "teacher_topk": False}, client.client_id
+            )
+            with (
+                patch.object(client, "_aux", r3_only),
+                patch.object(client, "async_kv_exists", wraps=client.async_kv_exists) as exists,
+            ):
+                assert "routed_experts" in client.kv_retrieve_meta(["a", "b"], "train").field_names
+                exists.assert_not_called()
+
+            tq.kv_clear(keys=["a"], partition_id="train", fields=["routed_experts", "teacher_ids", "teacher_logprobs"])
             assert tq.kv_exists(["a"], "train") == {"a": ["input_ids", "score"]}
         finally:
             tq.close()

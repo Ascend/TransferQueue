@@ -24,11 +24,12 @@ from .client_ops import (
     put_with_aux,
     strip_virtual_fields,
 )
-from .ref import AUX_FIELD, AUX_SLOT, AuxRef
+from .ref import AUX_FIELD, AUX_SLOT, AUX_TEACHER_SLOT, AuxRef
 
 __all__ = [
     "AUX_FIELD",
     "AUX_SLOT",
+    "AUX_TEACHER_SLOT",
     "AuxClientState",
     "AuxRef",
     "expand_clear_fields",

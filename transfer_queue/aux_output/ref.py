@@ -16,10 +16,41 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
+import torch
+
+
+@dataclass(frozen=True, slots=True)
+class AuxSlotSpec:
+    slot: str
+    config_key: str
+    fields: tuple[str, ...]
+    vllm_fields: tuple[str, ...]
+    target_dtypes: tuple[torch.dtype, ...]
+    mixed_meta_key: str
+
+
 AUX_SLOT = "__aux__"
+AUX_TEACHER_SLOT = "__aux_teacher__"
 AUX_FIELD = "routed_experts"
-# Underscore-prefixed local-only key so BatchMeta.select_fields preserves it and select_samples slices it.
-AUX_MIXED_META = "_aux_mixed"
+AUX_SPECS: tuple[AuxSlotSpec, ...] = (
+    AuxSlotSpec(
+        slot=AUX_SLOT,
+        config_key="routed_experts",
+        fields=(AUX_FIELD,),
+        vllm_fields=("routed_experts",),
+        target_dtypes=(torch.int16,),
+        mixed_meta_key="_aux_mixed",
+    ),
+    AuxSlotSpec(
+        slot=AUX_TEACHER_SLOT,
+        config_key="teacher_topk",
+        fields=("teacher_ids", "teacher_logprobs"),
+        vllm_fields=("topk_token_ids", "topk_logprobs"),
+        target_dtypes=(torch.int32, torch.float32),
+        mixed_meta_key="_aux_teacher_mixed",
+    ),
+)
+AUX_SLOTS: frozenset[str] = frozenset(spec.slot for spec in AUX_SPECS)
 AUX_VIRTUAL_FIELD_SCHEMA: dict[str, Any] = {
     "dtype": None,
     "shape": None,
@@ -33,16 +64,19 @@ AuxSeg = tuple[str, int, int, int, int, bytes, str | None, int]
 
 @dataclass(frozen=True, slots=True)
 class AuxRef:
-    """Compact object-store reference for a sample's routed-experts spans."""
+    """Compact object-store reference for a sample's auxiliary-output spans."""
 
     seq_len: int
     segs: tuple[AuxSeg, ...]
 
     @classmethod
     def from_spans(cls, spans: Sequence[tuple[str, int, int]], seq_len: int) -> "AuxRef":
+        if not spans:
+            raise ValueError("AuxRef requires at least one span")
         segs: list[AuxSeg] = []
         directory = ""
-        start = first_end = stride = width = end = 0
+        start = first_end = stride = width = 0
+        end = spans[0][1]
         hashes = bytearray()
 
         def flush(tail: str | None = None) -> None:
@@ -53,7 +87,7 @@ class AuxRef:
 
         for key, lo, hi in spans:
             prefix, sep, name = key.rpartition("/")
-            if not prefix or not sep or not name or lo != end or not (lo < hi <= seq_len):
+            if not prefix or not sep or not name or lo != end or not (0 <= lo < hi <= seq_len):
                 raise ValueError(f"Invalid aux span {(key, lo, hi)!r} after {end}")
             path = prefix + "/"
             tail = name.startswith("tail-")
@@ -77,8 +111,6 @@ class AuxRef:
 
         if directory:
             flush()
-        if not segs:
-            raise ValueError("Expected at least one routed-experts span")
         return cls(seq_len=seq_len, segs=tuple(segs))
 
     def to_meta(self) -> dict[str, Any]:

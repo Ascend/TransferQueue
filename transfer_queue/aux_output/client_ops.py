@@ -22,14 +22,14 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import torch
 from omegaconf import DictConfig, OmegaConf
-from tensordict import NonTensorStack, TensorDict
+from tensordict import NonTensorData, NonTensorStack, TensorDict
 
 from transfer_queue.aux_output.ref import (
-    AUX_FIELD,
-    AUX_MIXED_META,
-    AUX_SLOT,
+    AUX_SLOTS,
+    AUX_SPECS,
     AUX_VIRTUAL_FIELD_SCHEMA,
     AuxRef,
+    AuxSlotSpec,
 )
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.common import TQ_NUM_THREADS, limit_pytorch_auto_parallel_threads
@@ -39,6 +39,8 @@ if TYPE_CHECKING:
     from transfer_queue.client import AsyncTransferQueueClient
 
 logger = get_logger(__name__)
+
+_SLOT_TO_FIELDS: dict[str, tuple[str, ...]] = {spec.slot: spec.fields for spec in AUX_SPECS}
 
 
 def normalize_aux_store_config(cfg: Any) -> dict[str, Any] | None:
@@ -51,19 +53,25 @@ def normalize_aux_store_config(cfg: Any) -> dict[str, Any] | None:
     extra_config = cfg.get("extra_config") or {}
     if not isinstance(extra_config, Mapping):
         raise ValueError("aux_object_store.extra_config must be a mapping")
-    return {"object_store": cfg["object_store"], "extra_config": dict(extra_config)}
+    enabled_slots = tuple(spec.slot for spec in AUX_SPECS if bool(cfg.get(spec.config_key, True)))
+    return {
+        "object_store": cfg["object_store"],
+        "extra_config": dict(extra_config),
+        "enabled_slots": enabled_slots,
+    }
 
 
 class AuxClientState:
-    """Client-local lazy object-store connection, reader pool, and cached route schema."""
+    """Client-local lazy object-store connection, reader pool, and cached slot schemas."""
 
     def __init__(self, config: dict[str, Any], client_id: str) -> None:
         self.config = config
         self.client_id = client_id
+        self.enabled_slots: frozenset[str] = frozenset(config["enabled_slots"])
         self._store: Any = None
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
-        self.route_spec: tuple[tuple[int, ...], torch.dtype] | None = None
+        self.slot_specs: dict[str, dict[str, tuple[tuple[int, ...], torch.dtype]]] = {}
 
     @classmethod
     def from_config(cls, cfg: Any, client_id: str) -> AuxClientState | None:
@@ -98,34 +106,36 @@ class AuxClientState:
                 logger.warning(f"[{self.client_id}]: Error closing aux object store: {e}")
             finally:
                 self._store = None
-        self.route_spec = None
+        self.slot_specs.clear()
 
 
 def _extract_aux_refs(column: Any) -> list[AuxRef]:
     items = column.tolist() if isinstance(column, NonTensorStack) else column
-    return [getattr(item, "data", item) for item in items]
+    return [item.data if isinstance(item, NonTensorData) else item for item in items]
 
 
 def prepare_aux_put(data: TensorDict) -> bool:
-    if AUX_SLOT not in data.keys():
-        return False
-    if AUX_FIELD in data.keys():
-        raise ValueError(f"Cannot provide both {AUX_SLOT!r} and {AUX_FIELD!r} in the same put.")
-    return True
+    keys = set(data.keys())
+    for spec in AUX_SPECS:
+        if spec.slot in keys and (overlap := [f for f in spec.fields if f in keys]):
+            raise ValueError(f"Cannot provide both {spec.slot!r} and {overlap[0]!r} in the same put.")
+    return bool(keys & AUX_SLOTS)
 
 
 def strip_virtual_fields(metadata: BatchMeta) -> BatchMeta:
-    physical_fields = [f for f in metadata.field_names if f != AUX_SLOT]
+    physical_fields = [f for f in metadata.field_names if f not in AUX_SLOTS]
     return metadata.select_fields(physical_fields) if len(physical_fields) != len(metadata.field_names) else metadata
 
 
 def expand_clear_fields(fields: list[str]) -> list[str]:
-    return list(dict.fromkeys([*fields, AUX_SLOT])) if AUX_FIELD in fields and AUX_SLOT not in fields else list(fields)
+    extra = [s.slot for s in AUX_SPECS if set(s.fields).issubset(fields) and s.slot not in fields]
+    return list(dict.fromkeys([*fields, *extra])) if extra else list(fields)
 
 
 def map_exists_fields(ready: dict[str, list[str]]) -> dict[str, list[str]]:
     return {
-        key: sorted({AUX_FIELD if field == AUX_SLOT else field for field in fields}) for key, fields in ready.items()
+        key: sorted({out_f for field in fields for out_f in _SLOT_TO_FIELDS.get(field, (field,))})
+        for key, fields in ready.items()
     }
 
 
@@ -137,16 +147,22 @@ async def put_with_aux(
     partition_id: str | None = None,
     data_parser: Callable[[Any, Any], Any] | None = None,
 ) -> BatchMeta:
-    if any(AUX_FIELD in links for links in metadata._links):
+    present_specs = [spec for spec in AUX_SPECS if spec.slot in data.keys()]
+    linked = sorted({f for spec in present_specs for f in spec.fields if any(f in links for links in metadata._links)})
+    if linked:
         raise ValueError(
-            f"fields {[AUX_FIELD]} are linked by kv_link on some samples; leave them out of the put, "
+            f"fields {linked} are linked by kv_link on some samples; leave them out of the put, "
             "or kv_clear those fields first to store private values"
         )
-    refs = _extract_aux_refs(data[AUX_SLOT])
-    aux_backend_meta = {
-        gidx: {AUX_SLOT: ref.to_meta()} for gidx, ref in zip(metadata.global_indexes, refs, strict=True)
-    }
-    regular_fields = [k for k in data.keys() if k != AUX_SLOT]
+
+    aux_backend_meta: dict[int, dict[str, Any]] = {gidx: {} for gidx in metadata.global_indexes}
+    virtual_schema: dict[str, dict[str, Any]] = {}
+    for spec in present_specs:
+        virtual_schema[spec.slot] = dict(AUX_VIRTUAL_FIELD_SCHEMA)
+        for gidx, ref in zip(metadata.global_indexes, _extract_aux_refs(data[spec.slot]), strict=True):
+            aux_backend_meta[gidx][spec.slot] = ref.to_meta()
+
+    regular_fields = [k for k in data.keys() if k not in AUX_SLOTS]
     regular_data = data.select(*regular_fields) if regular_fields else None
 
     with limit_pytorch_auto_parallel_threads(target_num_threads=TQ_NUM_THREADS, info=f"[{client.client_id}] async_put"):
@@ -156,24 +172,25 @@ async def put_with_aux(
     await client.storage_manager.notify_data_update(
         metadata.partition_ids[0],
         metadata.global_indexes,
-        {AUX_SLOT: dict(AUX_VIRTUAL_FIELD_SCHEMA)},
+        virtual_schema,
         custom_backend_meta=aux_backend_meta,
         ready=True,
     )
-
     for i, gidx in enumerate(metadata.global_indexes):
-        metadata._custom_backend_meta[i][AUX_SLOT] = aux_backend_meta[gidx][AUX_SLOT]
+        metadata._custom_backend_meta[i].update(aux_backend_meta[gidx])
 
     await client.async_set_custom_meta(metadata, _validate_tags=False)
-
     logger.debug(
         f"[{client.client_id}]: partition {partition_id} put {metadata.size} samples with aux refs successfully."
     )
 
-    metadata.field_schema.pop(AUX_SLOT, None)
+    for spec in present_specs:
+        metadata.field_schema.pop(spec.slot, None)
     if regular_data is not None:
         metadata = metadata.add_fields(regular_data)
-    return metadata.apply_field_schema({AUX_FIELD: dict(AUX_VIRTUAL_FIELD_SCHEMA)}, set_all_ready=True)
+    return metadata.apply_field_schema(
+        {f: dict(AUX_VIRTUAL_FIELD_SCHEMA) for spec in present_specs for f in spec.fields}, set_all_ready=True
+    )
 
 
 async def normalize_kv_meta(
@@ -186,54 +203,78 @@ async def normalize_kv_meta(
 ) -> BatchMeta:
     if metadata.size == 0:
         return metadata
-    if AUX_SLOT in metadata.field_schema:
-        metadata.field_schema[AUX_FIELD] = metadata.field_schema.pop(AUX_SLOT)
+
+    enabled_slots = client._aux.enabled_slots if client._aux is not None else AUX_SLOTS
+    had_no_physical_fields = len(metadata.field_schema) == 0
+    schema_updated = False
+    candidate_specs: list[AuxSlotSpec] = []
+    for spec in AUX_SPECS:
+        if spec.slot in metadata.field_schema:
+            metadata.field_schema.pop(spec.slot)
+            for f in spec.fields:
+                metadata.field_schema[f] = dict(AUX_VIRTUAL_FIELD_SCHEMA)
+            schema_updated = True
+            continue
+        check_mixed = write_fields is None or (
+            spec.slot not in write_fields and all(f not in write_fields for f in spec.fields)
+        )
+        if (
+            spec.slot in enabled_slots
+            and check_mixed
+            and not any(f in metadata.field_schema for f in spec.fields)
+            and len(set(metadata.global_indexes)) > 1
+        ):
+            candidate_specs.append(spec)
+
+    if schema_updated:
         metadata._field_names = sorted(metadata.field_schema.keys())
-        return metadata
-    check_mixed = write_fields is None or (AUX_SLOT not in write_fields and AUX_FIELD not in write_fields)
-    if AUX_FIELD in metadata.field_schema or not check_mixed or len(set(metadata.global_indexes)) <= 1:
+    if not candidate_specs:
         return metadata
 
-    unique_keys = list(dict.fromkeys(keys))
-    ready_by_key = await client.async_kv_exists(unique_keys, partition_id, _raw=True)
+    ready_by_key = await client.async_kv_exists(list(dict.fromkeys(keys)), partition_id, _raw=True)
     existing_keys = keys if metadata.size == len(keys) else [k for k in keys if k in ready_by_key]
     if len(existing_keys) != metadata.size:
         return metadata
 
-    sources: list[str] = []
-    has_ext_any = False
-    has_inline_any = False
-    for key in existing_keys:
-        ready = set(ready_by_key.get(key, ()))
-        has_ext = AUX_SLOT in ready
-        has_inline = AUX_FIELD in ready
-        if has_ext == has_inline:
-            return metadata
-        if has_ext:
-            has_ext_any = True
-            sources.append("aux")
-        else:
-            has_inline_any = True
-            sources.append("inline")
+    mixed_matched = False
+    for spec in candidate_specs:
+        sources: list[str] = []
+        for key in existing_keys:
+            ready = set(ready_by_key.get(key, ()))
+            has_ext = spec.slot in ready
+            inline_cnt = sum(f in ready for f in spec.fields)
+            if (has_ext and inline_cnt > 0) or (not has_ext and inline_cnt != len(spec.fields)):
+                sources = []
+                break
+            sources.append("aux" if has_ext else "inline")
 
-    if not (has_ext_any and has_inline_any):
-        return metadata
+        if not sources or len(set(sources)) < 2:
+            continue
+        for i, (key, source) in enumerate(zip(existing_keys, sources, strict=True)):
+            metadata._custom_backend_meta[i][spec.mixed_meta_key] = {"key": key, "source": source}
+        for f in spec.fields:
+            metadata.field_schema[f] = dict(AUX_VIRTUAL_FIELD_SCHEMA)
+        mixed_matched = True
 
-    had_no_physical_fields = len(metadata.field_schema) == 0
-    for i, (key, source) in enumerate(zip(existing_keys, sources, strict=True)):
-        metadata._custom_backend_meta[i][AUX_MIXED_META] = {"key": key, "source": source}
-    metadata.field_schema[AUX_FIELD] = dict(AUX_VIRTUAL_FIELD_SCHEMA)
-    metadata._field_names = sorted(metadata.field_schema.keys())
-    if had_no_physical_fields and metadata.size == len(keys):
-        metadata.production_status[:] = 1
-        metadata._is_ready = True
+    if mixed_matched:
+        metadata._field_names = sorted(metadata.field_schema.keys())
+        if had_no_physical_fields and metadata.size == len(keys):
+            metadata.production_status[:] = 1
+            metadata._is_ready = True
     return metadata
 
 
+def _active_specs(metadata: BatchMeta) -> list[AuxSlotSpec]:
+    return [
+        spec
+        for spec in AUX_SPECS
+        if any(f in metadata.field_schema for f in spec.fields)
+        and any(spec.slot in m or spec.mixed_meta_key in m for m in metadata._custom_backend_meta)
+    ]
+
+
 def needs_aux_get(metadata: BatchMeta) -> bool:
-    return AUX_FIELD in metadata.field_schema and any(
-        AUX_SLOT in m or AUX_MIXED_META in m for m in metadata._custom_backend_meta
-    )
+    return bool(_active_specs(metadata))
 
 
 async def _get_regular_data(
@@ -247,87 +288,117 @@ async def _get_regular_data(
     return await client.storage_manager.get_data(metadata, data_parser=data_parser, parser_args=parser_args)
 
 
-def _read_aux_routes_sync(
+def _can_direct_out(src_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
+    return src_dtype == target_dtype or (src_dtype == torch.uint16 and target_dtype == torch.int16)
+
+
+def _read_slot_sync(
     aux_state: AuxClientState,
+    spec: AuxSlotSpec,
+    selected: list[tuple[str, str, torch.dtype]],
     ext_positions: list[int],
     ext_refs: list[AuxRef],
     inline_positions: list[int],
-    inline_rows: list[torch.Tensor],
+    inline_rows_by_field: dict[str, list[torch.Tensor]],
     batch_size: int,
-) -> torch.Tensor:
+) -> dict[str, torch.Tensor]:
+    selected_fields = [f for f, _, _ in selected]
+    vllm_fields = [vf for _, vf, _ in selected]
+
     lengths = [0] * batch_size
     for pos, ref in zip(ext_positions, ext_refs, strict=True):
         lengths[pos] = ref.seq_len
-    for pos, tensor in zip(inline_positions, inline_rows, strict=True):
-        lengths[pos] = int(tensor.size(0))
+    if inline_positions:
+        for pos, tensor in zip(inline_positions, inline_rows_by_field[selected_fields[0]], strict=True):
+            lengths[pos] = int(tensor.size(0))
     offsets = torch.tensor([0, *lengths], dtype=torch.int64, device="cpu").cumsum(0)
     total_tokens = int(offsets[-1].item())
 
-    if not ext_positions:
-        tail_shape = tuple(inline_rows[0].shape[1:])
-        flat = torch.empty((total_tokens, *tail_shape), dtype=torch.int16, device="cpu")
-        views = flat.split(lengths)
-        for pos, tensor in zip(inline_positions, inline_rows, strict=True):
-            views[pos].copy_(tensor)
-        return torch.nested.nested_tensor_from_jagged(flat, offsets=offsets)
+    batch_res = None
+    slot_cache = aux_state.slot_specs.get(spec.slot)
+    can_direct = bool(ext_positions) and (
+        slot_cache is not None
+        and all(vf in slot_cache and _can_direct_out(slot_cache[vf][1], dt) for _, vf, dt in selected)
+    )
+    if ext_positions:
+        from vllm.distributed.aux_output_connector.object_store import read_aux_fields_batch
 
-    from vllm.distributed.aux_output_connector.object_store import read_aux_fields_batch
+        spans_list = [ref.to_spans() for ref in ext_refs]
+        bounds_list = [(ref.segs[0][1], ref.segs[-1][7]) for ref in ext_refs]
+        store = aux_state.get_store()
+        if not can_direct:
+            batch_res = read_aux_fields_batch(store, spans_list, vllm_fields)
+            slot_cache = aux_state.slot_specs.setdefault(spec.slot, {})
+            for vf in vllm_fields:
+                src = batch_res[0][0][vf]
+                slot_cache[vf] = (tuple(src.shape[1:]), src.dtype)
 
-    spans_list = [ref.to_spans() for ref in ext_refs]
-    covered_list = [ref.segs[-1][7] for ref in ext_refs]
-    store = aux_state.get_store()
-    spec = aux_state.route_spec
+    flats: dict[str, torch.Tensor] = {}
+    views_by_f: dict[str, tuple[torch.Tensor, ...]] = {}
+    for f, vf, target_dt in selected:
+        tail_shape = slot_cache[vf][0] if ext_positions else tuple(inline_rows_by_field[f][0].shape[1:])  # type: ignore[index]
+        flats[f] = torch.empty((total_tokens, *tail_shape), dtype=target_dt, device="cpu")
+        views_by_f[f] = flats[f].split(lengths)
 
-    if spec is not None and spec[1] == torch.uint16:
-        tail_shape, _ = spec
-        flat = torch.empty((total_tokens, *tail_shape), dtype=torch.int16, device="cpu")
-        views = flat.split(lengths)
-        out = [
-            {AUX_FIELD: views[pos][:cov].view(torch.uint16)}
-            for pos, cov in zip(ext_positions, covered_list, strict=True)
-        ]
-        # Omit timeout_s to preserve vLLM's default wait semantics.
-        read_aux_fields_batch(store, spans_list, [AUX_FIELD], out=out)
-        for pos, cov in zip(ext_positions, covered_list, strict=True):
-            if cov < lengths[pos]:
-                views[pos][cov:].zero_()
-    else:
-        batch_res = read_aux_fields_batch(store, spans_list, [AUX_FIELD])
-        first_src = batch_res[0][0][AUX_FIELD]
-        tail_shape = tuple(first_src.shape[1:])
-        aux_state.route_spec = (tail_shape, first_src.dtype)
-        flat = torch.empty((total_tokens, *tail_shape), dtype=torch.int16, device="cpu")
-        views = flat.split(lengths)
-        for pos, cov, (fields_dict, _, _) in zip(ext_positions, covered_list, batch_res, strict=True):
-            src = fields_dict[AUX_FIELD]
-            if cov > 0:
-                views[pos][:cov].copy_(src)
-            if cov < lengths[pos]:
-                views[pos][cov:].zero_()
+    if ext_positions:
+        assert slot_cache is not None
+        if can_direct:
+            out = [
+                {
+                    vf: (
+                        views_by_f[f][pos][lo:hi]
+                        if slot_cache[vf][1] == dt
+                        else views_by_f[f][pos][lo:hi].view(slot_cache[vf][1])
+                    )
+                    for f, vf, dt in selected
+                }
+                for pos, (lo, hi) in zip(ext_positions, bounds_list, strict=True)
+            ]
+            # Omit timeout_s to preserve vLLM's default wait semantics.
+            read_aux_fields_batch(store, spans_list, vllm_fields, out=out)
+        else:
+            assert batch_res is not None
+            for pos, (lo, hi), (fields_dict, _, _) in zip(ext_positions, bounds_list, batch_res, strict=True):
+                if hi > lo:
+                    for f, vf, _ in selected:
+                        views_by_f[f][pos][lo:hi].copy_(fields_dict[vf])
+        for pos, (lo, hi) in zip(ext_positions, bounds_list, strict=True):
+            for f in selected_fields:
+                if lo > 0:
+                    views_by_f[f][pos][:lo].zero_()
+                if hi < lengths[pos]:
+                    views_by_f[f][pos][hi:].zero_()
 
-    for pos, tensor in zip(inline_positions, inline_rows, strict=True):
-        views[pos].copy_(tensor)
-    return torch.nested.nested_tensor_from_jagged(flat, offsets=offsets)
+    for f in selected_fields:
+        for pos, tensor in zip(inline_positions, inline_rows_by_field[f], strict=True):
+            views_by_f[f][pos].copy_(tensor)
+    return {f: torch.nested.nested_tensor_from_jagged(flats[f], offsets=offsets) for f in selected_fields}
 
 
-async def _read_aux_routed_experts(client: AsyncTransferQueueClient, metadata: BatchMeta) -> torch.Tensor:
+async def _read_aux_slot(
+    client: AsyncTransferQueueClient,
+    metadata: BatchMeta,
+    spec: AuxSlotSpec,
+) -> dict[str, torch.Tensor]:
     aux_state = client._aux
     assert aux_state is not None
+    selected = [
+        (f, vf, dt)
+        for f, vf, dt in zip(spec.fields, spec.vllm_fields, spec.target_dtypes, strict=True)
+        if f in metadata.field_schema
+    ]
+    selected_fields = [f for f, _, _ in selected]
 
-    has_mixed = any(AUX_MIXED_META in m for m in metadata._custom_backend_meta)
-    if not has_mixed:
+    if not any(spec.mixed_meta_key in m for m in metadata._custom_backend_meta):
         ext_positions = list(range(metadata.size))
-        ext_refs = [AuxRef.from_meta(m[AUX_SLOT]) for m in metadata._custom_backend_meta]
+        ext_refs = [AuxRef.from_meta(m[spec.slot]) for m in metadata._custom_backend_meta]
         inline_positions: list[int] = []
-        inline_rows: list[torch.Tensor] = []
+        inline_rows_by_field: dict[str, list[torch.Tensor]] = {f: [] for f in selected_fields}
     else:
         partition_id = metadata.partition_ids[0]
-        ext_positions = []
-        ext_keys: list[str] = []
-        inline_positions = []
-        inline_keys: list[str] = []
+        ext_positions, ext_keys, inline_positions, inline_keys = [], [], [], []
         for pos, m in enumerate(metadata._custom_backend_meta):
-            info = m[AUX_MIXED_META]
+            info = m[spec.mixed_meta_key]
             if info["source"] == "aux":
                 ext_positions.append(pos)
                 ext_keys.append(info["key"])
@@ -341,29 +412,35 @@ async def _read_aux_routed_experts(client: AsyncTransferQueueClient, metadata: B
             unique_ext = list(dict.fromkeys(ext_keys))
             raw_ext = await client.async_kv_retrieve_meta(unique_ext, partition_id, create=False, _raw=True)
             by_key = {
-                k: AuxRef.from_meta(m[AUX_SLOT]) for k, m in zip(unique_ext, raw_ext._custom_backend_meta, strict=True)
+                k: AuxRef.from_meta(m[spec.slot]) for k, m in zip(unique_ext, raw_ext._custom_backend_meta, strict=True)
             }
             return [by_key[k] for k in ext_keys]
 
-        async def _fetch_inline_rows() -> list[torch.Tensor]:
+        async def _fetch_inline_rows() -> dict[str, list[torch.Tensor]]:
             if not inline_keys:
-                return []
+                return {f: [] for f in selected_fields}
             raw_inline = await client.async_kv_retrieve_meta(inline_keys, partition_id, create=False, _raw=True)
-            inline_td = await _get_regular_data(client, raw_inline.select_fields([AUX_FIELD]))
-            val = inline_td[AUX_FIELD]
-            return list(val.unbind()) if val.is_nested else [val[i] for i in range(val.size(0))]
+            inline_td = await _get_regular_data(client, raw_inline.select_fields(selected_fields))
+            return {
+                f: list(inline_td[f].unbind())
+                if inline_td[f].is_nested
+                else [inline_td[f][i] for i in range(inline_td[f].size(0))]
+                for f in selected_fields
+            }
 
-        ext_refs, inline_rows = await asyncio.gather(_fetch_ext_refs(), _fetch_inline_rows())
+        ext_refs, inline_rows_by_field = await asyncio.gather(_fetch_ext_refs(), _fetch_inline_rows())
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(
         aux_state.get_executor(),
-        _read_aux_routes_sync,
+        _read_slot_sync,
         aux_state,
+        spec,
+        selected,
         ext_positions,
         ext_refs,
         inline_positions,
-        inline_rows,
+        inline_rows_by_field,
         metadata.size,
     )
 
@@ -375,19 +452,24 @@ async def get_with_aux(
     data_parser: Callable[[Any, Any], Any] | None = None,
     parser_args: list | None = None,
 ) -> TensorDict:
-    regular_fields = [name for name in metadata.field_names if name != AUX_FIELD]
+    active_specs = _active_specs(metadata)
+    aux_fields = {f for spec in active_specs for f in spec.fields if f in metadata.field_schema}
+    regular_fields = [name for name in metadata.field_names if name not in aux_fields]
+    slot_coros = [_read_aux_slot(client, metadata, spec) for spec in active_specs]
+
     if regular_fields:
-        results, routes = await asyncio.gather(
+        gathered = await asyncio.gather(
             _get_regular_data(
-                client,
-                metadata.select_fields(regular_fields),
-                data_parser=data_parser,
-                parser_args=parser_args,
+                client, metadata.select_fields(regular_fields), data_parser=data_parser, parser_args=parser_args
             ),
-            _read_aux_routed_experts(client, metadata),
+            *slot_coros,
         )
+        results, slot_dicts = gathered[0], gathered[1:]
     else:
         results = TensorDict({}, batch_size=[metadata.size])
-        routes = await _read_aux_routed_experts(client, metadata)
-    results[AUX_FIELD] = routes
+        slot_dicts = await asyncio.gather(*slot_coros)
+
+    for field_map in slot_dicts:
+        for f, tensor in field_map.items():
+            results[f] = tensor
     return results
