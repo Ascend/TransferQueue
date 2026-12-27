@@ -14,7 +14,7 @@
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -52,8 +52,18 @@ AUX_VIRTUAL_FIELD_SCHEMA: dict[str, Any] = {
     "is_non_tensor": True,
 }
 
-# 8-tuple: (dir_prefix, seg_start, first_end, block_size, hash_nbytes, packed_hashes, tail_name, seg_end)
-AuxSeg = tuple[str, int, int, int, int, bytes, str | None, int]
+
+class AuxSeg(NamedTuple):
+    """Run-length encoded segment of contiguous auxiliary object-store spans sharing one directory."""
+
+    dir_prefix: str
+    seg_start: int
+    first_end: int
+    block_size: int
+    hash_nbytes: int
+    packed_hashes: bytes
+    tail_name: str | None
+    seg_end: int
 
 
 @dataclass(frozen=True, slots=True)
@@ -68,68 +78,120 @@ class AuxRef:
         if not spans:
             raise ValueError("AuxRef requires at least one span")
         segs: list[AuxSeg] = []
-        directory = ""
-        start = first_end = stride = width = 0
-        end = spans[0][1]
-        hashes = bytearray()
+        dir_prefix = ""
+        seg_start = first_end = block_size = hash_nbytes = 0
+        seg_end = spans[0][1]
+        packed_hashes = bytearray()
 
-        def flush(tail: str | None = None) -> None:
-            nonlocal directory
-            segs.append((directory, start, first_end, stride, width, bytes(hashes), tail, end))
-            hashes.clear()
-            directory = ""
+        def flush(tail_name: str | None = None) -> None:
+            nonlocal dir_prefix
+            segs.append(
+                AuxSeg(
+                    dir_prefix,
+                    seg_start,
+                    first_end,
+                    block_size,
+                    hash_nbytes,
+                    bytes(packed_hashes),
+                    tail_name,
+                    seg_end,
+                )
+            )
+            packed_hashes.clear()
+            dir_prefix = ""
 
-        for key, lo, hi in spans:
-            prefix, sep, name = key.rpartition("/")
-            if not prefix or not sep or not name or lo != end or not (0 <= lo < hi <= seq_len):
-                raise ValueError(f"Invalid aux span {(key, lo, hi)!r} after {end}")
-            path = prefix + "/"
-            tail = name.startswith("tail-")
-            raw = b"" if tail else bytes.fromhex(name)
+        for object_key, span_start, span_end in spans:
+            prefix, sep, obj_name = object_key.rpartition("/")
+            if (
+                not prefix
+                or not sep
+                or not obj_name
+                or span_start != seg_end
+                or not (0 <= span_start < span_end <= seq_len)
+            ):
+                raise ValueError(f"Invalid aux span {(object_key, span_start, span_end)!r} after {seg_end}")
+            span_dir = prefix + "/"
+            is_tail = obj_name.startswith("tail-")
+            hash_bytes = b"" if is_tail else bytes.fromhex(obj_name)
 
-            if directory and (
-                path != directory or (not tail and (len(raw) != width or (stride and hi - lo != stride)))
+            if dir_prefix and (
+                span_dir != dir_prefix
+                or (
+                    not is_tail
+                    and (len(hash_bytes) != hash_nbytes or (block_size and span_end - span_start != block_size))
+                )
             ):
                 flush()
-            if not directory:
-                directory, start = path, lo
-                first_end, stride, width = (lo if tail else hi), 0, len(raw)
-            elif not tail and not stride:
-                stride = hi - lo
+            if not dir_prefix:
+                dir_prefix, seg_start = span_dir, span_start
+                first_end = span_start if is_tail else span_end
+                block_size = 0
+                hash_nbytes = len(hash_bytes)
+            elif not is_tail and not block_size:
+                block_size = span_end - span_start
 
-            end = hi
-            if tail:
-                flush(name)
+            seg_end = span_end
+            if is_tail:
+                flush(obj_name)
             else:
-                hashes.extend(raw)
+                packed_hashes.extend(hash_bytes)
 
-        if directory:
+        if dir_prefix:
             flush()
         return cls(seq_len=seq_len, segs=tuple(segs))
 
     @property
+    def span_bounds(self) -> tuple[int, int]:
+        return (self.segs[0].seg_start, self.segs[-1].seg_end)
+
+    @property
     def is_empty(self) -> bool:
-        return not self.segs or self.segs[0][1] == self.segs[-1][7]
+        return not self.segs or self.segs[0].seg_start == self.segs[-1].seg_end
 
     def zero_like(self, seq_len: int) -> "AuxRef":
         if seq_len < 0:
             raise ValueError(f"Invalid seq_len {seq_len}")
         if not self.segs:
             return AuxRef(seq_len=seq_len, segs=())
-        d, s, _, _, w, hashes, tail, _ = self.segs[0]
-        first_seg: AuxSeg = (d, s, s, 0, w, hashes[:w], None, s) if w and hashes else (d, s, s, 0, 0, b"", tail, s)
-        return AuxRef(seq_len=seq_len, segs=(first_seg,))
+        first = self.segs[0]
+        if first.hash_nbytes and first.packed_hashes:
+            probe_seg = AuxSeg(
+                first.dir_prefix,
+                first.seg_start,
+                first.seg_start,
+                0,
+                first.hash_nbytes,
+                first.packed_hashes[: first.hash_nbytes],
+                None,
+                first.seg_start,
+            )
+        else:
+            probe_seg = AuxSeg(
+                first.dir_prefix,
+                first.seg_start,
+                first.seg_start,
+                0,
+                0,
+                b"",
+                first.tail_name,
+                first.seg_start,
+            )
+        return AuxRef(seq_len=seq_len, segs=(probe_seg,))
 
     def probe_span(self) -> tuple[str, int, int]:
-        d, s, _, _, w, hashes, tail, _ = self.segs[0]
-        name = hashes[:w].hex() if w and hashes else tail
-        assert name is not None
-        return (d + name, s, s + 1)
+        first = self.segs[0]
+        obj_name = (
+            first.packed_hashes[: first.hash_nbytes].hex()
+            if first.hash_nbytes and first.packed_hashes
+            else first.tail_name
+        )
+        assert obj_name is not None
+        return (first.dir_prefix + obj_name, first.seg_start, first.seg_start + 1)
 
     def remap_dirs(self, dir_map: Mapping[str, str]) -> "AuxRef":
         return AuxRef(
             seq_len=self.seq_len,
-            segs=tuple((dir_map[seg[0]], *seg[1:]) for seg in self.segs),
+            segs=tuple(seg._replace(dir_prefix=dir_map[seg.dir_prefix]) for seg in self.segs),
         )
 
     def to_meta(self) -> dict[str, Any]:
@@ -137,19 +199,20 @@ class AuxRef:
 
     @classmethod
     def from_meta(cls, meta: Mapping[str, Any]) -> "AuxRef":
-        return cls(seq_len=meta["seq_len"], segs=tuple(tuple(seg) for seg in meta["segs"]))
+        return cls(seq_len=meta["seq_len"], segs=tuple(AuxSeg(*seg) for seg in meta["segs"]))
 
     def to_spans(self) -> list[tuple[str, int, int]]:
-        out: list[tuple[str, int, int]] = []
-        for directory, start, first_end, stride, width, hashes, tail, end in self.segs:
-            cursor = start
-            count = len(hashes) // width if width else 0
-            for i in range(count):
-                name = hashes[i * width : (i + 1) * width].hex()
-                stop = first_end if i == 0 else cursor + stride
-                if stop > cursor:
-                    out.append((directory + name, cursor, stop))
-                cursor = stop
-            if tail is not None and end > cursor:
-                out.append((directory + tail, cursor, end))
-        return out
+        spans: list[tuple[str, int, int]] = []
+        for seg in self.segs:
+            cursor = seg.seg_start
+            num_blocks = len(seg.packed_hashes) // seg.hash_nbytes if seg.hash_nbytes else 0
+            for block_idx in range(num_blocks):
+                hash_offset = block_idx * seg.hash_nbytes
+                block_hash = seg.packed_hashes[hash_offset : hash_offset + seg.hash_nbytes].hex()
+                block_end = seg.first_end if block_idx == 0 else cursor + seg.block_size
+                if block_end > cursor:
+                    spans.append((seg.dir_prefix + block_hash, cursor, block_end))
+                cursor = block_end
+            if seg.tail_name is not None and seg.seg_end > cursor:
+                spans.append((seg.dir_prefix + seg.tail_name, cursor, seg.seg_end))
+        return spans
