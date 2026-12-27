@@ -265,13 +265,9 @@ python perftest.py --backend_config=perftest_config.yaml --backend=SimpleStorage
 
 ## Output Format
 
-The test prints:
-- Total data size
-- PUT time and throughput
-- GET time and throughput
-- Total round-trip throughput
+`perftest.py` measures PUT in the writer and GET in the reader. GET ends when the batch is ready, before it is released. On GPUs without GDR, GET includes the copy to the GPU and CUDA synchronization.
 
-Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per second).
+Round-trip throughput is twice the payload size divided by `put_time + get_time`. The log labels GB and Gb/s refer to GiB and Gibit/s.
 
 ### CSV Columns
 
@@ -284,9 +280,9 @@ Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per s
 | `backend` | Storage backend name |
 | `device` | Device type |
 | `use_gdr` | Whether GPUDirect RDMA is enabled (`perftest.py` only) |
-| `total_data_size_gb` | Data size in GB |
-| `put_time` | PUT duration (seconds) |
-| `get_time` | GET duration (seconds) |
-| `put_gbit_per_sec` | PUT throughput (Gbps) |
-| `get_gbit_per_sec` | GET throughput (Gbps) |
-| `total_gbit_per_sec` | Round-trip total throughput (Gbps) |
+| `total_data_size_gb` | Payload size in GiB |
+| `put_time` | Writer PUT duration in seconds |
+| `get_time` | Reader time until the batch is ready, in seconds |
+| `put_gbit_per_sec` | PUT throughput in Gibit/s |
+| `get_gbit_per_sec` | GET throughput in Gibit/s |
+| `total_gbit_per_sec` | Round-trip throughput in Gibit/s |

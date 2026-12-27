@@ -340,13 +340,15 @@ class TQClientActor:
         )
         self.test_data = data
 
-    def put(self, partition_id: str, *, verify: bool = False) -> tuple[list[str], dict[str, list[bytes]]] | None:
-        """Put data to storage using kv_batch_put."""
+    def put(self, partition_id: str, *, verify: bool = False) -> float | tuple[list[str], dict[str, list[bytes]]]:
+        """Return the writer's PUT duration in seconds or the source digests for verification."""
         expected = _row_digests(self.test_data, self.test_keys) if verify else None
+        start = time.perf_counter()
         tq.kv_batch_put(keys=self.test_keys, partition_id=partition_id, fields=self.test_data)
-        if verify:
+        if expected is not None:
             self.test_data = None
-        return expected
+            return expected
+        return time.perf_counter() - start
 
     def list_keys(self, partition_id: str) -> list[str]:
         """List keys in a partition using kv_list."""
@@ -357,10 +359,11 @@ class TQClientActor:
 
     def get_data(
         self, partition_id: str, keys: list[str] | None = None, move_to_gpu: bool = False, *, verify: bool = False
-    ) -> tuple[list[str], dict[str, list[bytes]]] | None:
-        """Get data from storage using kv_batch_get."""
+    ) -> float | tuple[list[str], dict[str, list[bytes]]]:
+        """Return seconds until the batch is ready, including requested H2D, or its verification digests."""
         if keys is None:
             keys = self.test_keys
+        start = time.perf_counter()
         result = tq.kv_batch_get(keys=keys, partition_id=partition_id)
         if verify:
             return _row_digests(result, keys)
@@ -370,7 +373,8 @@ class TQClientActor:
             for t in cpu_tensors:
                 t.to(self.gdr_device)
             torch.cuda.synchronize()
-        return None
+        # Evaluate the duration while the reader still owns the result. Releasing it can be expensive.
+        return time.perf_counter() - start
 
     def delete(self, partition_id: str, keys: list[str] | None = None) -> None:
         """Delete data from storage using kv_clear."""
@@ -693,8 +697,7 @@ class TQThroughputTester:
         # Create test data
         if not skip_dataset_create:
             logger.info("Creating large batch for throughput test...")
-            start_create_data = time.perf_counter()
-            data_fields, self.total_data_size_gb = ray.get(
+            _, self.total_data_size_gb = ray.get(
                 self.writer.create_test_case.remote(
                     batch_size=self.global_batch_size,
                     seq_length=self.seq_len,
@@ -702,18 +705,12 @@ class TQThroughputTester:
                     device=self.device,
                 )
             )
-            end_create_data = time.perf_counter()
-            logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
-            logger.info(f"Data creation time: {end_create_data - start_create_data:.8f}s")
 
         partition_id = "train_0"
 
         # PUT operation using kv_batch_put
         logger.info("Starting PUT operation (kv_batch_put)...")
-        start_put = time.perf_counter()
-        ray.get(self.writer.put.remote(partition_id=partition_id))
-        end_put = time.perf_counter()
-        put_time = end_put - start_put
+        put_time = ray.get(self.writer.put.remote(partition_id=partition_id))
         put_gbit_per_sec = (self.total_data_size_gb * 8) / put_time
         put_gbyte_per_sec = self.total_data_size_gb / put_time
 
@@ -728,10 +725,7 @@ class TQThroughputTester:
         # GET_DATA operation using kv_batch_get; move_to_gpu adds H2D into get_time
         move_to_gpu = self.device == "gpu" and not self.use_gdr
         logger.info("Starting GET_DATA operation (kv_batch_get)...")
-        start_get_data = time.perf_counter()
-        ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
-        end_get_data = time.perf_counter()
-        get_time = end_get_data - start_get_data
+        get_time = ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
         get_gbit_per_sec = (self.total_data_size_gb * 8) / get_time
         get_gbyte_per_sec = self.total_data_size_gb / get_time
 
