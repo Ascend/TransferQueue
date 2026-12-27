@@ -829,8 +829,7 @@ class AsyncTransferQueueClient:
         partition_id: str,
         create: bool = False,
         *,
-        _raw: bool = False,
-        _write_fields: Any = None,
+        resolve_aux: bool = True,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -865,9 +864,9 @@ class AsyncTransferQueueClient:
                 },
             )
             metadata = response_msg.body.get("metadata", BatchMeta.empty())
-            if self._aux is None or _raw:
+            if self._aux is None or not resolve_aux:
                 return metadata
-            return await aux_output.normalize_kv_meta(self, metadata, keys, partition_id, write_fields=_write_fields)
+            return aux_output.normalize_kv_meta(metadata)
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}] Failed in async_kv_retrieve_meta: {e}") from e
 
@@ -998,7 +997,7 @@ class AsyncTransferQueueClient:
         keys: list[str],
         partition_id: str,
         *,
-        _raw: bool = False,
+        resolve_aux: bool = True,
     ) -> dict[str, list[str]]:
         """Map existing keys to their ready fields; see ``transfer_queue.kv_exists``."""
         response = await self._request_controller(
@@ -1007,7 +1006,7 @@ class AsyncTransferQueueClient:
             body={"keys": keys, "partition_id": partition_id},
         )
         ready = response.body["ready"]
-        if self._aux is None or _raw:
+        if self._aux is None or not resolve_aux:
             return ready
         return aux_output.map_exists_fields(ready)
 
@@ -1220,7 +1219,7 @@ class AsyncTransferQueueClient:
             return 0
         tags = [row["tag"] for row in rows.values()]
         self.validate_tags(tags)
-        metadata = await self.async_kv_retrieve_meta(list(rows), partition_id, create=True, _raw=True)
+        metadata = await self.async_kv_retrieve_meta(list(rows), partition_id, create=True, resolve_aux=False)
         target_indexes = dict(zip(rows, metadata.global_indexes, strict=True))
         for shard in shards:
             for record in shard["records"]:
@@ -1552,9 +1551,13 @@ class TransferQueueClient(AsyncTransferQueueClient):
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
+        *,
+        resolve_aux: bool = True,
     ) -> BatchMeta:
         """Blocking counterpart of ``AsyncTransferQueueClient.async_kv_retrieve_meta``."""
-        return self._run_coroutine(self.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create))
+        return self._run_coroutine(
+            self.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create, resolve_aux=resolve_aux)
+        )
 
     def kv_prepare_update(
         self, keys: list[str], partition_id: str, fields: list[str]

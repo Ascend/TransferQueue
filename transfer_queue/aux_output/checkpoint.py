@@ -45,7 +45,7 @@ async def _scan_alive_aux_rows(
         all_keys = list(key_tags.keys())
         by_slots: dict[tuple[str, ...], list[str]] = {}
         for i in range(0, len(all_keys), _AUX_CKPT_BATCH_KEYS):
-            ready_map = await client.async_kv_exists(all_keys[i : i + _AUX_CKPT_BATCH_KEYS], pid, _raw=True)
+            ready_map = await client.async_kv_exists(all_keys[i : i + _AUX_CKPT_BATCH_KEYS], pid, resolve_aux=False)
             for k, ready_fields in ready_map.items():
                 ready_set = set(ready_fields)
                 if slots := tuple(spec.slot for spec in AUX_SPECS if spec.slot in ready_set):
@@ -53,14 +53,15 @@ async def _scan_alive_aux_rows(
         for slots, group_keys in by_slots.items():
             for i in range(0, len(group_keys), _AUX_CKPT_BATCH_KEYS):
                 raw = await client.async_kv_retrieve_meta(
-                    group_keys[i : i + _AUX_CKPT_BATCH_KEYS], pid, create=False, _raw=True
+                    group_keys[i : i + _AUX_CKPT_BATCH_KEYS], pid, create=False, resolve_aux=False
                 )
                 for gidx, m in zip(raw.global_indexes, raw._custom_backend_meta, strict=True):
                     for slot in slots:
                         if slot in m:
                             ref = AuxRef.from_meta(m[slot])
                             alive.setdefault((pid, slot), []).append((gidx, ref))
-                            for key, _, _ in ref.to_spans():
+                            spans = [ref.probe_span()] if ref.is_empty and ref.segs else ref.to_spans()
+                            for key, _, _ in spans:
                                 obj_id = key.rpartition("/")[::2]
                                 if obj_id not in seen_objs:
                                     seen_objs.add(obj_id)

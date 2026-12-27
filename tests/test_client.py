@@ -1383,7 +1383,7 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
 
     def fake_read_batch(store, spans_list, fields, *, out=None):
         field_tuple = tuple(fields)
-        read_calls.append((field_tuple, out is not None))
+        read_calls.append((field_tuple, out is not None, len(spans_list)))
         results = []
         for idx, seq_spans in enumerate(spans_list):
             row_fields = {}
@@ -1442,24 +1442,56 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             assert list(tq.kv_batch_get(keys=["a", "b"], partition_id="train", select_fields=["input_ids"]).keys()) == [
                 "input_ids"
             ]
-            assert not stores  # lazy: neither PUT nor non-aux GET opens external store
+            assert tq.kv_exists(["a"], "train", resolve_aux=False) == {"a": [AUX_SLOT, AUX_TEACHER_SLOT, "input_ids"]}
+            raw_a = tq.kv_batch_get(keys=["a"], partition_id="train", resolve_aux=False)
+            assert raw_a[AUX_SLOT][0] == ref_a and raw_a[AUX_TEACHER_SLOT][0] == tref_a
+            assert not stores  # lazy: PUT, non-aux GET, and resolve_aux=False GET never open external store
 
-            got = tq.kv_batch_get_by_meta(put_meta)
-            assert sum(1 for f, _ in read_calls if "topk_token_ids" in f or "topk_logprobs" in f) == 1
+            # Zero-span padding row: cold-cache all-padding GET probes 1 row and returns zeros.
+            tq.kv_put(
+                key="pad",
+                partition_id="train",
+                fields={
+                    "input_ids": torch.zeros(5, dtype=torch.int64),
+                    AUX_SLOT: ref_a.zero_like(5),
+                    AUX_TEACHER_SLOT: tref_a.zero_like(5),
+                },
+            )
+            pad_only = tq.kv_batch_get(keys=["pad"], partition_id="train")
+            assert pad_only["routed_experts"].unbind()[0].shape == (5, 2, 3)
+            assert not pad_only["routed_experts"].values().any() and not pad_only["teacher_ids"].values().any()
+            assert set(read_calls) == {(("routed_experts",), False, 1), (("topk_token_ids", "topk_logprobs"), False, 1)}
+
+            read_calls.clear()
+            got = tq.kv_batch_get(keys=["a", "b", "pad"], partition_id="train")
+            assert set(read_calls) == {(("routed_experts",), True, 2), (("topk_token_ids", "topk_logprobs"), True, 2)}
             expected_a = torch.cat([r3_h0, r3_tail]).to(torch.int16)
             expected_t_a = torch.cat([t_ht_ids[2:4], t_tail_ids])
-            row_a, row_b = got["routed_experts"].unbind()
-            t_ids_a, t_ids_b = got["teacher_ids"].unbind()
-            assert got["routed_experts"].dtype == torch.int16 and got["routed_experts"].offsets().tolist() == [0, 7, 11]
+            row_a, row_b, row_pad = got["routed_experts"].unbind()
+            t_ids_a, t_ids_b, t_ids_pad = got["teacher_ids"].unbind()
+            assert got["routed_experts"].dtype == torch.int16 and got["routed_experts"].offsets().tolist() == [
+                0,
+                7,
+                11,
+                16,
+            ]
             assert (
-                torch.equal(row_a[:6], expected_a) and not row_a[6].any() and torch.equal(row_b, r3_h0.to(torch.int16))
+                torch.equal(row_a[:6], expected_a)
+                and not row_a[6].any()
+                and torch.equal(row_b, r3_h0.to(torch.int16))
+                and not row_pad.any()
             )
             assert not t_ids_a[:2].any() and not t_ids_a[6:].any() and torch.equal(t_ids_a[2:6], expected_t_a)
-            assert not t_ids_b[:1].any() and not t_ids_b[3:].any() and torch.equal(t_ids_b[1:3], t_ht_ids[1:3])
+            assert (
+                not t_ids_b[:1].any()
+                and not t_ids_b[3:].any()
+                and torch.equal(t_ids_b[1:3], t_ht_ids[1:3])
+                and not t_ids_pad.any()
+            )
             torch.testing.assert_close(got["teacher_logprobs"].values(), -got["teacher_ids"].values().float() * 0.1)
 
-            # Replace "b" teacher slot with inline tensors: single-row GET tests R3+inline coexistence (0 OPD RPCs),
-            # and paired ("a", "b") GET tests mixed external+inline batching alongside cached out= R3 reads.
+            # Replace "b" teacher slot with inline tensors: single-row GET preserves R3+inline coexistence (0 OPD RPCs),
+            # while heterogeneous cross-row teacher storage fails fast instead of silently mixing sources.
             tq.kv_clear(keys=["b"], partition_id="train", fields=["teacher_ids", "teacher_logprobs"])
             inline_t_b = torch.full((4, 2), 9, dtype=torch.int32)
             tq.kv_put(
@@ -1469,39 +1501,29 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             )
             read_calls.clear()
             assert torch.equal(tq.kv_batch_get(keys=["b"], partition_id="train")["teacher_ids"].unbind()[0], inline_t_b)
-            assert read_calls == [(("routed_experts",), True)]
+            assert read_calls == [(("routed_experts",), True, 1)]
             wb_meta = tq.kv_batch_put(
                 keys=["a", "b"], partition_id="train", fields=TensorDict({"score": torch.ones(2)}, batch_size=[2])
             )
-            mixed = tq.kv_batch_get_by_meta(wb_meta, select_fields=["routed_experts", "teacher_ids"])
-            assert torch.equal(mixed["teacher_ids"].unbind()[0][2:6], expected_t_a)
-            assert torch.equal(mixed["teacher_ids"].unbind()[1], inline_t_b)
+            assert "teacher_ids" not in wb_meta.fields
+            assert "teacher_ids" not in tq.kv_batch_get(keys=["a", "b"], partition_id="train")
+            with pytest.raises(ValueError):
+                tq.kv_batch_get_by_meta(wb_meta, select_fields=["teacher_ids"])
 
-            # An R3-only client should skip mixed-batch detection for the disabled teacher slot.
             client = tq.get_client()
-            r3_only = AuxClientState.from_config(
-                {"object_store": "fake.Store", "teacher_topk": False}, client.client_id
-            )
-            with (
-                patch.object(client, "_aux", r3_only),
-                patch.object(client, "async_kv_exists", wraps=client.async_kv_exists) as exists,
-            ):
-                assert "routed_experts" in client.kv_retrieve_meta(["a", "b"], "train").field_names
-                exists.assert_not_called()
-
             no_storage_ckpt = tmp_path / "no_storage"
             with patch.object(client, "save_storage_checkpoint", side_effect=NotImplementedError):
                 tq.save_checkpoint(no_storage_ckpt)
             meta = json.loads((no_storage_ckpt / "metadata.json").read_text())
             assert meta["storage_saved"] is False and meta["aux_saved"] is True
 
-            # Save checkpoint (deduplicates shared h0 across dual-slot "a" and single-slot "b"),
+            # Save checkpoint (deduplicates shared h0 across "a", "b", and zero_like "pad"),
             # then restore into a fresh empty store under a new restore_key_prefix.
             ckpt_dir = tmp_path / "tq_ckpt"
             tq.save_checkpoint(ckpt_dir)
             assert len(json.loads((ckpt_dir / "aux_manifest.json").read_text())["objects"]) == 4
 
-            tq.kv_clear(keys=["a", "b"], partition_id="train")
+            tq.kv_clear(keys=["a", "b", "pad"], partition_id="train")
             client._aux.close()
             active_initial = {}
             client._aux = AuxClientState.from_config(
@@ -1512,11 +1534,14 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
                 k.startswith("verl-ns2/ns2%3Ackpt%3A") for k in stores[-1].objects
             )
             restored = tq.kv_batch_get(
-                keys=["a", "b"], partition_id="train", select_fields=["routed_experts", "teacher_ids"]
+                keys=["a", "pad"], partition_id="train", select_fields=["routed_experts", "teacher_ids"]
             )
             assert torch.equal(restored["routed_experts"].unbind()[0][:6], expected_a)
+            assert not restored["routed_experts"].unbind()[1].any()
             assert torch.equal(restored["teacher_ids"].unbind()[0][2:6], expected_t_a)
-            assert torch.equal(restored["teacher_ids"].unbind()[1], inline_t_b)
+            assert not restored["teacher_ids"].unbind()[1].any()
+            restored_b = tq.kv_batch_get(keys=["b"], partition_id="train", select_fields=["teacher_ids"])
+            assert torch.equal(restored_b["teacher_ids"].unbind()[0], inline_t_b)
 
             tq.kv_clear(keys=["a"], partition_id="train", fields=["routed_experts", "teacher_ids", "teacher_logprobs"])
             assert tq.kv_exists(["a"], "train") == {"a": ["input_ids", "score"]}

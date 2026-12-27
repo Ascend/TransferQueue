@@ -547,6 +547,8 @@ def kv_batch_get(
     select_fields: list[str] | str | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
+    *,
+    resolve_aux: bool = True,
 ) -> TensorDict:
     """Get data from TransferQueue using user-specified keys.
 
@@ -624,6 +626,7 @@ def kv_batch_get(
             select_fields=select_fields,
             data_parser=data_parser,
             parser_args=parser_args,
+            resolve_aux=resolve_aux,
         )
     )
 
@@ -681,7 +684,7 @@ def kv_describe(keys: list[str] | str, partition_id: str) -> dict[str, dict[str,
     return tq_client._run_coroutine(async_kv_describe(keys=keys, partition_id=partition_id))
 
 
-def kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
+def kv_exists(keys: list[str] | str, partition_id: str, *, resolve_aux: bool = True) -> dict[str, list[str]]:
     """Report which keys exist and the fields each has ready, without logging the missing ones.
 
     ``kv_describe`` raises and ``kv_batch_get`` warns for a missing key or partition; this
@@ -703,7 +706,7 @@ def kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
         >>> missing = [key for key in ("prompt_0", "prompt_1") if key not in ready]
     """
     tq_client = _maybe_create_tq_client()
-    return tq_client._run_coroutine(async_kv_exists(keys=keys, partition_id=partition_id))
+    return tq_client._run_coroutine(async_kv_exists(keys=keys, partition_id=partition_id, resolve_aux=resolve_aux))
 
 
 def kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str | None = None) -> None:
@@ -1058,12 +1061,7 @@ async def async_kv_batch_put(
         tq_client.validate_tags(tags)
 
     # 1. translate user-specified key to BatchMeta
-    batch_meta = await tq_client.async_kv_retrieve_meta(
-        keys=keys,
-        partition_id=partition_id,
-        create=True,
-        _write_fields=fields.keys() if fields is not None else None,
-    )
+    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=True)
 
     if batch_meta.size != len(keys):
         raise RuntimeError(
@@ -1156,6 +1154,8 @@ async def async_kv_batch_get(
     select_fields: list[str] | str | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
+    *,
+    resolve_aux: bool = True,
 ) -> TensorDict:
     """Asynchronously get data from TransferQueue using user-specified keys.
 
@@ -1194,7 +1194,9 @@ async def async_kv_batch_get(
     """
     tq_client = _maybe_create_tq_client()
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, create=False, resolve_aux=resolve_aux
+    )
 
     if batch_meta.size == 0:
         raise ValueError("keys or partition were not found!")
@@ -1297,11 +1299,13 @@ async def async_kv_describe(keys: list[str] | str, partition_id: str) -> dict[st
     }
 
 
-async def async_kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
+async def async_kv_exists(
+    keys: list[str] | str, partition_id: str, *, resolve_aux: bool = True
+) -> dict[str, list[str]]:
     """Asynchronously report which keys exist and their ready fields. See ``kv_exists``."""
     keys = [keys] if isinstance(keys, str) else keys
     tq_client = _maybe_create_tq_client()
-    return await tq_client.async_kv_exists(list(dict.fromkeys(keys)), partition_id)
+    return await tq_client.async_kv_exists(list(dict.fromkeys(keys)), partition_id, resolve_aux=resolve_aux)
 
 
 async def async_kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str | None = None) -> None:
@@ -1336,7 +1340,9 @@ async def async_kv_clear(keys: list[str] | str, partition_id: str, fields: list[
         )
         return
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False, _raw=True)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, create=False, resolve_aux=False
+    )
 
     if batch_meta.size > 0:
         await tq_client.async_clear_samples(batch_meta)

@@ -22,11 +22,9 @@ import torch
 @dataclass(frozen=True, slots=True)
 class AuxSlotSpec:
     slot: str
-    config_key: str
     fields: tuple[str, ...]
     vllm_fields: tuple[str, ...]
     target_dtypes: tuple[torch.dtype, ...]
-    mixed_meta_key: str
 
 
 AUX_SLOT = "__aux__"
@@ -35,19 +33,15 @@ AUX_FIELD = "routed_experts"
 AUX_SPECS: tuple[AuxSlotSpec, ...] = (
     AuxSlotSpec(
         slot=AUX_SLOT,
-        config_key="routed_experts",
         fields=(AUX_FIELD,),
         vllm_fields=("routed_experts",),
         target_dtypes=(torch.int16,),
-        mixed_meta_key="_aux_mixed",
     ),
     AuxSlotSpec(
         slot=AUX_TEACHER_SLOT,
-        config_key="teacher_topk",
         fields=("teacher_ids", "teacher_logprobs"),
         vllm_fields=("topk_token_ids", "topk_logprobs"),
         target_dtypes=(torch.int32, torch.float32),
-        mixed_meta_key="_aux_teacher_mixed",
     ),
 )
 AUX_SLOTS: frozenset[str] = frozenset(spec.slot for spec in AUX_SPECS)
@@ -113,6 +107,25 @@ class AuxRef:
             flush()
         return cls(seq_len=seq_len, segs=tuple(segs))
 
+    @property
+    def is_empty(self) -> bool:
+        return not self.segs or self.segs[0][1] == self.segs[-1][7]
+
+    def zero_like(self, seq_len: int) -> "AuxRef":
+        if seq_len < 0:
+            raise ValueError(f"Invalid seq_len {seq_len}")
+        if not self.segs:
+            return AuxRef(seq_len=seq_len, segs=())
+        d, s, _, _, w, hashes, tail, _ = self.segs[0]
+        first_seg: AuxSeg = (d, s, s, 0, w, hashes[:w], None, s) if w and hashes else (d, s, s, 0, 0, b"", tail, s)
+        return AuxRef(seq_len=seq_len, segs=(first_seg,))
+
+    def probe_span(self) -> tuple[str, int, int]:
+        d, s, _, _, w, hashes, tail, _ = self.segs[0]
+        name = hashes[:w].hex() if w and hashes else tail
+        assert name is not None
+        return (d + name, s, s + 1)
+
     def remap_dirs(self, dir_map: Mapping[str, str]) -> "AuxRef":
         return AuxRef(
             seq_len=self.seq_len,
@@ -134,8 +147,9 @@ class AuxRef:
             for i in range(count):
                 name = hashes[i * width : (i + 1) * width].hex()
                 stop = first_end if i == 0 else cursor + stride
-                out.append((directory + name, cursor, stop))
+                if stop > cursor:
+                    out.append((directory + name, cursor, stop))
                 cursor = stop
-            if tail is not None:
+            if tail is not None and end > cursor:
                 out.append((directory + tail, cursor, end))
         return out
