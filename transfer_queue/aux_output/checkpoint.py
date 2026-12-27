@@ -15,7 +15,6 @@
 from __future__ import annotations
 
 import json
-import time
 import uuid
 from collections.abc import Mapping
 from pathlib import Path
@@ -85,8 +84,6 @@ def save_aux_checkpoint(client: TransferQueueClient, tmp_dir: Path) -> bool:
 
     dir_prefixes = list(dict.fromkeys(dir_prefix for dir_prefix, _ in unique_objs))
     dir_to_idx = {dir_prefix: dir_idx for dir_idx, dir_prefix in enumerate(dir_prefixes)}
-    from vllm.distributed.aux_output_connector.object_store import _get_batch
-
     store = client._aux.get_store()
     manifest_objects: list[dict[str, Any]] = []
     offset = 0
@@ -94,7 +91,7 @@ def save_aux_checkpoint(client: TransferQueueClient, tmp_dir: Path) -> bool:
         for batch_start in range(0, len(unique_objs), _AUX_CKPT_MAX_OBJECTS):
             chunk = unique_objs[batch_start : batch_start + _AUX_CKPT_MAX_OBJECTS]
             chunk_keys = [f"{dir_prefix}/{obj_name}" for dir_prefix, obj_name in chunk]
-            fetched = _get_batch(store, chunk_keys, time.monotonic() + _AUX_CKPT_TIMEOUT_S, _AUX_CKPT_TIMEOUT_S)
+            fetched = store.get_batch_bytes(chunk_keys, timeout_s=_AUX_CKPT_TIMEOUT_S)
             for (dir_prefix, obj_name), full_key in zip(chunk, chunk_keys, strict=True):
                 payload = fetched[full_key]
                 objects_file.write(payload)

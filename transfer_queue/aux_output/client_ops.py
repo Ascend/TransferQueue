@@ -24,6 +24,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 
+from transfer_queue.aux_output.adapter import AuxStoreAdapter, create_aux_store_adapter
 from transfer_queue.aux_output.ref import (
     AUX_SLOTS,
     AUX_SPECS,
@@ -45,7 +46,7 @@ _SLOT_TO_FIELDS: dict[str, tuple[str, ...]] = {spec.slot: spec.fields for spec i
 
 class _SelectedAuxField(NamedTuple):
     field_name: str
-    vllm_field: str
+    source_field: str
     target_dtype: torch.dtype
 
 
@@ -78,7 +79,7 @@ class AuxClientState:
     def __init__(self, config: dict[str, Any], client_id: str) -> None:
         self.config = config
         self.client_id = client_id
-        self._store: Any = None
+        self._store: AuxStoreAdapter | None = None
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self.slot_specs: dict[str, dict[str, _CachedFieldSchema]] = {}
@@ -88,13 +89,11 @@ class AuxClientState:
         normalized = normalize_aux_store_config(cfg)
         return None if normalized is None else cls(normalized, client_id)
 
-    def get_store(self) -> Any:
+    def get_store(self) -> AuxStoreAdapter:
         if self._store is None:
             with self._lock:
                 if self._store is None:
-                    from vllm.distributed.aux_output_connector.object_store import create_aux_object_store
-
-                    self._store = create_aux_object_store(self.config["object_store"], self.config["extra_config"])
+                    self._store = create_aux_store_adapter(self.config["object_store"], self.config["extra_config"])
         return self._store
 
     def get_executor(self) -> ThreadPoolExecutor:
@@ -267,12 +266,12 @@ def _cache_slot_schemas(
     aux_state: AuxClientState,
     slot: str,
     sample_fields: Mapping[str, torch.Tensor],
-    vllm_fields: list[str],
+    source_fields: list[str],
 ) -> dict[str, _CachedFieldSchema]:
     slot_cache = aux_state.slot_specs.setdefault(slot, {})
-    for vllm_field in vllm_fields:
-        tensor = sample_fields[vllm_field]
-        slot_cache[vllm_field] = _CachedFieldSchema(tuple(tensor.shape[1:]), tensor.dtype)
+    for source_field in source_fields:
+        tensor = sample_fields[source_field]
+        slot_cache[source_field] = _CachedFieldSchema(tuple(tensor.shape[1:]), tensor.dtype)
     return slot_cache
 
 
@@ -305,7 +304,7 @@ def _read_slot_sync(
     refs: list[AuxRef],
 ) -> dict[str, torch.Tensor]:
     selected_fields = [sel.field_name for sel in selected]
-    vllm_fields = [sel.vllm_field for sel in selected]
+    source_fields = [sel.source_field for sel in selected]
 
     lengths = [ref.seq_len for ref in refs]
     offsets = torch.tensor([0, *lengths], dtype=torch.int64, device="cpu").cumsum(0)
@@ -322,32 +321,30 @@ def _read_slot_sync(
 
     batch_res = None
     slot_cache = aux_state.slot_specs.get(spec.slot)
-    has_cached_spec = slot_cache is not None and all(sel.vllm_field in slot_cache for sel in selected)
+    has_cached_spec = slot_cache is not None and all(sel.source_field in slot_cache for sel in selected)
     can_direct = (
         bool(active_positions)
         and has_cached_spec
-        and all(_can_direct_out(slot_cache[sel.vllm_field].src_dtype, sel.target_dtype) for sel in selected)  # type: ignore[index]
+        and all(_can_direct_out(slot_cache[sel.source_field].src_dtype, sel.target_dtype) for sel in selected)  # type: ignore[index]
     )
 
     if active_positions or not has_cached_spec:
-        from vllm.distributed.aux_output_connector.object_store import read_aux_fields_batch
-
         store = aux_state.get_store()
         if not active_positions:
             probe_ref = next((ref for ref in refs if ref.segs), None)
             if probe_ref is None:
                 raise RuntimeError(f"Cannot infer schema for empty {spec.slot!r} batch without a probe block")
-            probe_res = read_aux_fields_batch(store, [[probe_ref.probe_span()]], vllm_fields)
-            slot_cache = _cache_slot_schemas(aux_state, spec.slot, probe_res[0][0], vllm_fields)
+            probe_res = store.read_fields_batch([[probe_ref.probe_span()]], source_fields)
+            slot_cache = _cache_slot_schemas(aux_state, spec.slot, probe_res[0], source_fields)
         elif not can_direct:
-            batch_res = read_aux_fields_batch(store, spans_list, vllm_fields)
-            slot_cache = _cache_slot_schemas(aux_state, spec.slot, batch_res[0][0], vllm_fields)
+            batch_res = store.read_fields_batch(spans_list, source_fields)
+            slot_cache = _cache_slot_schemas(aux_state, spec.slot, batch_res[0], source_fields)
 
     assert slot_cache is not None
     flat_buffers: dict[str, torch.Tensor] = {}
     views_by_field: dict[str, tuple[torch.Tensor, ...]] = {}
     for sel in selected:
-        tail_shape = slot_cache[sel.vllm_field].tail_shape
+        tail_shape = slot_cache[sel.source_field].tail_shape
         if not active_positions:
             flat_buffers[sel.field_name] = torch.zeros(
                 (total_tokens, *tail_shape), dtype=sel.target_dtype, device="cpu"
@@ -365,22 +362,21 @@ def _read_slot_sync(
                 target_row: dict[str, torch.Tensor] = {}
                 for sel in selected:
                     slice_view = views_by_field[sel.field_name][sample_idx][span_start:span_end]
-                    src_dtype = slot_cache[sel.vllm_field].src_dtype
-                    target_row[sel.vllm_field] = (
+                    src_dtype = slot_cache[sel.source_field].src_dtype
+                    target_row[sel.source_field] = (
                         slice_view if src_dtype == sel.target_dtype else slice_view.view(src_dtype)
                     )
                 direct_targets.append(target_row)
-            # Omit timeout_s to preserve vLLM's default wait semantics.
-            read_aux_fields_batch(store, spans_list, vllm_fields, out=direct_targets)
+            store.read_fields_batch(spans_list, source_fields, out=direct_targets)
         else:
             assert batch_res is not None
-            for sample_idx, (span_start, span_end), (fields_dict, _, _) in zip(
+            for sample_idx, (span_start, span_end), fields_dict in zip(
                 active_positions, bounds_list, batch_res, strict=True
             ):
                 if span_end > span_start:
                     for sel in selected:
                         views_by_field[sel.field_name][sample_idx][span_start:span_end].copy_(
-                            fields_dict[sel.vllm_field]
+                            fields_dict[sel.source_field]
                         )
 
         _zero_uncovered_regions(views_by_field, selected_fields, lengths, active_positions, bounds_list)
@@ -398,8 +394,8 @@ async def _read_aux_slot(
     aux_state = client._aux
     assert aux_state is not None
     selected = [
-        _SelectedAuxField(field, vllm_field, target_dtype)
-        for field, vllm_field, target_dtype in zip(spec.fields, spec.vllm_fields, spec.target_dtypes, strict=True)
+        _SelectedAuxField(field, source_field, target_dtype)
+        for field, source_field, target_dtype in zip(spec.fields, spec.source_fields, spec.target_dtypes, strict=True)
         if field in metadata.field_schema
     ]
     refs = [AuxRef.from_meta(backend_meta[spec.slot]) for backend_meta in metadata._custom_backend_meta]

@@ -1375,8 +1375,15 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
         def __init__(self, initial):
             self.closed, self.objects = False, dict(initial)
 
+        def get(self, key):
+            return self.objects.get(key)
+
         def put_batch(self, keys, values):
             self.objects.update(zip(keys, map(bytes, values), strict=True))
+
+        def remove_prefix(self, prefix):
+            for key in [key for key in self.objects if key.startswith(prefix)]:
+                del self.objects[key]
 
         def close(self):
             self.closed = True
@@ -1403,7 +1410,6 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
     fake_mod = types.ModuleType("vllm.distributed.aux_output_connector.object_store")
     fake_mod.create_aux_object_store = lambda name, extra: stores.append(FakeAuxStore(active_initial)) or stores[-1]
     fake_mod.read_aux_fields_batch = fake_read_batch
-    fake_mod._get_batch = lambda store, keys, deadline, timeout_s: {k: store.objects[k] for k in keys}
     for mod_name in ("vllm", "vllm.distributed", "vllm.distributed.aux_output_connector"):
         monkeypatch.setitem(sys.modules, mod_name, types.ModuleType(mod_name))
     monkeypatch.setitem(sys.modules, "vllm.distributed.aux_output_connector.object_store", fake_mod)
@@ -1545,6 +1551,12 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
 
             tq.kv_clear(keys=["a"], partition_id="train", fields=["routed_experts", "teacher_ids", "teacher_logprobs"])
             assert tq.kv_exists(["a"], "train") == {"a": ["input_ids", "score"]}
+            adapter = client.get_aux_store()
+            stores[-1].objects["verl-ns2/dropped.dropped"] = b"queue full"
+            with pytest.raises(RuntimeError, match="dropped"):
+                adapter.get_batch_bytes(["verl-ns2/dropped"], timeout_s=0.1)
+            adapter.remove_prefix("verl-ns2/ns2%3Ackpt%3A")
+            assert list(stores[-1].objects) == ["verl-ns2/dropped.dropped"]
         finally:
             tq.close()
         assert len(stores) == 2 and all(s.closed for s in stores)

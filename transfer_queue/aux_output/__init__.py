@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .adapter import AuxStoreAdapter, create_aux_store_adapter
 from .checkpoint import load_aux_checkpoint, save_aux_checkpoint
 from .client_ops import (
     AuxClientState,
@@ -33,6 +34,8 @@ __all__ = [
     "AUX_TEACHER_SLOT",
     "AuxClientState",
     "AuxRef",
+    "AuxStoreAdapter",
+    "create_aux_store_adapter",
     "expand_clear_fields",
     "get_with_aux",
     "load_aux_checkpoint",

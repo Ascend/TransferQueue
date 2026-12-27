@@ -23,7 +23,7 @@ import torch
 class AuxSlotSpec:
     slot: str
     fields: tuple[str, ...]
-    vllm_fields: tuple[str, ...]
+    source_fields: tuple[str, ...]
     target_dtypes: tuple[torch.dtype, ...]
 
 
@@ -34,13 +34,13 @@ AUX_SPECS: tuple[AuxSlotSpec, ...] = (
     AuxSlotSpec(
         slot=AUX_SLOT,
         fields=(AUX_FIELD,),
-        vllm_fields=("routed_experts",),
+        source_fields=("routed_experts",),
         target_dtypes=(torch.int16,),
     ),
     AuxSlotSpec(
         slot=AUX_TEACHER_SLOT,
         fields=("teacher_ids", "teacher_logprobs"),
-        vllm_fields=("topk_token_ids", "topk_logprobs"),
+        source_fields=("topk_token_ids", "topk_logprobs"),
         target_dtypes=(torch.int32, torch.float32),
     ),
 )
