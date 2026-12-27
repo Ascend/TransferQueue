@@ -13,12 +13,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Shared configuration, UCX device helpers, and agent/pool bootstrap for NixlPayloadTransfer."""
+"""NIXL/UCX configuration, UCX device helpers, and agent/pool bootstrap."""
 
 from __future__ import annotations
 
 import os
-import resource
 import sys
 import threading
 from collections.abc import Callable, Mapping, Sequence
@@ -28,7 +27,11 @@ from typing import Any, Protocol
 from uuid import uuid4
 
 from transfer_queue.storage.payload_transfer.buffer_pool import RegisteredBufferPool
-from transfer_queue.storage.payload_transfer.signaling import DEFAULT_MAX_FRAME_BYTES
+from transfer_queue.storage.payload_transfer.rdma.config import (
+    RdmaSettings,
+    memlock_hint,
+    parse_common_rdma_settings,
+)
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.rdma_utils import discover_rdma_devices
@@ -41,24 +44,7 @@ logger = get_logger(__name__)
 # is required; avoid racing independent external UCX initialization in the same process during startup.
 _AGENT_INIT_LOCK = threading.Lock()
 
-# Default tuning parameters (aligned with MooncakeTE defaults).
 DEFAULT_NIXL_BACKENDS: tuple[str, ...] = ("UCX",)
-DEFAULT_NIXL_BUFFER_POOL_BYTES = 512 * 1024 * 1024  # 512 MiB client pool
-DEFAULT_NIXL_SERVER_BUFFER_BYTES = 32 * 1024 * 1024  # 32 MiB SU staging buffer
-DEFAULT_NIXL_INLINE_THRESHOLD_BYTES = 160 * 1024  # 160 KiB
-DEFAULT_NIXL_MAX_PENDING_REQUESTS = 256
-DEFAULT_NIXL_CONFIRM_GRACE_TIMEOUT_S = 35.0
-
-
-def extract_nixl_config(config: Mapping[str, Any] | None) -> Mapping[str, Any]:
-    """Return the ``payload_transfer.nixl`` mapping from a SimpleStorage config, or ``{}``."""
-    if not isinstance(config, Mapping):
-        return {}
-    raw_payload = config.get("payload_transfer")
-    if not isinstance(raw_payload, Mapping):
-        return {}
-    nested = raw_payload.get("nixl")
-    return nested if isinstance(nested, Mapping) else {}
 
 
 def normalize_agent_name(value: str | bytes) -> str:
@@ -196,20 +182,10 @@ AgentFactory = Callable[[str, "NixlSettings"], NixlAgentProtocol]
 
 
 @dataclass(frozen=True)
-class NixlSettings:
-    """Internal validated settings parsed from a ``payload_transfer.nixl`` config dict."""
+class NixlSettings(RdmaSettings):
+    """Validated settings parsed from a ``payload_transfer.nixl`` config dict."""
 
-    owner_id: str
     backends: tuple[str, ...] = DEFAULT_NIXL_BACKENDS
-    local_hostname: str | None = None
-    devices: str | None = None
-    affinity_plan: LocalAffinityPlan | None = None
-    client_buffer_pool_bytes: int = DEFAULT_NIXL_BUFFER_POOL_BYTES
-    client_buffer_bytes: int | None = None
-    server_buffer_bytes: int = DEFAULT_NIXL_SERVER_BUFFER_BYTES
-    inline_threshold_bytes: int = DEFAULT_NIXL_INLINE_THRESHOLD_BYTES
-    request_timeout_s: float = 200.0
-    confirm_grace_timeout_s: float = DEFAULT_NIXL_CONFIRM_GRACE_TIMEOUT_S
     agent_factory: AgentFactory | None = None
 
     @classmethod
@@ -238,73 +214,15 @@ class NixlSettings:
         if not backends:
             raise ValueError("nixl.backends must contain at least one backend name (e.g. ['UCX'])")
 
-        raw_pool = nixl_conf.get("client_buffer_pool_bytes")
-        pool_bytes = DEFAULT_NIXL_BUFFER_POOL_BYTES if raw_pool is None else int(raw_pool)
-        raw_client_buf = nixl_conf.get("client_buffer_bytes")
-        client_buffer_bytes = None if raw_client_buf is None else int(raw_client_buf)
-        raw_server_buf = nixl_conf.get("server_buffer_bytes")
-        server_buffer_bytes = DEFAULT_NIXL_SERVER_BUFFER_BYTES if raw_server_buf is None else int(raw_server_buf)
-        raw_inline = nixl_conf.get("inline_threshold_bytes")
-        inline_threshold_bytes = DEFAULT_NIXL_INLINE_THRESHOLD_BYTES if raw_inline is None else int(raw_inline)
-
-        raw_timeout = nixl_conf.get("request_timeout_s")
-        timeout = (
-            float(os.environ.get("TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT", 200))
-            if raw_timeout is None
-            else float(raw_timeout)
-        )
-        raw_grace = nixl_conf.get("confirm_grace_timeout_s")
-        grace = DEFAULT_NIXL_CONFIRM_GRACE_TIMEOUT_S if raw_grace is None else float(raw_grace)
-
-        for name, val in (
-            ("client_buffer_pool_bytes", pool_bytes),
-            ("server_buffer_bytes", server_buffer_bytes),
-            ("request_timeout_s", timeout),
-            ("confirm_grace_timeout_s", grace),
-        ):
-            if val <= 0:
-                raise ValueError(f"{name} must be > 0, got {val}")
-        if inline_threshold_bytes < 0:
-            raise ValueError(f"inline_threshold_bytes must be >= 0, got {inline_threshold_bytes}")
-        if client_buffer_bytes is not None:
-            if client_buffer_bytes <= 0:
-                raise ValueError(f"client_buffer_bytes must be > 0, got {client_buffer_bytes}")
-            if client_buffer_bytes > pool_bytes:
-                raise ValueError(
-                    f"client_buffer_bytes ({client_buffer_bytes}) must be <= client_buffer_pool_bytes ({pool_bytes})"
-                )
-            if client_buffer_bytes > server_buffer_bytes:
-                raise ValueError(
-                    f"client_buffer_bytes ({client_buffer_bytes}) must be <= "
-                    f"server_buffer_bytes ({server_buffer_bytes})"
-                )
-
+        common = parse_common_rdma_settings(nixl_conf)
         return cls(
             owner_id=owner_id,
             backends=backends,
-            local_hostname=nixl_conf.get("local_hostname"),
             devices=_normalize_device_spec(nixl_conf.get("devices")),
             affinity_plan=affinity_plan,
-            client_buffer_pool_bytes=pool_bytes,
-            client_buffer_bytes=client_buffer_bytes,
-            server_buffer_bytes=server_buffer_bytes,
-            inline_threshold_bytes=inline_threshold_bytes,
-            request_timeout_s=timeout,
-            confirm_grace_timeout_s=grace,
             agent_factory=agent_factory,
+            **common,
         )
-
-    @property
-    def max_frame_bytes(self) -> int:
-        """Return the signaling frame cap, auto-scaling above ``inline_threshold_bytes``."""
-        return max(DEFAULT_MAX_FRAME_BYTES, self.inline_threshold_bytes + 16 * 1024 * 1024)
-
-    @property
-    def effective_client_buffer_bytes(self) -> int:
-        """Return the per-request client buffer size (matches ``server_buffer_bytes`` capped by pool)."""
-        if self.client_buffer_bytes is not None:
-            return self.client_buffer_bytes
-        return min(self.server_buffer_bytes, self.client_buffer_pool_bytes)
 
 
 def default_nixl_agent_factory(agent_name: str, cfg: NixlSettings) -> NixlAgentProtocol:
@@ -337,21 +255,6 @@ def default_nixl_agent_factory(agent_name: str, cfg: NixlSettings) -> NixlAgentP
     return agent
 
 
-def _memlock_hint(requested_bytes: int) -> str:
-    """Return an actionable memlock hint if ``RLIMIT_MEMLOCK`` is below ``requested_bytes``."""
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_MEMLOCK)
-    except (OSError, ValueError):
-        return ""
-    if soft != resource.RLIM_INFINITY and soft < requested_bytes:
-        return (
-            f" (RLIMIT_MEMLOCK soft={soft} B / hard={hard} B < requested {requested_bytes} B; "
-            "configure `ulimit -l unlimited`, grant container IPC_LOCK, or lower client_buffer_pool_bytes / "
-            "server_buffer_bytes)"
-        )
-    return ""
-
-
 def create_nixl_registered_pool(
     agent: NixlAgentProtocol,
     *,
@@ -375,7 +278,7 @@ def create_nixl_registered_pool(
         except Exception as exc:
             raise RuntimeError(
                 f"NIXL agent.register_memory failed (ptr={hex(ptr)}, size={size}, backends={backends_list}): "
-                f"{exc}{_memlock_hint(size)}"
+                f"{exc}{memlock_hint(size)}"
             ) from exc
         reg_handles[ptr] = reg
 
@@ -398,17 +301,13 @@ def create_nixl_registered_pool(
     )
 
 
-def init_agent_and_pool(
+def init_agent(
     cfg: NixlSettings,
     *,
     role: str,
     device_hint: Sequence[str] | str | None,
-    numa_node: int | None,
-    pool_capacity_bytes: int,
-    slot_bytes: int | None = None,
-    max_isolated_slots: int | None = None,
-) -> tuple[NixlAgentProtocol, str, RegisteredBufferPool]:
-    """Initialize one NIXL agent (honoring optional UCX device affinity) and its staging pool."""
+) -> tuple[NixlAgentProtocol, str]:
+    """Initialize one NIXL agent with optional UCX device affinity."""
     factory = cfg.agent_factory or default_nixl_agent_factory
     agent_name = f"tq_{role}_{uuid4().hex}"
     effective_devices: Sequence[str] | str | None = (
@@ -447,27 +346,16 @@ def init_agent_and_pool(
                 else:
                     os.environ["UCX_NET_DEVICES"] = prev_ucx_devices
 
-    pool = create_nixl_registered_pool(
-        agent,
-        backends=cfg.backends,
-        capacity_bytes=pool_capacity_bytes,
-        slot_bytes=slot_bytes,
-        numa_node=numa_node,
-        max_isolated_slots=max_isolated_slots,
-    )
     logger.info(
-        "[%s]: initialized NIXL %s (agent=%s, backends=%s, ucx_devices=%r, numa=%s, registered_mb=%.1f, "
-        "slots=%d, slot_mb=%.1f, server_buf_mb=%.1f, inline_kb=%.1f)",
+        "[%s]: initialized NIXL %s (agent=%s, backends=%s, ucx_devices=%r, numa=%s, "
+        "server_buf_mb=%.1f, inline_kb=%.1f)",
         cfg.owner_id,
         role,
         agent_name,
         list(cfg.backends),
         ucx_devices or os.environ.get("UCX_NET_DEVICES") or "",
-        numa_node,
-        pool_capacity_bytes / (1024 * 1024),
-        pool.num_slots,
-        pool.slot_bytes / (1024 * 1024),
+        cfg.numa_node,
         cfg.server_buffer_bytes / (1024 * 1024),
         cfg.inline_threshold_bytes / 1024,
     )
-    return agent, agent_name, pool
+    return agent, agent_name

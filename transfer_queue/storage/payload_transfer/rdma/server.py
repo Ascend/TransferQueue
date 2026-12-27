@@ -13,17 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Server-side passive NIXL endpoint for one SimpleStorageUnit.
+"""Shared passive single-window RDMA server state machine for SimpleStorageUnits.
 
 - Pre-registers one fixed staging buffer (``server_buffer_bytes``) via ``RegisteredBufferPool`` and
   serves PUT/UPDATE/GET requests serially over that window.
-- Only clients initiate one-sided NIXL WRITE (PUT/UPDATE) and READ (GET); the StorageUnit never
-  loads client remote metadata, so crashing or respawning clients leak zero per-peer state on the SU.
-- The server's NIXL agent metadata (UCX endpoint + active window rkey) travels lazily inside
-  ``WindowReady.remote_meta`` once per TCP connection and whenever a replacement window is allocated.
+- Only clients initiate one-sided RDMA WRITE (PUT/UPDATE) and READ (GET); StorageUnits never hold
+  per-client RDMA registrations, so crashing or respawning clients leak zero per-peer state.
+- Optional engine-specific remote metadata (e.g. NIXL agent/rkey metadata) is exported via
+  ``RdmaServerEngine.export_window_metadata()`` and attached lazily to ``WindowReady.remote_meta``
+  once per TCP connection and whenever a replacement staging window is allocated.
 - If confirmation is lost after exposing the window (client disconnect or grace timeout), the server
   permanently isolates that window until process exit and allocates a fresh replacement window
-  (up to ``SERVER_MAX_ISOLATED_BUFFERS``), refreshing ``WindowReady.remote_meta`` for subsequent requests.
+  (up to ``SERVER_MAX_ISOLATED_BUFFERS``), refreshing metadata for subsequent requests.
 """
 
 from __future__ import annotations
@@ -33,11 +34,11 @@ import collections
 import concurrent.futures
 import enum
 import functools
-import os
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from transfer_queue.storage.payload_transfer.base import (
     Operation,
@@ -53,15 +54,11 @@ from transfer_queue.storage.payload_transfer.codec import (
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError
-from transfer_queue.storage.payload_transfer.nixl.utils import (
-    DEFAULT_NIXL_MAX_PENDING_REQUESTS,
-    NixlAgentProtocol,
-    NixlSettings,
-    apply_explicit_device_ports,
-    create_nixl_registered_pool,
-    init_agent_and_pool,
+from transfer_queue.storage.payload_transfer.rdma.config import (
+    DEFAULT_RDMA_MAX_PENDING_REQUESTS,
+    RdmaSettings,
 )
-from transfer_queue.storage.payload_transfer.signaling import (
+from transfer_queue.storage.payload_transfer.rdma.signaling import (
     DEFAULT_STREAM_READER_LIMIT,
     ErrorResp,
     FinalResp,
@@ -77,12 +74,32 @@ from transfer_queue.storage.payload_transfer.signaling import (
 from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
-from transfer_queue.utils.zmq_utils import get_node_ip_address
 
 logger = get_logger(__name__)
 
 # Maximum isolated replacement staging buffers per StorageUnit on unconfirmed client failures.
 SERVER_MAX_ISOLATED_BUFFERS = 8
+
+
+class RdmaServerEngine(Protocol):
+    """Thin backend engine hook plugged into ``RdmaServer``."""
+
+    backend_name: str
+    label: str
+    bind_host: str
+    remote_endpoint_id: str
+
+    def allocate_pool(self) -> RegisteredBufferPool:
+        """Allocate a fresh single-slot staging pool owned by the server."""
+
+    def export_window_metadata(self) -> bytes | None:
+        """Return optional remote connection/rkey metadata to attach to ``WindowReady``, or ``None``."""
+
+    def peer_address(self, host: str, port: int) -> dict[str, Any]:
+        """Build the ``PayloadPeerInfo.address`` dict advertised for this StorageUnit."""
+
+    def close(self) -> None:
+        """Release references to the underlying native engine after staging pools are closed."""
 
 
 class _ExposeStatus(enum.Enum):
@@ -114,66 +131,28 @@ class _ActiveLease:
     wait_fut: asyncio.Future[WindowAck | None] | None = None
 
 
-class NixlServer:
-    """Single-lane passive NIXL server backed by one fixed pre-registered staging window."""
+class RdmaServer:
+    """Single-lane passive RDMA server backed by one fixed pre-registered staging window."""
 
-    def __init__(self, cfg: NixlSettings, *, handle: StorageHandler, address: Any = None) -> None:
+    def __init__(self, cfg: RdmaSettings, engine: RdmaServerEngine, *, handle: StorageHandler) -> None:
         self._cfg = cfg
+        self._engine = engine
+        self._label = engine.label
         self._handle = handle
         self._shutdown_lock = threading.Lock()
         self._state_lock = threading.Lock()
         self._closed = False
         self._fatal_reason: str | None = None
 
-        explicit_devices = cfg.devices or os.environ.get("TQ_RDMA_DEVICES")
-        device_hint: tuple[str, ...] | str | None = (
-            apply_explicit_device_ports(cfg.affinity_plan.nic_devices, explicit_devices)
-            if cfg.affinity_plan is not None and cfg.affinity_plan.nic_devices
-            else cfg.devices
-        )
-        numa_node = cfg.affinity_plan.numa_node if cfg.affinity_plan is not None else None
-        bind_host = self._resolve_bind_host(address)
-
         self._window_bytes = cfg.server_buffer_bytes
-        self._numa_node = numa_node
-        self._agent: NixlAgentProtocol | None = None
         self._pool: RegisteredBufferPool | None = None
         self._window_lease: BufferLease | None = None
+        self._window_metadata: bytes | None = None
+        self._window_meta_version: int = 1
         self._isolated_buffer_count = 0
 
-        self._agent, self._agent_name, self._pool = init_agent_and_pool(
-            cfg,
-            role="server",
-            device_hint=device_hint,
-            numa_node=numa_node,
-            pool_capacity_bytes=self._window_bytes,
-            slot_bytes=self._window_bytes,
-        )
-        try:
-            self._window_lease = self._pool.acquire(timeout=0.0)
-            self._window_metadata: bytes = self._agent.get_agent_metadata()
-            self._window_meta_version: int = 1
-        except BaseException:
-            if self._window_lease is not None:
-                self._window_lease.release()
-                self._window_lease = None
-            self._pool.close()
-            self._pool = None
-            raise
-
-        worker_threads = min(TQ_NUM_THREADS, CPU_COUNT)
-        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
-            worker_threads = min(worker_threads, len(cfg.affinity_plan.cpu_set))
-        self._worker_executor = concurrent.futures.ThreadPoolExecutor(
-            max_workers=1,
-            thread_name_prefix=f"tq-nixl-srv-work-{cfg.owner_id}",
-            initializer=functools.partial(
-                set_pytorch_auto_parallel_threads,
-                target_num_threads=max(1, worker_threads),
-                info=f"[{cfg.owner_id}] nixl_srv_worker",
-            ),
-        )
-        self._bind_host = bind_host
+        self._worker_executor: concurrent.futures.ThreadPoolExecutor | None = None
+        self._bind_host = engine.bind_host
         self._loop: asyncio.AbstractEventLoop | None = None
         self._stop_event: asyncio.Event | None = None
         self._queue_event: asyncio.Event | None = None
@@ -184,31 +163,44 @@ class NixlServer:
         self._next_lease_id = 1
         self._thread: threading.Thread | None = None
 
+        worker_threads = min(TQ_NUM_THREADS, CPU_COUNT)
+        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
+            worker_threads = min(worker_threads, len(cfg.affinity_plan.cpu_set))
+        tag = engine.backend_name
         try:
+            self._pool, self._window_lease, self._window_metadata = self._allocate_window()
+            self._worker_executor = concurrent.futures.ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix=f"tq-{tag}-srv-work-{cfg.owner_id}",
+                initializer=functools.partial(
+                    set_pytorch_auto_parallel_threads,
+                    target_num_threads=max(1, worker_threads),
+                    info=f"[{cfg.owner_id}] {tag}_srv_worker",
+                ),
+            )
             self._port = self._start_signaling_thread()
+            self.peer_info = PayloadPeerInfo(
+                backend=engine.backend_name,
+                address=engine.peer_address(self._bind_host, self._port),
+            )
         except BaseException:
             self.shutdown()
             raise
 
-        self.peer_info = PayloadPeerInfo(
-            backend="nixl",
-            address={
-                "host": bind_host,
-                "port": self._port,
-                "agent": self._agent_name,
-                "backends": list(cfg.backends),
-            },
-        )
+    def _allocate_window(self) -> tuple[RegisteredBufferPool, BufferLease, bytes | None]:
+        with ExitStack() as rollback:
+            pool = self._engine.allocate_pool()
+            rollback.callback(pool.close)
+            lease = pool.acquire(timeout=0.0)
+            rollback.callback(lease.release)
+            metadata = self._engine.export_window_metadata()
+            rollback.pop_all()
+            return pool, lease, metadata
 
     @property
-    def agent(self) -> NixlAgentProtocol | None:
-        """Return the underlying NIXL agent, if active."""
-        return self._agent
-
-    @property
-    def agent_name(self) -> str:
-        """Return this server's NIXL agent name."""
-        return self._agent_name
+    def engine_adapter(self) -> RdmaServerEngine:
+        """Return the backend engine adapter plugged into this server."""
+        return self._engine
 
     @property
     def buffer_pool(self) -> RegisteredBufferPool | None:
@@ -222,10 +214,10 @@ class NixlServer:
 
     @property
     def window_address(self) -> int:
-        """Return the active fixed registered NIXL base address for this StorageUnit."""
+        """Return the active fixed registered RDMA base address for this StorageUnit."""
         lease = self._window_lease
         if lease is None:
-            raise TransferError("NIXL server staging window is not available", transient=False)
+            raise TransferError(f"{self._label} server staging window is not available", transient=False)
         return lease.ptr
 
     @property
@@ -233,22 +225,6 @@ class NixlServer:
         """Return the count of permanently isolated staging buffers after unconfirmed client failures."""
         with self._state_lock:
             return self._isolated_buffer_count
-
-    def _resolve_bind_host(self, address: Any) -> str:
-        host: str | None = None
-        if self._cfg.local_hostname and self._cfg.local_hostname.strip():
-            host = self._cfg.local_hostname.strip()
-        elif isinstance(address, str) and address.strip():
-            host = address.strip()
-        else:
-            addr_ip = getattr(address, "ip", None)
-            if isinstance(addr_ip, str) and addr_ip.strip():
-                host = addr_ip.strip()
-        if host is None:
-            host = get_node_ip_address()
-        if host.startswith("[") and host.endswith("]"):
-            host = host[1:-1]
-        return host
 
     def _signal_loop_stop(self) -> None:
         loop, stop_event = self._loop, self._stop_event
@@ -270,9 +246,11 @@ class NixlServer:
         with self._state_lock:
             if self._fatal_reason is not None:
                 return TransferError(self._fatal_reason, transient=False)
-            self._fatal_reason = f"[{self._cfg.owner_id}]: NIXL server fatal: {reason}"
+            self._fatal_reason = f"[{self._cfg.owner_id}]: {self._label} server fatal: {reason}"
             msg = self._fatal_reason
-        logger.error("[%s]: NIXL server entering FATAL state: %s", self._cfg.owner_id, reason)
+        logger.error("[%s]: %s server entering FATAL state: %s", self._cfg.owner_id, self._label, reason)
+        # Keep the TCP listener alive until shutdown() so queued and subsequent client requests receive
+        # a non-transient ErrorResp with the exact fatal cause in 1 RTT instead of ConnectionRefusedError.
         self._wake_queue()
         return TransferError(msg, transient=False)
 
@@ -289,6 +267,7 @@ class NixlServer:
                 self._isolated_buffer_count += 1
             isolated_count = self._isolated_buffer_count
 
+        # Isolate before closing so the arena (and native engine via unregister closure) stays pinned until exit.
         if old_lease is not None:
             old_lease.isolate()
         if old_pool is not None:
@@ -305,27 +284,8 @@ class NixlServer:
             )
             return
 
-        agent = self._agent
-        if agent is None:
-            self._trigger_fatal(f"{reason}; NIXL agent unavailable for replacement")
-            return
         try:
-            new_pool = create_nixl_registered_pool(
-                agent,
-                backends=self._cfg.backends,
-                capacity_bytes=self._window_bytes,
-                slot_bytes=self._window_bytes,
-                numa_node=self._numa_node,
-            )
-            new_lease: BufferLease | None = None
-            try:
-                new_lease = new_pool.acquire(timeout=0.0)
-                new_metadata = agent.get_agent_metadata()
-            except BaseException:
-                if new_lease is not None:
-                    new_lease.release()
-                new_pool.close()
-                raise
+            new_pool, new_lease, new_metadata = self._allocate_window()
         except BaseException as exc:
             self._trigger_fatal(f"{reason}; failed to allocate replacement window: {type(exc).__name__}: {exc}")
             return
@@ -341,8 +301,9 @@ class NixlServer:
             self._window_meta_version += 1
 
         logger.error(
-            "[%s]: isolated unconfirmed NIXL SU buffer #%d/%d (old_addr=%s); allocated replacement (new_addr=%s): %s",
+            "[%s]: isolated unconfirmed %s SU buffer #%d/%d (old_addr=%s); allocated replacement (new_addr=%s): %s",
             self._cfg.owner_id,
+            self._label,
             isolated_count,
             SERVER_MAX_ISOLATED_BUFFERS,
             hex(old_lease.ptr) if old_lease is not None else "none",
@@ -352,6 +313,7 @@ class NixlServer:
 
     @staticmethod
     def _force_close_conn(conn: _ServerConn) -> None:
+        # close() waits for queued writes even when the peer has stopped reading.
         conn.closed = True
         try:
             conn.writer.transport.abort()
@@ -364,12 +326,6 @@ class NixlServer:
         bound_port: list[int] = []
 
         def thread_main() -> None:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-            self._loop = loop
-            self._stop_event = asyncio.Event()
-            self._queue_event = asyncio.Event()
-
             async def serve() -> None:
                 server = await asyncio.start_server(
                     self._handle_connection,
@@ -384,7 +340,9 @@ class NixlServer:
                     await self._stop_event.wait()  # type: ignore[union-attr]
                 finally:
                     server.close()
-                    msg = self._fatal_reason if self._fatal_reason is not None else "NIXL server shutting down"
+                    msg = (
+                        self._fatal_reason if self._fatal_reason is not None else f"{self._label} server shutting down"
+                    )
                     await self._drain_queue_with_error(msg)
                     if (
                         self._active is not None
@@ -402,7 +360,11 @@ class NixlServer:
                     await server.wait_closed()
 
             try:
-                loop.run_until_complete(serve())
+                self._loop = asyncio.new_event_loop()
+                asyncio.set_event_loop(self._loop)
+                self._stop_event = asyncio.Event()
+                self._queue_event = asyncio.Event()
+                self._loop.run_until_complete(serve())
             except BaseException as exc:
                 if not ready.is_set():
                     startup_err.append(exc)
@@ -410,9 +372,12 @@ class NixlServer:
                 else:
                     self._trigger_fatal(f"signaling loop crashed: {type(exc).__name__}: {exc}")
             finally:
-                loop.close()
+                if self._loop is not None:
+                    self._loop.close()
 
-        self._thread = threading.Thread(target=thread_main, name=f"tq-nixl-srv-sig-{self._cfg.owner_id}", daemon=True)
+        self._thread = threading.Thread(
+            target=thread_main, name=f"tq-{self._engine.backend_name}-srv-sig-{self._cfg.owner_id}", daemon=True
+        )
         self._thread.start()
         ready.wait()
         if startup_err:
@@ -479,7 +444,9 @@ class NixlServer:
         except (asyncio.IncompleteReadError, ConnectionError, OSError, asyncio.CancelledError):
             pass
         except Exception as exc:
-            logger.warning("[%s]: NIXL server conn %d closed on protocol error: %s", self._cfg.owner_id, conn_id, exc)
+            logger.warning(
+                "[%s]: %s server conn %d closed on protocol error: %s", self._cfg.owner_id, self._label, conn_id, exc
+            )
         finally:
             conn.closed = True
             self._queue = collections.deque(item for item in self._queue if item.conn.conn_id != conn.conn_id)
@@ -504,9 +471,9 @@ class NixlServer:
             return
 
         if isinstance(msg, PutReq | GetReq):
-            if len(self._queue) >= DEFAULT_NIXL_MAX_PENDING_REQUESTS:
+            if len(self._queue) >= DEFAULT_RDMA_MAX_PENDING_REQUESTS:
                 await self._send_error(
-                    conn, f"Server pending queue full ({DEFAULT_NIXL_MAX_PENDING_REQUESTS})", transient=True
+                    conn, f"Server pending queue full ({DEFAULT_RDMA_MAX_PENDING_REQUESTS})", transient=True
                 )
                 return
             timeout_s = (
@@ -564,7 +531,7 @@ class NixlServer:
                 else:
                     await self._run_get(item)
             except Exception as exc:
-                logger.exception("[%s]: unexpected NIXL server error", self._cfg.owner_id)
+                logger.exception("[%s]: unexpected %s server error", self._cfg.owner_id, self._label)
                 await self._send_error(item.conn, f"Server processor failed: {type(exc).__name__}: {exc}")
             finally:
                 self._active = None
@@ -577,7 +544,7 @@ class NixlServer:
         self._next_lease_id += 1
         return lid
 
-    def _snapshot_window(self) -> tuple[BufferLease | None, bytes, int]:
+    def _snapshot_window(self) -> tuple[BufferLease | None, bytes | None, int]:
         with self._state_lock:
             return self._window_lease, self._window_metadata, self._window_meta_version
 
@@ -669,7 +636,7 @@ class NixlServer:
         if self._fatal_reason is not None:
             raise TransferError(self._fatal_reason, transient=False)
         if self._closed:
-            raise TransferError("NIXL server is shut down", transient=False)
+            raise TransferError(f"{self._label} server is shut down", transient=False)
         return self._handle(header, data)
 
     def _exec_inline_put(self, msg: PutReq) -> FinalResp:
@@ -712,7 +679,7 @@ class NixlServer:
             return
         window_lease, win_meta, win_ver = self._snapshot_window()
         if window_lease is None or window_lease.isolated:
-            await self._send_error(conn, "NIXL server fixed window is unavailable")
+            await self._send_error(conn, f"{self._label} server fixed window is unavailable")
             return
 
         try:
@@ -735,12 +702,12 @@ class NixlServer:
             lease_id = self._next_lease()
             ready_msg = WindowReady(
                 lease_id=lease_id,
-                segment=self._agent_name,
+                segment=self._engine.remote_endpoint_id,
                 addr=window_lease.ptr,
                 window_len=win_len,
                 total_bytes=msg.total_bytes,
                 is_last=(remaining <= win_len),
-                remote_meta=win_meta if conn.sent_meta_version != win_ver else None,
+                remote_meta=win_meta if (win_meta is not None and conn.sent_meta_version != win_ver) else None,
             )
             status, ack = await self._expose_and_wait_ack(
                 conn, lease_id, ready_msg, win_ver, deadline, msg.confirm_grace_s
@@ -855,7 +822,7 @@ class NixlServer:
                 return
             window_lease, win_meta, win_ver = self._snapshot_window()
             if window_lease is None or window_lease.isolated:
-                await self._send_error(conn, "NIXL server fixed window is unavailable")
+                await self._send_error(conn, f"{self._label} server fixed window is unavailable")
                 return
 
             offset = 0
@@ -878,14 +845,14 @@ class NixlServer:
                 lease_id = self._next_lease()
                 ready_msg = WindowReady(
                     lease_id=lease_id,
-                    segment=self._agent_name,
+                    segment=self._engine.remote_endpoint_id,
                     addr=window_lease.ptr,
                     window_len=chunk_len,
                     total_bytes=plan.total_bytes,
                     is_last=is_last,
                     stream_meta=layout if first else None,
                     meta=meta_bytes if first else None,
-                    remote_meta=win_meta if conn.sent_meta_version != win_ver else None,
+                    remote_meta=win_meta if (win_meta is not None and conn.sent_meta_version != win_ver) else None,
                 )
                 status, ack = await self._expose_and_wait_ack(
                     conn, lease_id, ready_msg, win_ver, deadline, msg.confirm_grace_s
@@ -925,7 +892,8 @@ class NixlServer:
             thread_exited = not self._thread.is_alive()
         self._thread = None
 
-        self._worker_executor.shutdown(wait=True, cancel_futures=True)
+        if self._worker_executor is not None:
+            self._worker_executor.shutdown(wait=True, cancel_futures=True)
 
         with self._state_lock:
             can_release = thread_exited and self._fatal_reason is None and self._active is None
@@ -941,4 +909,4 @@ class NixlServer:
                 lease.isolate()
         if pool is not None:
             pool.close()
-        self._agent = None
+        self._engine.close()
