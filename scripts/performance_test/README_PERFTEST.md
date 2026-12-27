@@ -265,13 +265,16 @@ python perftest.py --backend_config=perftest_config.yaml --backend=SimpleStorage
 
 ## Output Format
 
-The test prints:
-- Total data size
-- PUT time and throughput
-- GET time and throughput
-- Total round-trip throughput
+Each TransferQueue iteration reports two timings per operation in the log and CSV.
 
-Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per second).
+- **Actor time** measures the storage call. The writer times `kv_batch_put`. The reader times `kv_batch_get` until the result is ready, before releasing it. GPU runs without GDR include the existing host-to-device copies and CUDA synchronization.
+- **Driver time** measures the complete Ray call, from submitting the actor method through `ray.get`. This includes scheduling, RPC overhead and any result cleanup before the reader returns. The difference between driver and actor time includes all of these costs.
+
+PUT, GET and Total throughput use actor times. Total counts the payload twice and divides by `put_time + get_time`. Data generation, LIST, DELETE and the pauses between operations are outside these timings.
+
+Older TransferQueue CSVs without the two `driver_*` columns used driver time for throughput. Keep those runs separate when plotting. To reproduce the old calculation on a new run, use `driver_put_time` and `driver_get_time` as the denominators. The standalone Ray baseline still times the full RPC because Ray carries the payload in the method arguments and return value.
+
+The benchmark divides bytes by `1024**3`. The existing GB and Gb/s labels correspond to GiB and Gibit/s.
 
 ### CSV Columns
 
@@ -284,9 +287,11 @@ Throughput is shown in both Gb/s (gigabits per second) and GB/s (gigabytes per s
 | `backend` | Storage backend name |
 | `device` | Device type |
 | `use_gdr` | Whether GPUDirect RDMA is enabled (`perftest.py` only) |
-| `total_data_size_gb` | Data size in GB |
-| `put_time` | PUT duration (seconds) |
-| `get_time` | GET duration (seconds) |
-| `put_gbit_per_sec` | PUT throughput (Gbps) |
-| `get_gbit_per_sec` | GET throughput (Gbps) |
-| `total_gbit_per_sec` | Round-trip total throughput (Gbps) |
+| `total_data_size_gb` | Payload size in GiB |
+| `put_time` | Writer PUT duration in seconds |
+| `get_time` | Reader time until the batch is ready, in seconds |
+| `put_gbit_per_sec` | PUT throughput in Gibit/s |
+| `get_gbit_per_sec` | GET throughput in Gibit/s |
+| `total_gbit_per_sec` | Round-trip throughput in Gibit/s |
+| `driver_put_time` | End-to-end PUT duration in seconds (`perftest.py` only) |
+| `driver_get_time` | End-to-end GET duration in seconds (`perftest.py` only) |

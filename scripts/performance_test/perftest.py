@@ -340,13 +340,15 @@ class TQClientActor:
         )
         self.test_data = data
 
-    def put(self, partition_id: str, *, verify: bool = False) -> tuple[list[str], dict[str, list[bytes]]] | None:
-        """Put data to storage using kv_batch_put."""
+    def put(self, partition_id: str, *, verify: bool = False) -> float | tuple[list[str], dict[str, list[bytes]]]:
+        """Return the writer's PUT duration in seconds or the source digests for verification."""
         expected = _row_digests(self.test_data, self.test_keys) if verify else None
+        start = time.perf_counter()
         tq.kv_batch_put(keys=self.test_keys, partition_id=partition_id, fields=self.test_data)
-        if verify:
+        if expected is not None:
             self.test_data = None
-        return expected
+            return expected
+        return time.perf_counter() - start
 
     def list_keys(self, partition_id: str) -> list[str]:
         """List keys in a partition using kv_list."""
@@ -357,10 +359,11 @@ class TQClientActor:
 
     def get_data(
         self, partition_id: str, keys: list[str] | None = None, move_to_gpu: bool = False, *, verify: bool = False
-    ) -> tuple[list[str], dict[str, list[bytes]]] | None:
-        """Get data from storage using kv_batch_get."""
+    ) -> float | tuple[list[str], dict[str, list[bytes]]]:
+        """Return seconds until the batch is ready, including requested H2D, or its verification digests."""
         if keys is None:
             keys = self.test_keys
+        start = time.perf_counter()
         result = tq.kv_batch_get(keys=keys, partition_id=partition_id)
         if verify:
             return _row_digests(result, keys)
@@ -370,7 +373,8 @@ class TQClientActor:
             for t in cpu_tensors:
                 t.to(self.gdr_device)
             torch.cuda.synchronize()
-        return None
+        # Evaluate the duration while the reader still owns the result. Releasing it can be expensive.
+        return time.perf_counter() - start
 
     def delete(self, partition_id: str, keys: list[str] | None = None) -> None:
         """Delete data from storage using kv_clear."""
@@ -711,9 +715,8 @@ class TQThroughputTester:
         # PUT operation using kv_batch_put
         logger.info("Starting PUT operation (kv_batch_put)...")
         start_put = time.perf_counter()
-        ray.get(self.writer.put.remote(partition_id=partition_id))
-        end_put = time.perf_counter()
-        put_time = end_put - start_put
+        put_time = ray.get(self.writer.put.remote(partition_id=partition_id))
+        driver_put_time = time.perf_counter() - start_put
         put_gbit_per_sec = (self.total_data_size_gb * 8) / put_time
         put_gbyte_per_sec = self.total_data_size_gb / put_time
 
@@ -729,9 +732,8 @@ class TQThroughputTester:
         move_to_gpu = self.device == "gpu" and not self.use_gdr
         logger.info("Starting GET_DATA operation (kv_batch_get)...")
         start_get_data = time.perf_counter()
-        ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
-        end_get_data = time.perf_counter()
-        get_time = end_get_data - start_get_data
+        get_time = ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
+        driver_get_time = time.perf_counter() - start_get_data
         get_gbit_per_sec = (self.total_data_size_gb * 8) / get_time
         get_gbyte_per_sec = self.total_data_size_gb / get_time
 
@@ -752,8 +754,8 @@ class TQThroughputTester:
         logger.info(f"Device: {self.device}")
         logger.info(f"GDR: {self.use_gdr}")
         logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
-        logger.info(f"PUT Time: {put_time:.8f}s")
-        logger.info(f"GET Time: {get_time:.8f}s")
+        logger.info(f"PUT Time: {put_time:.8f}s (actor), {driver_put_time:.8f}s (driver)")
+        logger.info(f"GET Time: {get_time:.8f}s (actor), {driver_get_time:.8f}s (driver)")
         logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gb/s ({put_gbyte_per_sec:.8f} GB/s)")
         logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gb/s ({get_gbyte_per_sec:.8f} GB/s)")
         logger.info(f"Total Throughput: {total_gbit_per_sec:.8f} Gb/s ({total_gbyte_per_sec:.8f} GB/s)")
@@ -779,6 +781,8 @@ class TQThroughputTester:
             "put_gbit_per_sec": put_gbit_per_sec,
             "get_gbit_per_sec": get_gbit_per_sec,
             "total_gbit_per_sec": total_gbit_per_sec,
+            "driver_put_time": driver_put_time,
+            "driver_get_time": driver_get_time,
         }
 
     def close(self) -> None:
