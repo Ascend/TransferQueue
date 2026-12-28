@@ -24,7 +24,7 @@ from tensordict import NonTensorStack, TensorDict
 
 from transfer_queue import TransferQueueClient
 from transfer_queue.client import AsyncTransferQueueClient
-from transfer_queue.metadata import BatchMeta
+from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import (
     ZMQMessage,
@@ -428,7 +428,7 @@ def client_setup(mock_controller, mock_storage):
 
         # Mock all storage manager methods to avoid real ZMQ operations
         async def mock_put_data(data, metadata, data_parser=None):
-            pass  # Just pretend to store the data
+            return extract_field_schema(data)
 
         async def mock_get_data(metadata):
             # Return the test data when requested
@@ -461,8 +461,11 @@ def test_put_and_get_data(client_setup):
     """Test basic put and get operations"""
     client, _, _ = client_setup
 
-    # Test put operation
-    client.put(data=TEST_DATA, partition_id="0")
+    seq = TEST_DATA["variable_length_sequences"]
+    with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
+        written = client.put(data=TEST_DATA, partition_id="0")
+        unbind.assert_called_once()
+    assert written.field_schema["variable_length_sequences"]["per_sample_shapes"] == [(3,), (4,), (2,)]
 
     # Get metadata for retrieving data
     metadata = client.get_meta(

@@ -21,7 +21,7 @@ import torch
 from tensordict import TensorDict
 
 from transfer_queue.metadata import BatchMeta
-from transfer_queue.storage.managers.base import KVStorageManager
+from transfer_queue.storage.managers.base import KVStorageManager, prepare_write_fields
 
 
 def test_close_is_quiet_when_config_is_rejected_before_super_init():
@@ -170,7 +170,7 @@ def test_generate_values(test_data):
     Test whether _generate_values can flatten the TensorDict into an ordered list of tensors,
     using field_name as the primary key and global_index as the secondary key.
     """
-    values = KVStorageManager._generate_values(test_data["data"])
+    values = KVStorageManager._generate_values(prepare_write_fields(test_data["data"], test_data["metadata"].size))
     expected_length = len(test_data["field_names"]) * len(test_data["global_indexes"])  # 12
     expected_values = [
         [1, 2, 3, 4, 5],
@@ -207,7 +207,7 @@ def test_merge_tensors_to_tensordict(mock_create, test_data):
     assert manager._multi_threads_executor is None
 
     # Generate values
-    values = manager._generate_values(test_data["data"])
+    values = manager._generate_values(prepare_write_fields(test_data["data"], test_data["metadata"].size))
 
     # Reconstruct TensorDict
     reconstructed = manager._merge_tensors_to_tensordict(test_data["metadata"], values)
@@ -240,7 +240,7 @@ def test_merge_tensors_to_tensordict(mock_create, test_data):
     )
 
     complex_meta = get_meta(complex_data)
-    complex_values = manager._generate_values(complex_data)
+    complex_values = manager._generate_values(prepare_write_fields(complex_data, complex_meta.size))
     complex_tensordict = manager._merge_tensors_to_tensordict(complex_meta, complex_values)
     assert "input_ids" in complex_tensordict
     assert "prompt" in complex_tensordict
@@ -405,6 +405,26 @@ STORAGE_CLIENT_FACTORY_PATH = "transfer_queue.storage.managers.base.StorageClien
 
 
 @patch.object(KVStorageManager, "_connect_to_controller", lambda self: None)
+def test_nested_put_reuses_rows_for_keys_and_schema(test_data):
+    data, meta = test_data["data"], test_data["metadata"]
+    seq = data["input_ids"]
+    with patch(f"{STORAGE_CLIENT_FACTORY_PATH}.create") as create:
+        create.return_value.put.return_value = None
+        manager = KVStorageManager(controller_info=None, config=test_data["cfg"])
+    try:
+        manager.notify_data_update = AsyncMock(return_value=True)
+        with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
+            schema = asyncio.run(manager.put_data(data, meta))
+            unbind.assert_called_once()
+        keys, values = create.return_value.put.call_args.args
+        assert keys[:3] == ["8@input_ids", "9@input_ids", "10@input_ids"]
+        torch.testing.assert_close(values[:3], list(seq.unbind()))
+        assert schema["input_ids"]["per_sample_shapes"] == [(5,), (4,), (2,)]
+    finally:
+        manager.close()
+
+
+@patch.object(KVStorageManager, "_connect_to_controller", lambda self: None)
 @patch.object(KVStorageManager, "notify_data_update", new_callable=AsyncMock)
 def test_put_data_with_custom_backend_meta_from_storage_client(mock_notify, test_data_for_put_data):
     """Test that put_data correctly processes custom_backend_meta returned by storage client."""
@@ -479,7 +499,9 @@ def test_put_data_without_custom_backend_meta(mock_notify, test_data_for_put_dat
         manager = KVStorageManager(controller_info=MagicMock(), config=config)
 
     # Run put_data
-    asyncio.run(manager.put_data(test_data_for_put_data["data"], test_data_for_put_data["metadata"]))
+    schema = asyncio.run(manager.put_data(test_data_for_put_data["data"], test_data_for_put_data["metadata"]))
+    assert schema == mock_notify.call_args.args[2]
+    assert schema["label"]["shape"] == (1,)
 
     # Verify notify_data_update was called with empty dict for custom_backend_meta
     mock_notify.assert_called_once()

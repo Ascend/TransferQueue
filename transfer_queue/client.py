@@ -450,7 +450,7 @@ class AsyncTransferQueueClient:
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_put"
         ):
-            await self.storage_manager.put_data(data, metadata, data_parser=data_parser)
+            field_schema = await self.storage_manager.put_data(data, metadata, data_parser=data_parser)
 
         await self.async_set_custom_meta(metadata, _validate_tags=False)
 
@@ -458,10 +458,7 @@ class AsyncTransferQueueClient:
             f"[{self.client_id}]: partition {partition_id} put {metadata.size} samples to storage units successfully."
         )
 
-        # update metadata after put
-        metadata = metadata.add_fields(data)
-
-        return metadata
+        return metadata.apply_field_schema(field_schema)
 
     async def async_update(
         self,

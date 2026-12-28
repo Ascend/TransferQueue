@@ -21,10 +21,9 @@ tailored to RDMA staging windows:
 
 1. Row-contiguous strided CPU tensors (such as ``field[su::N]`` from ``SimpleStorageManager``)
    stream directly by row without allocating a full ``.contiguous()`` copy.
-2. Homogeneous CPU ``list[torch.Tensor]`` columns (variable-length ``NestedTensor`` rows and
-   ``GET`` tensor columns) stream zero-copy without ``torch.cat`` or per-row ``pickle`` headers,
-   coalescing adjacent runs on send and reconstructing bounded contiguous slabs via
-   ``serial_utils.split_tensor_list`` on receive.
+2. Jagged CPU columns and homogeneous lists of CPU tensors share the same tensor-list
+   layout. The sender merges adjacent ranges and the receiver can reconstruct bounded
+   contiguous slabs via ``serial_utils.split_tensor_list``.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ import torch
 
 from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
 from transfer_queue.utils import serial_utils
+from transfer_queue.utils.tensor_utils import JaggedColumn
 
 # Target contiguous slab size when reconstructing homogeneous tensor lists on the receiver.
 # Keeps whole rows intact while bounding memory pinned if a subset of rows is later cleared.
@@ -222,23 +222,6 @@ def _copy_strided_into(
         np.copyto(dst_u8[pos:], arr_2d[row_idx, :tail])
 
 
-def _append_coalesced_tensor_segments(
-    rows: list[torch.Tensor],
-    cursor: int,
-    segments: list[tuple[int, int, Any]],
-    owned_views: list[memoryview],
-) -> tuple[int, int]:
-    """Append contiguous zero-copy ``uint8`` views for ``rows``, merging adjacent runs in one storage."""
-    start_cursor = cursor
-    for flat in serial_utils.merge_adjacent_cpu_tensors(rows):
-        mv = memoryview(flat.view(torch.uint8).numpy())
-        owned_views.append(mv)
-        run_bytes = mv.nbytes
-        segments.append((cursor, run_bytes, mv))
-        cursor += run_bytes
-    return cursor, cursor - start_cursor
-
-
 class StreamMeta(TypedDict, total=False):
     """Payload layout shared by planning and decoding. Tuple shapes avoid tracking a list per row."""
 
@@ -311,7 +294,7 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
     """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus zero-copy tensor fast paths."""
     serial_dict: dict[str, Any] = {}
     strided_entries: list[tuple[str, torch.Tensor, np.ndarray, int]] = []
-    tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor]]] = []
+    tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor] | JaggedColumn]] = []
 
     for name, value in data.items():
         if isinstance(value, torch.Tensor):
@@ -319,6 +302,9 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
             if row_2d is not None:
                 strided_entries.append((name, value, row_2d[0], row_2d[1]))
                 continue
+        elif isinstance(value, JaggedColumn):
+            tensor_list_entries.append((name, value.dtype, value))
+            continue
         elif type(value) is list:
             tlist = _try_homogeneous_cpu_tensor_list(value)
             if tlist is not None:
@@ -357,10 +343,19 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
                 cursor += nb
 
         for name, dtype, rows in tensor_list_entries:
-            cursor, total_nb = _append_coalesced_tensor_segments(rows, cursor, segments, owned_views)
+            if isinstance(rows, JaggedColumn):
+                shapes = rows.shapes
+                spans = rows.byte_spans()
+            else:
+                shapes = [tuple(r.shape) for r in rows]
+                spans = (memoryview(t.view(torch.uint8).numpy()) for t in serial_utils.merge_adjacent_cpu_tensors(rows))
+            start = cursor
+            for mv in spans:
+                owned_views.append(mv)
+                segments.append((cursor, mv.nbytes, mv))
+                cursor += mv.nbytes
             dtype_name = str(dtype).removeprefix("torch.")
-            shapes = [tuple(r.shape) for r in rows]
-            stream_meta["tensor_lists"].append((name, dtype_name, shapes, total_nb))
+            stream_meta["tensor_lists"].append((name, dtype_name, shapes, cursor - start))
     except BaseException:
         for mv in owned_views:
             mv.release()

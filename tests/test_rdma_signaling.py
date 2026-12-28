@@ -17,8 +17,9 @@
 
 import msgspec
 import pytest
+import torch
 
-from transfer_queue.storage.payload_transfer.codec import StreamMeta
+from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan
 from transfer_queue.storage.payload_transfer.rdma.signaling import (
     ErrorResp,
     FinalResp,
@@ -30,6 +31,7 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     _decode_message,
     _encode_message,
 )
+from transfer_queue.utils.tensor_utils import JaggedColumn
 
 _LAYOUT = StreamMeta(
     frames=[4],
@@ -58,3 +60,27 @@ def test_signaling_wire_format(msg: SignalingMessage, wire: list) -> None:
     payload = msgspec.msgpack.encode(wire)
     assert _encode_message(msg) == payload
     assert _decode_message(payload) == msg
+
+
+def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
+    """A closed plan must leave the source usable for retries or another shard."""
+    values = torch.arange(18, dtype=torch.bfloat16).reshape(9, 2)
+    seq = torch.nested.nested_tensor_from_jagged(values, torch.tensor([0, 3, 3, 5, 9]))
+    column = JaggedColumn.from_nested(seq)
+    assert column is not None
+    positions = [3, 0, 1, 2, 0]
+    shard = column.select(positions)
+
+    def encode(rows):
+        plan = prepare_payload_plan({"tokens": rows})
+        try:
+            payload = bytearray(plan.total_bytes)
+            plan.write_slice(memoryview(payload), 0, len(payload))
+            return _encode_message(PutReq("PUT", b"", plan.layout, plan.total_bytes)), payload
+        finally:
+            plan.close()
+
+    rows = seq.unbind()
+    expected = encode([rows[i] for i in positions])
+    assert encode(shard) == expected
+    assert encode(shard) == expected

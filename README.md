@@ -75,7 +75,7 @@ In the data plane, we utilize a pluggable design, enabling TransferQueue to inte
 
 Specifically, we provide a `StorageManager` abstraction class that defines the core APIs as follows:
 
-- `async def put_data(self, data: TensorDict, metadata: BatchMeta, data_parser=None) -> None`
+- `async def put_data(self, data: TensorDict, metadata: BatchMeta, data_parser=None) -> FieldSchema` returns the written fields' schema in batch order for the client to reuse.
 - `async def get_data(self, metadata: BatchMeta, data_parser=None, parser_args=None) -> TensorDict`
 - `async def clear_data(self, metadata: BatchMeta, fields: list[str] | None = None) -> None`
 
