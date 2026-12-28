@@ -45,6 +45,7 @@ from transfer_queue.storage.payload_transfer import (
 )
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.serial_utils import PackedCallable
 from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
@@ -71,6 +72,14 @@ TQ_SIMPLE_STORAGE_DUMP_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_DUMP_TIME
 
 
 _SHAREABLE_PARSER_ARG_TYPES = (type(None), bool, int, float, str)
+
+
+async def _pack_callback(fn: Callable) -> PackedCallable:
+    """Serialize once before dispatch, keeping large closures off the event loop."""
+    try:
+        return await asyncio.to_thread(PackedCallable, fn)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to serialize storage callback: {type(exc).__name__}: {exc}") from exc
 
 
 def _parser_arg_identity(parser_arg: Any, pos: int) -> tuple:
@@ -526,6 +535,8 @@ class AsyncSimpleStorageManager(StorageManager):
 
         field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
+        if data_parser is not None and len(routing) > 1:
+            data_parser = await _pack_callback(data_parser)
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             tasks.append(
@@ -579,6 +590,8 @@ class AsyncSimpleStorageManager(StorageManager):
             return {}
 
         routing = self._group_by_hash(metadata.global_indexes)
+        if len(routing) > 1:
+            merge_fn = await _pack_callback(merge_fn)
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             unit_columns = {
@@ -832,6 +845,8 @@ class AsyncSimpleStorageManager(StorageManager):
             for fields, rows in rows_by_fields.items()
             for su_id, group in self._group_by_hash([row.global_index for row in rows]).items()
         ]
+        if data_parser is not None and len(routed_requests) > 1:
+            data_parser = await _pack_callback(data_parser)
         columns = _preallocate_get_fields(metadata, routed_requests) if use_direct_get else {}
         tasks = [
             self._get_from_single_storage_unit(
