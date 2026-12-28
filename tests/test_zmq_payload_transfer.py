@@ -249,7 +249,7 @@ async def test_payload_roundtrip_dense_nested_and_object_fields(monkeypatch):
         )
         update_reply = await client.request(peer_info, update, send={"ragged": [torch.tensor([60])]})
         assert update_reply.payload is None
-        assert tuple(update_reply.meta["stored_shapes"]["ragged"]["shapes"][0]) == (4,)
+        assert ssm._STORED_SHAPES_DECODER.decode(update_reply.meta["stored_shapes"]) == {"ragged": ("int64", [(4,)])}
 
         # Read in reversed sample order and verify earlier tensor views survive later writes.
         get = RequestHeader(Operation.GET, {"global_indexes": [2, 10], "fields": ["dense", "ragged", "text"]})

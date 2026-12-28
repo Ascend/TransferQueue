@@ -46,6 +46,7 @@ from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
+import msgspec
 import numpy as np
 import psutil
 import ray
@@ -172,6 +173,16 @@ def _describe_stored_values(values: list) -> dict[str, Any]:
     if not all(isinstance(v, torch.Tensor) for v in values):
         return {"dtype": None, "shapes": None}
     return {"dtype": values[0].dtype, "shapes": [tuple(v.shape) for v in values]}
+
+
+def _encode_stored_shapes(descriptions: dict[str, dict[str, Any]]) -> bytes:
+    """Keep UPDATE metadata opaque to the transport so the manager can decode shapes directly as tuples."""
+    return msgspec.msgpack.encode(
+        {
+            name: None if field["shapes"] is None else (str(field["dtype"]).removeprefix("torch."), field["shapes"])
+            for name, field in descriptions.items()
+        }
+    )
 
 
 class StorageUnitData:
@@ -1234,7 +1245,7 @@ class SimpleStorageUnit:
                     raise ValueError("merge_plan must describe every update field")
                 with self._storage_lock:
                     stored_shapes = self.storage_data.apply_update(indexes, data, merge_fn, merge_plan)
-                return PayloadReply(meta={"stored_shapes": stored_shapes})
+                return PayloadReply(meta={"stored_shapes": _encode_stored_shapes(stored_shapes)})
             except Exception as exc:
                 missing_key = operation == Operation.GET and isinstance(exc, StorageKeyNotFoundError)
                 if operation == Operation.GET:

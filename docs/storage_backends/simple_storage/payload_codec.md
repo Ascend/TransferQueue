@@ -59,6 +59,8 @@ while offset < total_bytes:
 reply = assembler.finish_get(meta, wire_bytes)
 ```
 
+SimpleStorage encodes the post-merge `stored_shapes` of an UPDATE as one MessagePack byte string in `PayloadReply.meta`. Each field holds a dtype name and a list of row shapes, or `None` for a non-tensor column. Both RDMA and ZMQ forward those bytes unchanged. The manager decodes shapes directly into tuples for schema assembly, avoiding a temporary Python list for every row.
+
 ## Stream Layout (`stream_meta`)
 
 `StreamMeta` describes three contiguous sections of the payload byte stream `[0, total_bytes)`.
