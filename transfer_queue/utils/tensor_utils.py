@@ -18,7 +18,6 @@ import math
 import operator
 import os
 from collections.abc import Iterator
-from dataclasses import dataclass
 from functools import reduce
 from itertools import pairwise
 from typing import Any
@@ -31,15 +30,39 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TQ_LOGGING_LEVEL", logging.WARNING))
 
 
-@dataclass(slots=True)
 class JaggedColumn:
     """CPU jagged rows sharing one values buffer. Offsets count steps along the variable dimension."""
 
-    values: memoryview
-    dtype: torch.dtype
-    step_bytes: int
-    offsets: list[int]
-    shapes: list[tuple[int, ...]]
+    # msgspec would encode a dataclass as a dict, including bytes from other shards.
+    __slots__ = ("values", "dtype", "step_bytes", "offsets", "shapes")
+
+    def __init__(
+        self,
+        values: memoryview,
+        dtype: torch.dtype,
+        step_bytes: int,
+        offsets: list[int],
+        shapes: list[tuple[int, ...]],
+    ):
+        self.values = values
+        self.dtype = dtype
+        self.step_bytes = step_bytes
+        self.offsets = offsets
+        self.shapes = shapes
+
+    def row_buffers(self) -> Iterator[tuple[memoryview, tuple[int, ...]]]:
+        """Yield one byte view per selected row, including empty rows."""
+        step = self.step_bytes
+        for start, shape in zip(self.offsets, self.shapes, strict=True):
+            yield self.values[start * step : (start + shape[0]) * step], shape
+
+    def __reduce__(self):
+        # Whole-message pickle fallback must serialize only this shard, never the shared values buffer.
+        rows = [
+            torch.frombuffer(buf, dtype=self.dtype).view(shape) if buf else torch.empty(shape, dtype=self.dtype)
+            for buf, shape in self.row_buffers()
+        ]
+        return list, (rows,)
 
     @classmethod
     def from_nested(cls, column: Tensor) -> "JaggedColumn | None":

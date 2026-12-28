@@ -45,6 +45,7 @@ from transfer_queue.utils.serial_utils import (
     split_tensor_list,
     validate_metadata_dicts,
 )
+from transfer_queue.utils.tensor_utils import JaggedColumn
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQMessageDecodeError, ZMQRequestType
 
 
@@ -1605,3 +1606,25 @@ class TestPickleFallback:
                 if sock is not None and not sock.closed:
                     sock.close(linger=0)
             ctx.term()
+
+
+def test_jagged_column_matches_row_frames_and_pickles_only_the_selected_rows():
+    """Keep empty and repeated rows in order without sending holes or unselected rows."""
+    values = torch.arange(4096, dtype=torch.bfloat16).view(-1, 2)
+    seq = torch.nested.nested_tensor_from_jagged(
+        values, offsets=torch.tensor([0, 5, 10, 2048]), lengths=torch.tensor([3, 0, 4])
+    )
+    column = JaggedColumn.from_nested(seq)
+    assert column is not None
+    selected = column.select([2, 1, 0, 2])
+    rows = [values[10:14], values[5:5], values[:3], values[10:14]]
+    frames = encode({"seq": selected})
+    assert list(map(bytes, frames)) == list(map(bytes, encode({"seq": rows})))
+    assert len(frames) == 1 + len(rows)
+
+    fallback = encode({"seq": selected, "overflow": 2**80})
+    assert _is_pickle_fallback(fallback[0])
+    assert len(fallback[1]) < values.nbytes
+    restored = decode(fallback)["seq"]
+    torch.testing.assert_close(restored, rows)
+    assert all(t.untyped_storage().nbytes() == t.nbytes for t in restored)

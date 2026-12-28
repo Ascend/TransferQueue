@@ -533,7 +533,7 @@ class AsyncSimpleStorageManager(StorageManager):
 
         logger.debug(f"[{self.storage_manager_id}]: receive put_data request, putting {metadata.size} samples.")
 
-        fields = prepare_write_fields(data, metadata.size, use_jagged=self.payload_transfer.supports_jagged_put)
+        fields = prepare_write_fields(data, metadata.size, use_jagged=True)
         if metadata.size == 0:
             return {}
 
@@ -589,7 +589,7 @@ class AsyncSimpleStorageManager(StorageManager):
         """
         logger.debug(f"[{self.storage_manager_id}]: receive update_data request, updating {metadata.size} samples.")
 
-        fields = prepare_write_fields(values, metadata.size, use_jagged=self.payload_transfer.supports_jagged_put)
+        fields = prepare_write_fields(values, metadata.size, use_jagged=True)
         if metadata.size == 0:
             return {}
 

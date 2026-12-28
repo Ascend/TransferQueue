@@ -36,6 +36,7 @@ from tensordict import NonTensorData, TensorDict
 
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.tensor_utils import JaggedColumn
 
 CUSTOM_TYPE_PICKLE = 1
 CUSTOM_TYPE_CLOUDPICKLE = 2
@@ -253,6 +254,17 @@ class MsgpackEncoder:
         """
         if isinstance(obj, torch.Tensor):
             return self._encode_tensor(obj)
+
+        if isinstance(obj, JaggedColumn):
+            # Keep independent row frames for checkpointing and partial clears.
+            dtype = str(obj.dtype).removeprefix("torch.")
+            buffers = self.aux_buffers
+            rows = []
+            for buf, shape in obj.row_buffers():
+                meta = (dtype, shape, len(buffers))
+                rows.append(msgpack.Ext(CUSTOM_TYPE_TENSOR, pickle.dumps(meta, protocol=pickle.HIGHEST_PROTOCOL)))
+                buffers.append(buf)
+            return rows
 
         if isinstance(obj, PackedTensorList):
             chunks = []

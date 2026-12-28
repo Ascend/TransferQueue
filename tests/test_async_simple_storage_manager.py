@@ -106,8 +106,8 @@ async def test_get_reassembles_mixed_fields_and_independent_repeated_rows_across
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout", [torch.jagged, torch.strided])
-async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
+@pytest.mark.parametrize("layout, unbinds", [(torch.jagged, 0), (torch.strided, 1)])
+async def test_nested_writes_prepare_each_column_once_across_units(monkeypatch, layout, unbinds):
     rows = [torch.arange(3), torch.arange(1), torch.arange(2)]
     seq = torch.nested.as_nested_tensor(rows, layout=layout)
     data = TensorDict({"seq": seq}, batch_size=3)
@@ -115,14 +115,14 @@ async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
         meta = controller.get_metadata(["seq"], "train", mode="insert", batch_size=3).select_samples([2, 0, 1])
         with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
             schema = await manager.put_data(data, meta)
-            unbind.assert_called_once()
+            assert unbind.call_count == unbinds
         assert schema["seq"]["per_sample_shapes"] == [(3,), (1,), (2,)]
 
         # One unit has two rows with different merge decisions, the other just one.
         plan = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True]}}
         with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
             merged = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), plan)
-            unbind.assert_called_once()
+            assert unbind.call_count == unbinds
         assert merged["seq"]["per_sample_shapes"] == [(6,), (1,), (4,)]
         result = await manager.get_data(meta.apply_field_schema(merged))
         torch.testing.assert_close(list(result["seq"].unbind()), [rows[0].repeat(2), rows[1], rows[2].repeat(2)])
@@ -249,7 +249,7 @@ async def mock_async_storage_manager():
         # Mock the manager without actually connecting
         manager = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         manager.storage_manager_id = "test_storage_manager"
-        manager.payload_transfer = Mock(supports_jagged_put=False, supports_direct_get=False)
+        manager.payload_transfer = Mock(supports_direct_get=False)
         manager.config = config
         manager.controller_info = controller_info
         manager.storage_unit_infos = storage_unit_infos
@@ -315,7 +315,6 @@ async def test_callback_serialization_error_precedes_all_writes(mock_async_stora
 async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storage_manager):
     """One shard has only an empty row. The other has adjacent rows and a hole."""
     manager = mock_async_storage_manager
-    manager.payload_transfer.supports_jagged_put = True
     manager.notify_data_update = AsyncMock(return_value=True)
     values = torch.arange(42).reshape(14, 3)[2:]
     seq = torch.nested.nested_tensor_from_jagged(
