@@ -371,7 +371,7 @@ def test_bootstrap_passes_local_rank_per_node(monkeypatch):
     ]
 
 
-def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
+def test_simple_storage_unit_affinity(monkeypatch):
     unit_cls = simple_storage.SimpleStorageUnit.__ray_metadata__.modified_class
     unit = unit_cls.__new__(unit_cls)
     unit.storage_unit_id = "SU_TEST"
@@ -401,36 +401,6 @@ def test_simple_storage_unit_affinity_and_worker_thread_clamp(monkeypatch):
     preserved = unit._init_affinity({"affinity": {"enabled": True}})
     assert preserved == LocalAffinityPlan(numa_node=1, cpu_set=frozenset(), nic_devices=("mlx5_2",))
 
-    # When enabled and applied, _worker_routine clamps PyTorch threads to the unit's CPU count.
     monkeypatch.setattr(PayloadTransferFactory, "plan_server_affinity", classmethod(lambda cls, _cfg: plan))
     monkeypatch.setattr(simple_storage, "apply_numa_affinity", lambda _p: True)
-    unit._affinity_plan = unit._init_affinity({"affinity": {"enabled": True}})
-    assert unit._affinity_plan == plan
-
-    recorded_threads: list[int] = []
-    monkeypatch.setenv("TQ_NUM_THREADS", "8")
-    monkeypatch.setattr(au, "get_process_cpu_affinity", lambda: frozenset(range(8)))
-    monkeypatch.setattr(
-        au,
-        "set_pytorch_auto_parallel_threads",
-        lambda target_num_threads, info: recorded_threads.append(target_num_threads),
-    )
-    unit._perf_monitor = SimpleNamespace()
-    unit._worker_loop = lambda _monitor: None
-    unit._worker_routine()
-    assert recorded_threads == [4]
-
-
-@pytest.mark.parametrize("override, available, expected", [(None, 8, 4), ("8", 8, 8), ("8", 2, 2)])
-def test_storage_worker_threads_without_affinity_plan(monkeypatch, override, available, expected):
-    """Workers still respect their actual CPU mask when NUMA binding is disabled."""
-    monkeypatch.delenv("TQ_NUM_THREADS", raising=False)
-    if override is not None:
-        monkeypatch.setenv("TQ_NUM_THREADS", override)
-    monkeypatch.setattr(au, "get_process_cpu_affinity", lambda: frozenset(range(available)))
-    recorded: list[int] = []
-    monkeypatch.setattr(
-        au, "set_pytorch_auto_parallel_threads", lambda target_num_threads, info: recorded.append(target_num_threads)
-    )
-    au.configure_storage_worker_threads(None, "worker")
-    assert recorded == [expected]
+    assert unit._init_affinity({"affinity": {"enabled": True}}) == plan

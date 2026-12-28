@@ -25,6 +25,7 @@ import errno
 import inspect
 import runpy
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -32,9 +33,10 @@ import torch
 import zmq
 import zmq.utils.garbage
 
-from transfer_queue.storage import simple_storage
+from transfer_queue.storage import simple_storage, worker
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils import common
+from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 
 _StorageUnitClass = SimpleStorageUnit.__ray_metadata__.modified_class
 
@@ -174,6 +176,23 @@ def test_mid_multipart_reply_failure_aborts_process_without_misrouting(fail_on_f
 
     assert unit._router_tainted is True
     exit_call.assert_called_once_with(simple_storage._WORKER_DEATH_EXIT_CODE)
+
+
+@pytest.mark.parametrize(
+    "override, available, planned, expected",
+    [(None, 8, None, 4), ("8", 8, None, 8), ("8", 2, None, 2), ("8", 8, 3, 3)],
+)
+def test_storage_worker_threads(monkeypatch, override, available, planned, expected):
+    """The worker honors the override within its CPU mask and affinity plan."""
+    monkeypatch.delenv("TQ_NUM_THREADS", raising=False)
+    if override is not None:
+        monkeypatch.setenv("TQ_NUM_THREADS", override)
+    monkeypatch.setattr(common, "CPU_COUNT", 8)
+    monkeypatch.setattr(worker, "get_process_cpu_affinity", lambda: frozenset(range(available)))
+    plan = LocalAffinityPlan(0, frozenset(range(planned))) if planned else None
+
+    with ThreadPoolExecutor(1, initializer=worker.configure_storage_worker_threads, initargs=(plan, "test")) as pool:
+        assert pool.submit(torch.get_num_threads).result() == expected
 
 
 def test_set_pytorch_threads_falls_back_to_logical_cores_when_physical_is_none(monkeypatch, caplog):
