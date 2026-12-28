@@ -73,6 +73,8 @@ def prepare_write_fields(data: TensorDict, batch_size: int, *, use_jagged: bool 
     """Prepare nested columns once for both schema extraction and row selection."""
     if data.batch_size[0] != batch_size:
         raise ValueError(f"Batch size of data ({data.batch_size[0]}) does not match metadata size ({batch_size})")
+    if batch_size == 0:
+        return {}
 
     fields = {}
     for name in data.keys():

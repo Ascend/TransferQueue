@@ -294,6 +294,13 @@ def test_jagged_write_falls_back_for_unsupported_layouts():
         torch.testing.assert_close(fields[name], list(column.unbind()))
 
 
+def test_empty_write_validates_size_before_skipping_fields():
+    data = TensorDict({"x": torch.empty(0, 1)}, batch_size=0)
+    assert prepare_write_fields(data, 0) == {}
+    with pytest.raises(ValueError, match="metadata size"):
+        prepare_write_fields(TensorDict({"x": torch.ones(1, 1)}, batch_size=1), 0)
+
+
 @pytest.mark.asyncio
 async def test_put_rejects_batch_size_mismatch_before_writing(mock_async_storage_manager):
     manager = mock_async_storage_manager
