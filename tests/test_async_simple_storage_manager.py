@@ -18,6 +18,7 @@ from collections import defaultdict
 from contextlib import ExitStack, contextmanager
 from unittest.mock import AsyncMock, Mock, patch
 
+import cloudpickle
 import numpy as np
 import pytest
 import pytest_asyncio
@@ -128,6 +129,56 @@ async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
 
 
 @pytest.mark.asyncio
+async def test_callbacks_are_serialized_once_per_request_across_units(monkeypatch):
+    """Each shard uses the same callback snapshot, refreshed on the next request."""
+    data = TensorDict({"x": torch.tensor([[1], [2]])}, batch_size=2)
+    plan = {"x": {"dtype": torch.int64, "is_non_tensor": False, "held": [True, True]}}
+
+    def parse_put(fields):
+        return {"x": fields["x"] + 1}
+
+    def merge(old, new):
+        return old + scale * new
+
+    def parse_get(fields, args):
+        return {"x": [row + arg for row, arg in zip(fields["x"], args, strict=True)]}
+
+    with local_storage_manager(monkeypatch, 2) as (controller, manager, _):
+        meta = controller.get_metadata(["x"], "train", mode="insert", batch_size=2)
+        with patch.object(cloudpickle, "dumps", wraps=cloudpickle.dumps) as dumps:
+            await manager.put_data(data, meta, data_parser=parse_put)
+            dumps.assert_called_once_with(parse_put)
+        for scale in (2, 3):
+            with patch.object(cloudpickle, "dumps", wraps=cloudpickle.dumps) as dumps:
+                await manager.update_data(meta, data, merge, plan)
+                dumps.assert_called_once_with(merge)
+        with patch.object(cloudpickle, "dumps", wraps=cloudpickle.dumps) as dumps:
+            result = await manager.get_data(meta, data_parser=parse_get, parser_args=[10, 20])
+            dumps.assert_called_once_with(parse_get)
+        torch.testing.assert_close(result["x"].unbind(), torch.tensor([[17], [33]]).unbind())
+
+
+@pytest.mark.asyncio
+async def test_get_serializes_parser_once_for_linked_requests_on_one_unit(monkeypatch):
+    """The local field and the link require two requests even with a single unit."""
+
+    def parser(data, args):
+        return {field: [row + 1 for row in rows] for field, rows in data.items()}
+
+    with local_storage_manager(monkeypatch, 1) as (controller, manager, _):
+        meta = controller.get_metadata(["x", "y"], "train", mode="insert", batch_size=2)
+        data = TensorDict({"x": torch.tensor([[1], [2]]), "y": torch.tensor([[3], [4]])}, batch_size=2)
+        await manager.put_data(data, meta)
+        src, dst = meta.global_indexes
+        linked = BatchMeta([dst], ["train"], field_schema={"x": {}, "y": {}}, _links=[{"y": src}])
+        with patch.object(cloudpickle, "dumps", wraps=cloudpickle.dumps) as dumps:
+            result = await manager.get_data(linked, data_parser=parser)
+            dumps.assert_called_once_with(parser)
+        assert result["x"][0].item() == 3
+        assert result["y"][0].item() == 4
+
+
+@pytest.mark.asyncio
 async def test_storage_probe_reuses_connection_separately_from_rpc(live_storage_manager):
     controller, manager, unit, replies = live_storage_manager
     data = TensorDict({"tokens": torch.tensor([[1, 2], [3, 4]])}, batch_size=2)
@@ -231,6 +282,33 @@ async def test_get_rejects_inconsistent_direct_completion(mock_async_storage_man
     )
     with pytest.raises(ValueError, match="Inconsistent direct GET reply"):
         await manager.get_data(meta)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexes, parser, count", [([0, 2], dict, 1), ([0, 1], None, 2)])
+async def test_put_skips_unneeded_callback_packing(mock_async_storage_manager, indexes, parser, count):
+    manager = mock_async_storage_manager
+    manager._put_to_single_storage_unit = AsyncMock()
+    manager.notify_data_update = AsyncMock()
+    data = TensorDict({"x": torch.ones(2, 1)}, batch_size=2)
+    await manager.put_data(data, BatchMeta(indexes, ["train"] * 2), data_parser=parser)
+    assert [c.kwargs["data_parser"] for c in manager._put_to_single_storage_unit.await_args_list] == [parser] * count
+
+
+@pytest.mark.asyncio
+async def test_callback_serialization_error_precedes_all_writes(mock_async_storage_manager):
+    manager = mock_async_storage_manager
+    manager._request_payload = AsyncMock()
+    manager.notify_data_update = AsyncMock()
+    meta = BatchMeta(global_indexes=[0, 1], partition_ids=["p", "p"], field_schema={"x": {}})
+    data = TensorDict({"x": torch.ones(2, 1)}, batch_size=2)
+    with (
+        patch.object(cloudpickle, "dumps", side_effect=RuntimeError("cannot serialize closure")),
+        pytest.raises(RuntimeError, match="cannot serialize closure"),
+    ):
+        await manager.update_data(meta, data, lambda old, new: old + new, {"x": {"held": [True, True]}})
+    manager._request_payload.assert_not_called()
+    manager.notify_data_update.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -548,17 +626,17 @@ async def test_get_data_sends_each_unit_the_parser_args_of_its_samples():
     called_with: dict[str, tuple] = {}
 
     async def fake_get(global_indexes, fields, target_storage_unit=None, data_parser=None, parser_args=None, **_):
-        called_with[target_storage_unit] = (list(global_indexes), data_parser, parser_args)
+        called_with[target_storage_unit] = data_parser(list(global_indexes), parser_args)
         return PayloadReply(payload={"f": [torch.zeros(2) for _ in global_indexes]})
 
     manager._get_from_single_storage_unit = fake_get
 
     def parser(data, args):
-        return data
+        return data, args
 
     await manager.get_data(batch_meta, data_parser=parser, parser_args=["a", "b", "c", "d"])
 
-    assert called_with == {"storage_0": ([0, 2], parser, ["b", "d"]), "storage_1": ([3, 1], parser, ["a", "c"])}
+    assert called_with == {"storage_0": ([0, 2], ["b", "d"]), "storage_1": ([3, 1], ["a", "c"])}
 
 
 @pytest.mark.asyncio
