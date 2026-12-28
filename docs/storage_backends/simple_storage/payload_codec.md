@@ -11,7 +11,7 @@ flowchart LR
     subgraph Send["Sender: prepare_payload_plan(data) -> PayloadPlan"]
         D["dict[str, Any]"] --> S1["1. General fields & objects<br/>serial_utils.encode() frames"]
         D --> S2["2. Row-contiguous strided CPU Tensor<br/>2-D (rows, row_bytes) uint8 view"]
-        D --> S3["3. Homogeneous CPU list[Tensor]<br/>coalesced adjacent-storage views"]
+        D --> S3["3. JaggedColumn or CPU list[Tensor]<br/>coalesced adjacent ranges"]
         S1 --> VS["Virtual flat byte stream [0, total_bytes)<br/>bisect index _seg_ends"]
         S2 --> VS
         S3 --> VS
@@ -67,7 +67,7 @@ reply = assembler.finish_get(meta, wire_bytes)
 {
     "frames": [frame0_bytes, frame1_bytes, ...],                        # serial_utils frames
     "strided": [(name, dtype, shape, nbytes), ...],                     # row-contiguous strided CPU tensors
-    "tensor_lists": [(name, dtype, [row_shape, ...], nbytes), ...],     # homogeneous CPU list[Tensor]
+    "tensor_lists": [(name, dtype, [row_shape, ...], nbytes), ...],     # jagged or homogeneous tensor rows
 }
 ```
 
@@ -88,9 +88,10 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 
 ### 3. Homogeneous CPU Tensor List Fast Path (`tensor_lists`)
 
-Variable-length `NestedTensor` fields on `PUT` and per-row tensor columns returned by `StorageUnitData` on `GET` arrive as `list[torch.Tensor]` of uniform `dtype`. Sending hundreds of small tensors through generic per-item encoding incurs per-row headers and fragmented copies.
+`PUT` and `UPDATE` share the same row selection and encoding. Both sender representations below produce the same `tensor_lists` layout. The receiver gets the selected rows in request order, including empty rows.
 
-- **Sender (`_append_coalesced_tensor_segments`)**: Delegates to `serial_utils.merge_adjacent_cpu_tensors()` to walk rows in order, ensure contiguity per row only when needed, and merge adjacent rows backed by the same `UntypedStorage` into a single `memoryview` segment. This avoids `torch.cat` allocations while preserving contiguous runs produced by prior slab allocations.
+- **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. Each storage unit's request selects offsets and shapes from this column. The codec merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each plan keeps one source view per jagged field. It indexes ranges by stream end, source index and byte offset. Closing a plan releases its views without affecting other storage units or retries. Only the selected bytes enter the staging pool.
+- **Tensor lists.** Other nested layouts are unbound once per column. For these rows and the CPU tensor lists returned by `GET`, `serial_utils.merge_adjacent_cpu_tensors()` merges adjacent rows sharing the same storage. ZMQ and KV writes keep using ordinary row views.
 - **Receiver (`_bind_destination_rows` / `_build_tensor_list_slabs`)**:
   - **Direct-into-final-field fast path (`destinations` provided, e.g. multi-SU `GET`)**:
     - *Output layout* — The manager allocates one CPU byte buffer per eligible column using `BatchMeta.field_schema`. A scalar or uniform column has a fixed row size. A ragged column also stores leading-dimension offsets. All fields in a routed request share the same output positions. The manager represents equally spaced positions as a `range`.

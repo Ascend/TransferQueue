@@ -28,9 +28,11 @@ from tensordict import NonTensorStack, TensorDict
 from transfer_queue.controller import TransferQueueController
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import AsyncSimpleStorageManager
+from transfer_queue.storage.managers.base import prepare_write_fields
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
-from transfer_queue.storage.payload_transfer import PayloadReply
-from transfer_queue.storage.simple_storage import SimpleStorageUnit
+from transfer_queue.storage.payload_transfer import Operation, PayloadReply
+from transfer_queue.storage.payload_transfer.codec import PayloadAssembler, prepare_payload_plan
+from transfer_queue.storage.simple_storage import SimpleStorageUnit, StorageUnitData
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
@@ -100,6 +102,29 @@ async def test_get_reassembles_mixed_fields_and_independent_repeated_rows_across
         torch.testing.assert_close(list(second["dense"].unbind()), [dense[i] for i in order])
         torch.testing.assert_close(list(second["seq"].unbind()), [ragged[i] for i in order])
         assert list(second["tag"]) == [tags[i] for i in order]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [torch.jagged, torch.strided])
+async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
+    rows = [torch.arange(3), torch.arange(1), torch.arange(2)]
+    seq = torch.nested.as_nested_tensor(rows, layout=layout)
+    data = TensorDict({"seq": seq}, batch_size=3)
+    with local_storage_manager(monkeypatch, 2) as (controller, manager, _):
+        meta = controller.get_metadata(["seq"], "train", mode="insert", batch_size=3).select_samples([2, 0, 1])
+        with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
+            schema = await manager.put_data(data, meta)
+            unbind.assert_called_once()
+        assert schema["seq"]["per_sample_shapes"] == [(3,), (1,), (2,)]
+
+        # One unit has two rows with different merge decisions, the other just one.
+        plan = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True]}}
+        with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
+            merged = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), plan)
+            unbind.assert_called_once()
+        assert merged["seq"]["per_sample_shapes"] == [(6,), (1,), (4,)]
+        result = await manager.get_data(meta.apply_field_schema(merged))
+        torch.testing.assert_close(list(result["seq"].unbind()), [rows[0].repeat(2), rows[1], rows[2].repeat(2)])
 
 
 @pytest.mark.asyncio
@@ -173,6 +198,7 @@ async def mock_async_storage_manager():
         # Mock the manager without actually connecting
         manager = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         manager.storage_manager_id = "test_storage_manager"
+        manager.payload_transfer = Mock(supports_jagged_put=False, supports_direct_get=False)
         manager.config = config
         manager.controller_info = controller_info
         manager.storage_unit_infos = storage_unit_infos
@@ -205,6 +231,84 @@ async def test_get_rejects_inconsistent_direct_completion(mock_async_storage_man
     )
     with pytest.raises(ValueError, match="Inconsistent direct GET reply"):
         await manager.get_data(meta)
+
+
+@pytest.mark.asyncio
+async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storage_manager):
+    """One shard has only an empty row. The other has adjacent rows and a hole."""
+    manager = mock_async_storage_manager
+    manager.payload_transfer.supports_jagged_put = True
+    manager.notify_data_update = AsyncMock(return_value=True)
+    values = torch.arange(42).reshape(14, 3)[2:]
+    seq = torch.nested.nested_tensor_from_jagged(
+        values, offsets=torch.tensor([1, 3, 8, 9, 12]), lengths=torch.tensor([2, 3, 0, 2])
+    )
+    data = TensorDict({"seq": seq}, batch_size=4)
+    meta = BatchMeta([2, 0, 1, 4], ["train"] * 4)
+    store = StorageUnitData()
+
+    async def exchange(target, operation, params, *, data, **kwargs):
+        plan = prepare_payload_plan(data)
+        try:
+            assembler = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
+            scratch = memoryview(bytearray(29))
+            for offset in range(0, plan.total_bytes, len(scratch)):
+                size = min(len(scratch), plan.total_bytes - offset)
+                plan.write_slice(scratch, offset, size)
+                assembler.consume_slice(scratch, offset, size)
+            received = assembler.finish()
+        finally:
+            plan.close()
+        indexes = params["global_indexes"]
+        if operation == Operation.PUT:
+            store.put_data(received, indexes)
+            return PayloadReply()
+        shapes = store.apply_update(indexes, received, params["merge_fn"], params["merge_plan"])
+        return PayloadReply(meta={"stored_shapes": shapes})
+
+    manager._request_payload = exchange
+    merge = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True, True]}}
+    with patch.object(seq, "unbind", side_effect=AssertionError("unexpected row materialization")):
+        schema = await manager.put_data(data, meta)
+        updated = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), merge)
+    assert schema["seq"]["per_sample_shapes"] == [(2, 3), (3, 3), (0, 3), (2, 3)]
+    assert updated["seq"]["per_sample_shapes"] == [(4, 3), (3, 3), (0, 3), (4, 3)]
+    actual = store.get_data(["seq"], meta.global_indexes)["seq"]
+    torch.testing.assert_close(actual, [values[1:3].repeat(2, 1), values[3:6], values[8:8], values[9:11].repeat(2, 1)])
+
+
+def test_jagged_write_falls_back_for_unsupported_layouts():
+    """A non-contiguous buffer or variable trailing dimension needs per-row views."""
+    values = torch.arange(24).reshape(6, 4)
+    offsets = torch.tensor([0, 2, 6])
+    seq = torch.nested.nested_tensor_from_jagged(values, offsets)
+    data = TensorDict(
+        {
+            "noncontiguous": torch.nested.nested_tensor_from_jagged(values[:, ::2], offsets),
+            "transposed": seq.transpose(1, 2),
+        },
+        batch_size=2,
+    )
+    fields = prepare_write_fields(data, 2, use_jagged=True)
+    for name, column in data.items():
+        torch.testing.assert_close(fields[name], list(column.unbind()))
+
+
+def test_empty_write_validates_size_before_skipping_fields():
+    data = TensorDict({"x": torch.empty(0, 1)}, batch_size=0)
+    assert prepare_write_fields(data, 0) == {}
+    with pytest.raises(ValueError, match="metadata size"):
+        prepare_write_fields(TensorDict({"x": torch.ones(1, 1)}, batch_size=1), 0)
+
+
+@pytest.mark.asyncio
+async def test_put_rejects_batch_size_mismatch_before_writing(mock_async_storage_manager):
+    manager = mock_async_storage_manager
+    data = TensorDict({"x": torch.ones(2, 1)}, batch_size=2)
+    with patch.object(manager, "_put_to_single_storage_unit") as send:
+        with pytest.raises(ValueError, match="metadata size"):
+            await manager.put_data(data, BatchMeta([0], ["train"]))
+        send.assert_not_called()
 
 
 @pytest.mark.asyncio
@@ -653,17 +757,6 @@ class TestSelectByPositions:
         result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2])
         assert torch.equal(result, torch.tensor([[1.0, 2.0], [5.0, 6.0]]))
 
-    def test_nested_tensor(self):
-        t = torch.nested.as_nested_tensor(
-            [torch.tensor([1.0]), torch.tensor([2.0, 3.0]), torch.tensor([4.0, 5.0, 6.0])],
-            layout=torch.jagged,
-        )
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2])
-        assert isinstance(result, list)
-        assert len(result) == 2
-        assert torch.equal(result[0], torch.tensor([1.0]))
-        assert torch.equal(result[1], torch.tensor([4.0, 5.0, 6.0]))
-
     def test_non_tensor_stack(self):
         nts = NonTensorStack("a", "b", "c")
         result = AsyncSimpleStorageManager._select_by_positions(nts, [1, 2])
@@ -709,17 +802,6 @@ class TestSelectByPositions:
         result = AsyncSimpleStorageManager._select_by_positions(t, [3, 1, 0])
         expected = torch.tensor([[7.0, 8.0], [3.0, 4.0], [1.0, 2.0]])
         assert torch.equal(result, expected)
-
-    def test_nested_tensor_single_element(self):
-        """Single element from nested tensor uses the lambda path."""
-        t = torch.nested.as_nested_tensor(
-            [torch.tensor([1.0]), torch.tensor([2.0, 3.0]), torch.tensor([4.0, 5.0, 6.0])],
-            layout=torch.jagged,
-        )
-        result = AsyncSimpleStorageManager._select_by_positions(t, [1])
-        assert isinstance(result, list)
-        assert len(result) == 1
-        assert torch.equal(result[0], torch.tensor([2.0, 3.0]))
 
     def test_empty_positions_raises_error(self):
         """Empty positions list should raise ValueError."""

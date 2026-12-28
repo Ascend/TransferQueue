@@ -17,8 +17,9 @@
 
 import msgspec
 import pytest
+import torch
 
-from transfer_queue.storage.payload_transfer.codec import StreamMeta
+from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan
 from transfer_queue.storage.payload_transfer.rdma.signaling import (
     ErrorResp,
     FinalResp,
@@ -30,6 +31,7 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     _decode_message,
     _encode_message,
 )
+from transfer_queue.utils.tensor_utils import JaggedColumn
 
 _LAYOUT = StreamMeta(
     frames=[4],
@@ -58,3 +60,53 @@ def test_signaling_wire_format(msg: SignalingMessage, wire: list) -> None:
     payload = msgspec.msgpack.encode(wire)
     assert _encode_message(msg) == payload
     assert _decode_message(payload) == msg
+
+
+def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
+    """A closed plan must leave the source usable for retries or another shard."""
+    values = torch.arange(18, dtype=torch.bfloat16).reshape(9, 2)
+    seq = torch.nested.nested_tensor_from_jagged(values, torch.tensor([0, 3, 3, 5, 9]))
+    column = JaggedColumn.from_nested(seq)
+    assert column is not None
+    positions = [3, 0, 1, 2, 0]
+    shard = column.select(positions)
+
+    def encode(rows, window):
+        plan = prepare_payload_plan({"ids": torch.arange(10).reshape(10, 1)[::2], "tokens": rows})
+        try:
+            payload = bytearray(plan.total_bytes)
+            # Windows can start inside a nonzero source range or cross a field boundary.
+            for offset in range(0, plan.total_bytes, window):
+                dst = memoryview(payload)[offset : offset + window]
+                plan.write_slice(dst, offset, len(dst))
+            return _encode_message(PutReq("PUT", b"", plan.layout, plan.total_bytes)), payload
+        finally:
+            plan.close()
+
+    rows = seq.unbind()
+    expected = encode([rows[i] for i in positions], 1024)
+    assert encode(shard, 7) == expected
+    assert encode(shard, 13) == expected
+
+
+def test_write_slice_across_strided_and_disjoint_jagged_rows():
+    """Every window must contain only the selected bytes, even across source gaps and empty rows."""
+    ids = torch.arange(8, dtype=torch.uint8).reshape(4, 2)[::2]
+    seq = torch.nested.nested_tensor_from_jagged(
+        torch.arange(23, dtype=torch.uint8),
+        offsets=torch.tensor([0, 6, 11, 19, 23]),
+        lengths=torch.tensor([4, 0, 6, 4]),
+    )
+    column = JaggedColumn.from_nested(seq)
+    assert column is not None
+    plan = prepare_payload_plan({"ids": ids, "tokens": column.select([3, 0, 1, 2])})
+    expected = bytes([0, 1, 4, 5, 19, 20, 21, 22, 0, 1, 2, 3, 11, 12, 13, 14, 15, 16])
+    try:
+        assert plan.total_bytes == len(expected)
+        for start in range(len(expected) + 1):
+            for end in range(start, len(expected) + 1):
+                dst = bytearray([255] * (end - start + 1))
+                plan.write_slice(memoryview(dst), start, end - start)
+                assert dst == expected[start:end] + b"\xff"
+    finally:
+        plan.close()

@@ -14,9 +14,13 @@
 # limitations under the License.
 
 import logging
+import math
 import operator
 import os
+from collections.abc import Iterator
+from dataclasses import dataclass
 from functools import reduce
+from itertools import pairwise
 from typing import Any
 
 import torch
@@ -25,6 +29,68 @@ from torch import Tensor
 
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TQ_LOGGING_LEVEL", logging.WARNING))
+
+
+@dataclass(slots=True)
+class JaggedColumn:
+    """CPU jagged rows sharing one values buffer. Offsets count steps along the variable dimension."""
+
+    values: memoryview
+    dtype: torch.dtype
+    step_bytes: int
+    offsets: list[int]
+    shapes: list[tuple[int, ...]]
+
+    @classmethod
+    def from_nested(cls, column: Tensor) -> "JaggedColumn | None":
+        """Describe contiguous CPU values when only the first dimension of each row varies."""
+        if column.layout != torch.jagged or not column.is_cpu:
+            return None
+        values = column.values()
+        tail = tuple(values.shape[1:])
+        if not values.is_contiguous() or any(type(d) is not int for d in column.shape[2:]) or column.shape[2:] != tail:
+            return None
+
+        offsets = column.offsets().tolist()
+        # With holes, the next offset includes unused storage after the row.
+        lengths = column.lengths()
+        limit = values.shape[0]
+        if lengths is None and (offsets[0] != 0 or offsets[-1] != limit):
+            return None
+        sizes = lengths.tolist() if lengths is not None else [b - a for a, b in pairwise(offsets)]
+        starts = offsets[:-1]
+        if any(i < 0 or n < 0 or i + n > limit for i, n in zip(starts, sizes, strict=True)):
+            return None
+        shapes = [(n, *tail) for n in sizes]
+        flat = values.detach().as_strided((values.numel(),), (1,))
+        raw = memoryview(flat.view(torch.uint8).numpy())
+        return cls(raw, values.dtype, math.prod(tail) * values.element_size(), starts, shapes)
+
+    def select(self, positions: list[int]) -> "JaggedColumn":
+        """Select rows in request order without creating a tensor per row."""
+        return JaggedColumn(
+            self.values,
+            self.dtype,
+            self.step_bytes,
+            [self.offsets[i] for i in positions],
+            [self.shapes[i] for i in positions],
+        )
+
+    def byte_ranges(self) -> Iterator[tuple[int, int]]:
+        """Yield (byte offset, byte length) for adjacent runs in request order."""
+        if not self.values:
+            return
+        start = end = 0
+        for offset, shape in zip(self.offsets, self.shapes, strict=True):
+            if not shape[0]:
+                continue
+            if offset != end:
+                if end > start:
+                    yield start * self.step_bytes, (end - start) * self.step_bytes
+                start = offset
+            end = offset + shape[0]
+        if end > start:
+            yield start * self.step_bytes, (end - start) * self.step_bytes
 
 
 def _pack_tensor_values(values: list[Any], fallback_logger: logging.Logger | None = None) -> Tensor | NonTensorStack:

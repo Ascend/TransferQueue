@@ -105,6 +105,8 @@ class PayloadTransfer(ABC):
     # True when ``request(..., destinations=...)`` can unpack GET CPU tensor rows directly
     # into caller-preallocated buffers instead of allocating intermediate receive buffers.
     supports_direct_get: bool = False
+    # Accept JaggedColumn views as PUT and UPDATE inputs.
+    supports_jagged_put: bool = False
 
     # ==================== Server-side (called by SimpleStorageUnit) ====================
 

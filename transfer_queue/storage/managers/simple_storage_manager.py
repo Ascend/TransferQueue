@@ -17,7 +17,7 @@ import asyncio
 import os
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -27,12 +27,13 @@ import zmq
 from omegaconf import DictConfig
 from tensordict import NonTensorStack, TensorDict
 
-from transfer_queue.metadata import BatchMeta, extract_field_schema
+from transfer_queue.metadata import BatchMeta, FieldSchema, extract_field_schema
 from transfer_queue.storage.exceptions import StorageKeyNotFoundError
-from transfer_queue.storage.managers.base import StorageManager, StorageManagerFactory
+from transfer_queue.storage.managers.base import StorageManager, StorageManagerFactory, prepare_write_fields
 from transfer_queue.storage.payload_transfer import (
     DirectTensorDestination,
     Operation,
+    OutputColumn,
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
@@ -42,10 +43,9 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
-from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.tensor_utils import _pack_tensor_values
+from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
@@ -129,7 +129,7 @@ def _describe_unit_state(body: dict[str, Any]) -> str:
 def _build_update_field_schema(
     global_indexes: list[int],
     per_unit: list[tuple[list[int], dict[str, dict[str, Any]]]],
-) -> dict[str, dict[str, Any]]:
+) -> FieldSchema:
     """Assemble field schemas in batch order from per-unit shapes and batch positions."""
     repeated_positions = None
     if len(set(global_indexes)) < len(global_indexes):
@@ -202,12 +202,12 @@ class _RoutedGetRequest(NamedTuple):
     fields: tuple[str, ...]
     rows: list[_ReadMapping]
 
-    def destinations(self, columns: dict[str, Column]) -> dict[str, DirectTensorDestination] | None:
+    def destinations(self, columns: dict[str, OutputColumn]) -> dict[str, DirectTensorDestination] | None:
         """Build per-field direct destinations sharing this SU request's output row positions."""
         fields = [f for f in self.fields if f in columns]
         if not fields:
             return None
-        # For aligned kv_link groups, write only slot 0 per group; Column.finish() broadcasts the rest.
+        # For aligned kv_link groups, write only slot 0 per group; OutputColumn.finish() broadcasts the rest.
         rows = tuple(row.output_positions[0] for row in self.rows)
         # Compress equal-step positions into a range so the codec takes its O(1) 1-D/2-D slice path.
         step = rows[1] - rows[0] if len(rows) > 1 else 1
@@ -237,7 +237,7 @@ def _request_group_size(rows: list[_ReadMapping]) -> int:
     return 0
 
 
-def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGetRequest]) -> dict[str, Column]:
+def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGetRequest]) -> dict[str, OutputColumn]:
     """Allocate a column only if all its requests agree on the output group size."""
     groups: dict[str, int] = {}
     for req in routed_requests:
@@ -249,7 +249,7 @@ def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGe
     columns = {}
     for field, group_size in groups.items():
         if group_size and metadata.size % group_size == 0:
-            column = Column.allocate(metadata.field_schema.get(field), metadata.size, group_size)
+            column = OutputColumn.allocate(metadata.field_schema.get(field), metadata.size, group_size)
             if column is not None:
                 columns[field] = column
     return columns
@@ -465,92 +465,45 @@ class AsyncSimpleStorageManager(StorageManager):
 
     @staticmethod
     def _select_by_positions(field_data, positions: list[int]):
-        """Slice a single field's data by non-contiguous batch positions.
-
-        This method optimizes selection to minimize memory overhead and network fragmentation:
-        - Nested tensors: Unbinds into a list of views (end-to-end zero-copy).
-        - Regular tensors (step == 1): Returns a contiguous slice (end-to-end zero-copy).
-        - Regular tensors (step > 1): Returns a strided view (shares storage). Note that
-          downstream serialization will force a `.contiguous()` copy, but slicing is still
-          faster than `index_select` and the peak memory period is reduced.
-        - Regular tensors (irregular): Falls back to `index_select` to assemble a single
-          contiguous tensor, preventing excessive ZMQ multipart frames.
-        - NonTensorStack: tolist → select → re-wrap.
-        - List: Direct index selection via `itemgetter`.
-        - Numpy arrays / Others: Advanced indexing (memory copy).
-        """
-
+        """Select from a prepared column, keeping regularly spaced tensor rows as views."""
         n = len(positions)
         if n == 0:
             raise ValueError("No positions specified for selection.")
 
-        # --- Handle PyTorch Tensors ---
+        if isinstance(field_data, JaggedColumn):
+            return field_data.select(positions)
         if isinstance(field_data, torch.Tensor):
-            if field_data.is_nested:
-                # Nested tensors cannot be directly sliced into a single tensor view.
-                # Unbinding and selecting returns a list of individual views (zero-copy),
-                # which is acceptable for nested structures.
-                unbound = field_data.unbind()
-                getter = itemgetter(*positions) if len(positions) > 1 else lambda seq: (seq[positions[0]],)
-                selected = getter(unbound)
-                return list(selected)
-            else:
-                # --- Smart Slicing for Regular Tensors ---
-                # Goal: Return a single underlying memory view (zero-copy) to avoid both
-                # memory allocation overhead and downstream ZMQ frame fragmentation.
+            if n == 1:
+                return field_data[positions[0] : positions[0] + 1]
+            step = positions[1] - positions[0]
+            for i in range(2, n):
+                if positions[i] - positions[i - 1] != step:
+                    step = 0
+                    break
+            if step > 0:
+                return field_data[positions[0] : positions[-1] + 1 : step]
+            # Pack irregular rows into one tensor to avoid fragmenting the payload.
+            return torch.index_select(field_data, 0, torch.tensor(positions, device=field_data.device))
 
-                # Case 1: Single element selection (returns a single-row view)
-                if n == 1:
-                    # Single element is natively contiguous
-                    return field_data[positions[0] : positions[0] + 1]
-
-                # Case 2: Check if positions form a constant-stride sequence
-                step = positions[1] - positions[0]
-                is_constant_stride = True
-                for i in range(2, n):
-                    if positions[i] - positions[i - 1] != step:
-                        is_constant_stride = False
-                        break
-
-                # If perfectly regular (e.g., [0, 2, 4]), use Python slicing to get a view
-                if is_constant_stride and step > 0:
-                    # Note:
-                    # A strided slice (step > 1) creates a non-contiguous view.
-                    # While it shares storage here, the downstream MsgpackEncoder will force
-                    # a .contiguous() copy before extracting the buffer. However, this pure
-                    # Python slicing is still more efficient than falling back to index_select,
-                    # and it reduces memory peak period.
-                    return field_data[positions[0] : positions[-1] + 1 : step]
-
-                # Case 3: Fallback for irregular indices (Typically this will not happen!)
-                # We intentionally accept a memory copy here to assemble a single contiguous
-                # tensor. Returning a list of individual views for irregular indices would
-                # generate excessive multipart ZMQ frames, severely degrading network performance.
-                else:
-                    idx_tensor = torch.tensor(positions, device=field_data.device)
-                    return torch.index_select(field_data, dim=0, index=idx_tensor)
-
-        # --- Handle Non-Tensor Types ---
-        elif isinstance(field_data, NonTensorStack):
+        if isinstance(field_data, NonTensorStack):
             items = field_data.tolist()
-            getter = itemgetter(*positions) if len(positions) > 1 else lambda seq: (seq[positions[0]],)
-            selected = getter(items)
-            return NonTensorStack(*selected)
-        elif isinstance(field_data, list):
-            getter = itemgetter(*positions) if len(positions) > 1 else lambda seq: (seq[positions[0]],)
-            selected = getter(field_data)
-            return list(selected)
-        else:
-            return field_data[positions]
+            return NonTensorStack(*(items[i] for i in positions))
+        if isinstance(field_data, list):
+            return [field_data[positions[0]]] if n == 1 else list(itemgetter(*positions)(field_data))
+        return field_data[positions]
+
+    def _iter_write_shards(
+        self, fields: dict[str, Any], routing: dict[str, RoutingGroup]
+    ) -> Iterator[tuple[str, RoutingGroup, dict[str, Any]]]:
+        """Select each unit's rows in the same order as its global indexes."""
+        for su_id, group in routing.items():
+            shard = {name: self._select_by_positions(value, group.batch_positions) for name, value in fields.items()}
+            yield su_id, group, shard
 
     async def put_data(
         self, data: TensorDict, metadata: BatchMeta, data_parser: Callable[[Any], Any] | None = None
-    ) -> None:
-        """
-        Send data to remote StorageUnit based on metadata.
-
-        Routes each sample to its target SU using global_idx % num_su (hash routing).
-        Complexity: O(F) for schema extraction + O(S) for data distribution.
+    ) -> FieldSchema:
+        """Write each shard and return the input schema used for controller notification.
 
         Args:
             data: TensorDict containing the data to store.
@@ -567,17 +520,14 @@ class AsyncSimpleStorageManager(StorageManager):
 
         logger.debug(f"[{self.storage_manager_id}]: receive put_data request, putting {metadata.size} samples.")
 
-        batch_size = metadata.size
+        fields = prepare_write_fields(data, metadata.size, use_jagged=self.payload_transfer.supports_jagged_put)
+        if metadata.size == 0:
+            return {}
 
-        if batch_size == 0:
-            return
-
-        field_schema = extract_field_schema(data)
-
+        field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
         tasks = []
-        for su_id, group in routing.items():
-            storage_data = {f: self._select_by_positions(data[f], group.batch_positions) for f in data.keys()}
+        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             tasks.append(
                 self._put_to_single_storage_unit(
                     group.global_indexes,
@@ -607,6 +557,7 @@ class AsyncSimpleStorageManager(StorageManager):
             metadata.global_indexes,
             field_schema,
         )
+        return field_schema
 
     async def update_data(
         self,
@@ -615,7 +566,7 @@ class AsyncSimpleStorageManager(StorageManager):
         merge_fn: Callable[[Any, Any], Any],
         merge_plan: dict[str, dict[str, Any]],
         finalize: bool = True,
-    ) -> dict[str, dict[str, Any]]:
+    ) -> FieldSchema:
         """Merge or add values on each owner unit and notify the controller.
 
         Each unit reports the values it stored; this assembles one batch-level
@@ -623,21 +574,15 @@ class AsyncSimpleStorageManager(StorageManager):
         """
         logger.debug(f"[{self.storage_manager_id}]: receive update_data request, updating {metadata.size} samples.")
 
+        fields = prepare_write_fields(values, metadata.size, use_jagged=self.payload_transfer.supports_jagged_put)
         if metadata.size == 0:
             return {}
-        if values.batch_size[0] != metadata.size:
-            raise ValueError(
-                f"Batch size of values ({values.batch_size[0]}) does not match metadata size ({metadata.size})"
-            )
-        field_names = list(values.keys())
 
         routing = self._group_by_hash(metadata.global_indexes)
         tasks = []
-        for su_id, group in routing.items():
-            storage_data = {f: self._select_by_positions(values[f], group.batch_positions) for f in field_names}
+        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             unit_columns = {
-                f: {**merge_plan[f], "held": [merge_plan[f]["held"][p] for p in group.batch_positions]}
-                for f in field_names
+                f: {**merge_plan[f], "held": [merge_plan[f]["held"][p] for p in group.batch_positions]} for f in fields
             }
             tasks.append(
                 self._update_to_single_storage_unit(

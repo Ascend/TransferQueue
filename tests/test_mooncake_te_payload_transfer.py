@@ -51,6 +51,7 @@ from transfer_queue.storage.payload_transfer import (
     DirectTensorDestination,
     MooncakeTEPayloadTransfer,
     Operation,
+    OutputColumn,
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransferFactory,
@@ -63,7 +64,6 @@ from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     prepare_payload_plan,
 )
-from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
 from transfer_queue.storage.payload_transfer.rdma import config as rdma_config
 from transfer_queue.storage.payload_transfer.rdma import server as rdma_server
@@ -1261,21 +1261,21 @@ def test_codec_direct_destinations_coalescing_and_fallback():
     )
     try:
         for chunk_size, readonly in ((257, False), (plan.total_bytes, False), (257, True), (plan.total_bytes, True)):
-            strided_dest = DirectTensorDestination(Column((16, 128), torch.bfloat16), range(1, 16, 4))
+            strided_dest = DirectTensorDestination(OutputColumn((16, 128), torch.bfloat16), range(1, 16, 4))
             strided_backing = strided_dest.column.values.zero_()
-            ragged_dest = DirectTensorDestination(Column((26,), torch.int64, (0, 10, 10, 26)), range(3))
+            ragged_dest = DirectTensorDestination(OutputColumn((26,), torch.int64, (0, 10, 10, 26)), range(3))
             scatter_dest = DirectTensorDestination(
-                Column((73,), torch.int64, (0, 31, 36, 43, 54, 73, 73)), (4, 5, 2, 0)
+                OutputColumn((73,), torch.int64, (0, 31, 36, 43, 54, 73, 73)), (4, 5, 2, 0)
             )
             sp = scatter_dest.column.values.fill_(-9).split([31, 5, 7, 11, 19])
-            large_dest = DirectTensorDestination(Column((9, 64, 4096), torch.float32), range(0, 9, 3))
+            large_dest = DirectTensorDestination(OutputColumn((9, 64, 4096), torch.float32), range(0, 9, 3))
             large_backing = large_dest.column.values.zero_()
-            rev_dest = DirectTensorDestination(Column((4, 16), torch.int32), range(3, -1, -1))
+            rev_dest = DirectTensorDestination(OutputColumn((4, 16), torch.int32), range(3, -1, -1))
             rev_dest.column.values.zero_()
-            wrong_shape = Column((2, 5), torch.float32)
-            wrong_dtype = Column((2, 4), torch.int64)
-            oob_col = Column((4, 8), torch.float32)
-            neg_col = Column((4, 8), torch.float32)
+            wrong_shape = OutputColumn((2, 5), torch.float32)
+            wrong_dtype = OutputColumn((2, 4), torch.int64)
+            oob_col = OutputColumn((4, 8), torch.float32)
+            neg_col = OutputColumn((4, 8), torch.float32)
             wrong_shape.values.fill_(-1)
             wrong_dtype.values.fill_(-1)
             oob_col.values.fill_(-1)
@@ -1342,14 +1342,14 @@ def test_codec_direct_destinations_coalescing_and_fallback():
 
 def test_direct_get_nonpositive_batch_size():
     """Skip preallocation when there are no rows to receive."""
-    assert Column.allocate({"dtype": torch.int64, "per_sample_shapes": []}, 0, 1) is None
-    assert Column.allocate({"dtype": torch.int64, "shape": (4,)}, -1, 1) is None
+    assert OutputColumn.allocate({"dtype": torch.int64, "per_sample_shapes": []}, 0, 1) is None
+    assert OutputColumn.allocate({"dtype": torch.int64, "shape": (4,)}, -1, 1) is None
 
 
 @pytest.mark.parametrize("shapes", [[(0, 2)] * 3, [(2, 0), (0, 0), (5, 0)]])
 def test_direct_get_empty_column(shapes):
     """Zero bytes still complete a field and preserve each row's shape."""
-    column = Column.allocate({"dtype": torch.int64, "per_sample_shapes": shapes}, len(shapes), 1)
+    column = OutputColumn.allocate({"dtype": torch.int64, "per_sample_shapes": shapes}, len(shapes), 1)
     assert column is not None
     rows = [torch.empty(shape, dtype=torch.int64) for shape in shapes]
     plan = prepare_payload_plan({"empty": rows})

@@ -16,7 +16,6 @@
 """SimpleStorage payload transport contracts and backend implementations."""
 
 from .base import (
-    DirectTensorDestination,
     Operation,
     PayloadPeerInfo,
     PayloadReply,
@@ -31,6 +30,7 @@ from .buffer_pool import (
     BufferPoolIsolatedError,
     RegisteredBufferPool,
 )
+from .direct_get import DirectTensorDestination, OutputColumn
 from .errors import (
     StorageRejected,
     TransferError,
@@ -48,6 +48,7 @@ __all__ = [
     "MooncakeTEPayloadTransfer",
     "NixlPayloadTransfer",
     "Operation",
+    "OutputColumn",
     "PayloadPeerInfo",
     "PayloadReply",
     "PayloadTransfer",

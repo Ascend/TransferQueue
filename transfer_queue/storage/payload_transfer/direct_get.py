@@ -38,7 +38,7 @@ def _parse_shape(raw: Any) -> tuple[int, ...] | None:
 
 
 @dataclass(eq=False)
-class Column:
+class OutputColumn:
     """Preallocated CPU output column shared across one GET's per-SU requests.
 
     Layout by mode:
@@ -83,7 +83,7 @@ class Column:
         return torch.from_numpy(self.buffer).view(self.dtype).view(self.shape)
 
     @classmethod
-    def allocate(cls, schema: Any, size: int, group_size: int) -> Column | None:
+    def allocate(cls, schema: Any, size: int, group_size: int) -> OutputColumn | None:
         """Accept scalars, uniform rows and rows varying only in the leading dimension."""
         if size <= 0 or not isinstance(schema, Mapping) or schema.get("is_non_tensor"):
             return None
@@ -149,5 +149,5 @@ class Column:
 class DirectTensorDestination:
     """Disjoint output rows for a single request in reply order."""
 
-    column: Column
+    column: OutputColumn
     positions: range | tuple[int, ...]

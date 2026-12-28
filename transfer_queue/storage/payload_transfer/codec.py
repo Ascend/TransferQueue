@@ -21,10 +21,9 @@ tailored to RDMA staging windows:
 
 1. Row-contiguous strided CPU tensors (such as ``field[su::N]`` from ``SimpleStorageManager``)
    stream directly by row without allocating a full ``.contiguous()`` copy.
-2. Homogeneous CPU ``list[torch.Tensor]`` columns (variable-length ``NestedTensor`` rows and
-   ``GET`` tensor columns) stream zero-copy without ``torch.cat`` or per-row ``pickle`` headers,
-   coalescing adjacent runs on send and reconstructing bounded contiguous slabs via
-   ``serial_utils.split_tensor_list`` on receive.
+2. Jagged CPU columns and homogeneous lists of CPU tensors share the same tensor-list
+   layout. The sender merges adjacent ranges and the receiver can reconstruct bounded
+   contiguous slabs via ``serial_utils.split_tensor_list``.
 """
 
 from __future__ import annotations
@@ -39,6 +38,7 @@ import torch
 
 from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
 from transfer_queue.utils import serial_utils
+from transfer_queue.utils.tensor_utils import JaggedColumn
 
 # Target contiguous slab size when reconstructing homogeneous tensor lists on the receiver.
 # Keeps whole rows intact while bounding memory pinned if a subset of rows is later cleared.
@@ -222,23 +222,6 @@ def _copy_strided_into(
         np.copyto(dst_u8[pos:], arr_2d[row_idx, :tail])
 
 
-def _append_coalesced_tensor_segments(
-    rows: list[torch.Tensor],
-    cursor: int,
-    segments: list[tuple[int, int, Any]],
-    owned_views: list[memoryview],
-) -> tuple[int, int]:
-    """Append contiguous zero-copy ``uint8`` views for ``rows``, merging adjacent runs in one storage."""
-    start_cursor = cursor
-    for flat in serial_utils.merge_adjacent_cpu_tensors(rows):
-        mv = memoryview(flat.view(torch.uint8).numpy())
-        owned_views.append(mv)
-        run_bytes = mv.nbytes
-        segments.append((cursor, run_bytes, mv))
-        cursor += run_bytes
-    return cursor, cursor - start_cursor
-
-
 class StreamMeta(TypedDict, total=False):
     """Payload layout shared by planning and decoding. Tuple shapes avoid tracking a list per row."""
 
@@ -247,23 +230,35 @@ class StreamMeta(TypedDict, total=False):
     tensor_lists: list[tuple[str, str, list[tuple[int, ...]], int]]
 
 
+_Source = memoryview | tuple[torch.Tensor, np.ndarray, int]
+
+
 class PayloadPlan:
     """Zero-intermediate-copy streaming plan built on ``serial_utils.encode``."""
 
-    def __init__(
-        self,
-        *,
-        stream_meta: StreamMeta,
-        total_bytes: int,
-        segments: list[tuple[int, int, Any]],
-        owned_views: list[memoryview],
-    ) -> None:
-        self.layout = stream_meta
-        self.total_bytes = total_bytes
-        self._segments = segments  # (offset, nbytes, memoryview | (tensor, arr_2d, row_bytes))
-        self._seg_ends = [off + nb for off, nb, _ in segments]
-        self._owned_views = owned_views
-        self._closed = False
+    def __init__(self) -> None:
+        self.layout = StreamMeta(frames=[], strided=[], tensor_lists=[])
+        self.total_bytes = 0
+        self._sources: list[_Source] = []
+        # The stream is contiguous even when its sources have gaps. Store only the
+        # exclusive ends and source locations, without allocating a tuple per range.
+        self._seg_ends: list[int] = []
+        self._src_indices: list[int] = []
+        self._src_offsets: list[int] = []
+
+    def add_source(self, source: _Source) -> int:
+        """Keep a source alive for all segments that reference it."""
+        self._sources.append(source)
+        return len(self._sources) - 1
+
+    def add_segment(self, src_idx: int, length: int, src_offset: int = 0) -> None:
+        """Append a source range to the stream in wire order."""
+        if not length:
+            return
+        self.total_bytes += length
+        self._seg_ends.append(self.total_bytes)
+        self._src_indices.append(src_idx)
+        self._src_offsets.append(src_offset)
 
     def write_slice(self, dst: memoryview, stream_offset: int, length: int) -> None:
         """Write stream bytes ``[stream_offset, stream_offset + length)`` into ``dst[:length]``."""
@@ -276,42 +271,40 @@ class PayloadPlan:
 
         slice_end = stream_offset + length
         idx = bisect.bisect_right(self._seg_ends, stream_offset)
+        seg_start = self._seg_ends[idx - 1] if idx else 0
+        pos = stream_offset
         with dst.cast("B") as dst_b:
-            while idx < len(self._segments):
-                seg_start, seg_len, src = self._segments[idx]
-                if seg_start >= slice_end:
-                    break
-                seg_end = seg_start + seg_len
-                if seg_len > 0 and seg_end > stream_offset:
-                    ov_start = max(seg_start, stream_offset)
-                    ov_end = min(seg_end, slice_end)
-                    take = ov_end - ov_start
-                    dst_rel = ov_start - stream_offset
-                    seg_rel = ov_start - seg_start
-                    if isinstance(src, memoryview):
-                        serial_utils.copy_bytes_into(dst_b, dst_rel, src, seg_rel, take)
-                    else:
-                        _tensor, arr_2d, row_b = src
-                        _copy_strided_into(dst_b, dst_rel, arr_2d, row_b, seg_rel, take)
+            while pos < slice_end:
+                seg_end = self._seg_ends[idx]
+                take = min(seg_end, slice_end) - pos
+                src = self._sources[self._src_indices[idx]]
+                src_off = self._src_offsets[idx] + (pos - seg_start)
+                dst_off = pos - stream_offset
+                if isinstance(src, memoryview):
+                    serial_utils.copy_bytes_into(dst_b, dst_off, src, src_off, take)
+                else:
+                    _tensor, arr_2d, row_b = src
+                    _copy_strided_into(dst_b, dst_off, arr_2d, row_b, src_off, take)
+                pos += take
+                seg_start = seg_end
                 idx += 1
 
     def close(self) -> None:
         """Release all held source ``memoryview`` objects immediately."""
-        if self._closed:
-            return
-        self._closed = True
-        for mv in self._owned_views:
-            mv.release()
-        self._owned_views.clear()
-        self._segments.clear()
+        for src in self._sources:
+            if isinstance(src, memoryview):
+                src.release()
+        self._sources.clear()
         self._seg_ends.clear()
+        self._src_indices.clear()
+        self._src_offsets.clear()
 
 
 def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
     """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus zero-copy tensor fast paths."""
     serial_dict: dict[str, Any] = {}
     strided_entries: list[tuple[str, torch.Tensor, np.ndarray, int]] = []
-    tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor]]] = []
+    tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor] | JaggedColumn]] = []
 
     for name, value in data.items():
         if isinstance(value, torch.Tensor):
@@ -319,6 +312,9 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
             if row_2d is not None:
                 strided_entries.append((name, value, row_2d[0], row_2d[1]))
                 continue
+        elif isinstance(value, JaggedColumn):
+            tensor_list_entries.append((name, value.dtype, value))
+            continue
         elif type(value) is list:
             tlist = _try_homogeneous_cpu_tensor_list(value)
             if tlist is not None:
@@ -327,46 +323,47 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
         serial_dict[name] = value
 
     raw_frames = serial_utils.encode(serial_dict) if serial_dict else []
-    owned_views: list[memoryview] = []
-    segments: list[tuple[int, int, Any]] = []
-    frame_sizes: list[int] = []
-    cursor = 0
-
+    plan = PayloadPlan()
     try:
         for item in raw_frames:
             raw_mv = memoryview(item)
             mv = raw_mv if (raw_mv.format == "B" and raw_mv.ndim == 1) else raw_mv.cast("B")
             if mv is not raw_mv:
                 raw_mv.release()
-            owned_views.append(mv)
+            src_idx = plan.add_source(mv)
             if isinstance(item, memoryview):
                 item.release()
-            nb = mv.nbytes
-            frame_sizes.append(nb)
-            if nb > 0:
-                segments.append((cursor, nb, mv))
-                cursor += nb
+            plan.layout["frames"].append(mv.nbytes)
+            plan.add_segment(src_idx, mv.nbytes)
 
-        stream_meta = StreamMeta(frames=frame_sizes, strided=[], tensor_lists=[])
         for name, tensor, arr_2d, row_b in strided_entries:
             nb = arr_2d.shape[0] * row_b
             dtype_name = str(tensor.dtype).removeprefix("torch.")
-            stream_meta["strided"].append((name, dtype_name, tuple(tensor.shape), nb))
-            if nb > 0:
-                segments.append((cursor, nb, (tensor, arr_2d, row_b)))
-                cursor += nb
+            plan.layout["strided"].append((name, dtype_name, tuple(tensor.shape), nb))
+            src_idx = plan.add_source((tensor, arr_2d, row_b))
+            plan.add_segment(src_idx, nb)
 
         for name, dtype, rows in tensor_list_entries:
-            cursor, total_nb = _append_coalesced_tensor_segments(rows, cursor, segments, owned_views)
+            start = plan.total_bytes
+            if isinstance(rows, JaggedColumn):
+                shapes = rows.shapes
+                # Each plan can release its view independently of other SUs and retries.
+                src_idx = plan.add_source(rows.values[:])
+                for offset, nb in rows.byte_ranges():
+                    plan.add_segment(src_idx, nb, offset)
+            else:
+                shapes = [tuple(r.shape) for r in rows]
+                for tensor in serial_utils.merge_adjacent_cpu_tensors(rows):
+                    mv = memoryview(tensor.view(torch.uint8).numpy())
+                    src_idx = plan.add_source(mv)
+                    plan.add_segment(src_idx, mv.nbytes)
             dtype_name = str(dtype).removeprefix("torch.")
-            shapes = [tuple(r.shape) for r in rows]
-            stream_meta["tensor_lists"].append((name, dtype_name, shapes, total_nb))
+            plan.layout["tensor_lists"].append((name, dtype_name, shapes, plan.total_bytes - start))
     except BaseException:
-        for mv in owned_views:
-            mv.release()
+        plan.close()
         raise
 
-    return PayloadPlan(stream_meta=stream_meta, total_bytes=cursor, segments=segments, owned_views=owned_views)
+    return plan
 
 
 def _build_tensor_list_slabs(
