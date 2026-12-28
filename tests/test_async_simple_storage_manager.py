@@ -105,8 +105,8 @@ async def test_get_reassembles_mixed_fields_and_independent_repeated_rows_across
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("layout", [torch.jagged, torch.strided])
-async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
+@pytest.mark.parametrize("layout, unbinds", [(torch.jagged, 0), (torch.strided, 1)])
+async def test_nested_writes_prepare_each_column_once_across_units(monkeypatch, layout, unbinds):
     rows = [torch.arange(3), torch.arange(1), torch.arange(2)]
     seq = torch.nested.as_nested_tensor(rows, layout=layout)
     data = TensorDict({"seq": seq}, batch_size=3)
@@ -114,14 +114,14 @@ async def test_nested_writes_share_row_views_across_units(monkeypatch, layout):
         meta = controller.get_metadata(["seq"], "train", mode="insert", batch_size=3).select_samples([2, 0, 1])
         with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
             schema = await manager.put_data(data, meta)
-            unbind.assert_called_once()
+            assert unbind.call_count == unbinds
         assert schema["seq"]["per_sample_shapes"] == [(3,), (1,), (2,)]
 
         # One unit has two rows with different merge decisions, the other just one.
         plan = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True]}}
         with patch.object(seq, "unbind", wraps=seq.unbind) as unbind:
             merged = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), plan)
-            unbind.assert_called_once()
+            assert unbind.call_count == unbinds
         assert merged["seq"]["per_sample_shapes"] == [(6,), (1,), (4,)]
         result = await manager.get_data(meta.apply_field_schema(merged))
         torch.testing.assert_close(list(result["seq"].unbind()), [rows[0].repeat(2), rows[1], rows[2].repeat(2)])

@@ -143,6 +143,8 @@ def _pack_get_columns(payload: dict) -> dict:
 class ZmqPayloadTransfer(PayloadTransfer):
     """PayloadTransfer adapter over ZMQ multipart frames and pooled DEALER sockets."""
 
+    supports_jagged_put = True
+
     @classmethod
     def from_server_config(cls, *, owner_id: str, config=None, **kwargs) -> ZmqPayloadTransfer:
         """Create a server-side ZMQ payload adapter for one StorageUnit."""

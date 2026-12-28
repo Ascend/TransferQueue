@@ -54,6 +54,7 @@ from transfer_queue.storage.simple_storage import (
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
 from transfer_queue.utils.serial_utils import PackedTensorList
+from transfer_queue.utils.tensor_utils import JaggedColumn
 from transfer_queue.utils.zmq_utils import (
     STORAGE_MANAGER_IDENTITY_PREFIX,
     ZMQMessage,
@@ -1015,17 +1016,20 @@ async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_zmq_put_preserves_independent_row_storages_for_checkpoint_and_clear(monkeypatch, tmp_path):
+@pytest.mark.parametrize("jagged", [False, True])
+async def test_zmq_put_preserves_independent_row_storages_for_checkpoint_and_clear(monkeypatch, tmp_path, jagged):
     """ZMQ PUT keeps per-row storages independent so pickle checkpoints do not bloat and clear frees memory."""
     num_rows = 64
     row_elems = 4096  # 16 KiB per row (float32), 1 MiB total
     rows = [torch.full((row_elems - (i % 4),), float(i), dtype=torch.float32) for i in range(num_rows)]
     total_raw_bytes = sum(r.nbytes for r in rows)
+    column = JaggedColumn.from_nested(torch.nested.as_nested_tensor(rows, layout=torch.jagged)) if jagged else rows
+    assert column is not None
     ckpt_path = tmp_path / "unit.ckpt"
 
     async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
         await client.request(
-            peer_info, RequestHeader(Operation.PUT, {"global_indexes": list(range(num_rows))}), send={"ragged": rows}
+            peer_info, RequestHeader(Operation.PUT, {"global_indexes": list(range(num_rows))}), send={"ragged": column}
         )
         unit.storage_data.save_checkpoint(ckpt_path, unit.storage_unit_id)
         # If rows shared one packed storage, plain pickle would duplicate the 1 MiB buffer 64x (~64 MiB).

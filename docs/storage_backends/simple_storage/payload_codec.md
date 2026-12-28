@@ -91,7 +91,7 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 `PUT` and `UPDATE` share the same row selection and encoding. Both sender representations below produce the same `tensor_lists` layout. The receiver gets the selected rows in request order, including empty rows.
 
 - **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. Each storage unit's request selects offsets and shapes from this column. The codec merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each plan keeps one source view per jagged field. It indexes ranges by stream end, source index and byte offset. Closing a plan releases its views without affecting other storage units or retries. Only the selected bytes enter the staging pool.
-- **Tensor lists.** Other nested layouts are unbound once per column. For these rows and the CPU tensor lists returned by `GET`, `serial_utils.merge_adjacent_cpu_tensors()` merges adjacent rows sharing the same storage. ZMQ and KV writes keep using ordinary row views.
+- **Tensor lists.** Other nested layouts are unbound once per column. For these rows and the CPU tensor lists returned by `GET`, `serial_utils.merge_adjacent_cpu_tensors()` merges adjacent rows sharing the same storage. KV writes keep using ordinary row views.
 - **Receiver (`_bind_destination_rows` / `_build_tensor_list_slabs`)**:
   - **Direct-into-final-field fast path (`destinations` provided, e.g. multi-SU `GET`)**:
     - *Output layout* — The manager allocates one CPU byte buffer per eligible column using `BatchMeta.field_schema`. A scalar or uniform column has a fixed row size. A ragged column also stores leading-dimension offsets. All fields in a routed request share the same output positions. The manager represents equally spaced positions as a `range`.
@@ -108,6 +108,10 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 |----------|-------|-----------|
 | `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into()`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
 | `_TENSOR_LIST_SLAB_BYTES` | `16 MiB` | Upper bound per contiguous receive slab for `list[Tensor]` fields, balancing copy/allocation batching against memory pinned by partial-row retention. |
+
+## ZMQ jagged writes
+
+For PUT and UPDATE, ZMQ uses the same `JaggedColumn` selection as RDMA. The sender slices the selected bytes directly from `values` and emits the existing tensor metadata and one frame per row, including empty rows. This avoids constructing a CPU tensor for every row on the sender. The receiver still sees a list of independent tensors, so clearing one row can release its storage and checkpointing a row saves only that row. The frame count and GET path stay unchanged.
 
 ## Layering: `serial_utils` vs `ZmqPayloadTransfer` vs RDMA `codec.py`
 
