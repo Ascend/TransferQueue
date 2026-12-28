@@ -148,7 +148,7 @@ def _build_update_field_schema(
                 continue
             dtypes[field_name] = description["dtype"]
             ordered = shapes[field_name]
-            # Serialization turns the unit's tuples into lists; shapes are compared and hashed here.
+            # RDMA already returns tuples. Normalize list shapes from other transports for hashing.
             for pos, shape in zip(batch_positions, unit_shapes, strict=True):
                 ordered[pos] = tuple(shape)
 

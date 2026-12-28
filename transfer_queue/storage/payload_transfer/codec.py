@@ -33,16 +33,47 @@ import math
 from collections.abc import Mapping
 from typing import Any, TypedDict
 
+import msgspec
 import numpy as np
 import torch
 
-from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
+from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, Operation, PayloadReply
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.tensor_utils import JaggedColumn
 
 # Target contiguous slab size when reconstructing homogeneous tensor lists on the receiver.
 # Keeps whole rows intact while bounding memory pinned if a subset of rows is later cleared.
 _TENSOR_LIST_SLAB_BYTES = 16 * 1024 * 1024
+
+
+class _StoredField(msgspec.Struct, forbid_unknown_fields=True):
+    # Defer dtype extensions until we know the entire reply matches the storage schema.
+    dtype: msgspec.Raw
+    shapes: list[tuple[int, ...]] | None
+
+
+class _UpdateMeta(msgspec.Struct, forbid_unknown_fields=True):
+    stored_shapes: dict[str, _StoredField]
+
+
+_update_decoder = msgspec.msgpack.Decoder(_UpdateMeta)
+
+
+def decode_write_reply(operation: str, raw: bytes, wire_bytes: int) -> PayloadReply:
+    """Decode stored shapes directly as tuples for the manager, preserving custom replies."""
+    frames = serial_utils.unpack_from(raw)
+    if operation == Operation.UPDATE and len(frames) == 1:
+        try:
+            update = _update_decoder.decode(frames[0])
+        except msgspec.ValidationError:
+            pass  # Custom handlers may return unrelated or additional metadata.
+        else:
+            fields = {
+                name: {"dtype": serial_utils.decode([field.dtype]), "shapes": field.shapes}
+                for name, field in update.stored_shapes.items()
+            }
+            return PayloadReply(meta={"stored_shapes": fields}, wire_bytes=wire_bytes)
+    return PayloadReply(meta=serial_utils.decode(frames), wire_bytes=wire_bytes)
 
 
 def _try_row_contiguous_2d_u8(tensor: torch.Tensor) -> tuple[np.ndarray, int] | None:
