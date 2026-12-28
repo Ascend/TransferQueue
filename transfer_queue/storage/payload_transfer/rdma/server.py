@@ -33,7 +33,6 @@ import asyncio
 import collections
 import concurrent.futures
 import enum
-import functools
 import threading
 import time
 from contextlib import ExitStack
@@ -72,7 +71,7 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     read_signaling_frame,
     write_signaling_frame,
 )
-from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
+from transfer_queue.utils.affinity_utils import configure_storage_worker_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
 
@@ -164,20 +163,14 @@ class RdmaServer:
         self._next_lease_id = 1
         self._thread: threading.Thread | None = None
 
-        worker_threads = min(TQ_NUM_THREADS, CPU_COUNT)
-        if cfg.affinity_plan is not None and cfg.affinity_plan.cpu_set:
-            worker_threads = min(worker_threads, len(cfg.affinity_plan.cpu_set))
         tag = engine.backend_name
         try:
             self._pool, self._window_lease, self._window_metadata = self._allocate_window()
             self._worker_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1,
                 thread_name_prefix=f"tq-{tag}-srv-work-{cfg.owner_id}",
-                initializer=functools.partial(
-                    set_pytorch_auto_parallel_threads,
-                    target_num_threads=max(1, worker_threads),
-                    info=f"[{cfg.owner_id}] {tag}_srv_worker",
-                ),
+                initializer=configure_storage_worker_threads,
+                initargs=(cfg.affinity_plan, f"[{cfg.owner_id}] {tag}_srv_worker"),
             )
             self._port = self._start_signaling_thread()
             self.peer_info = PayloadPeerInfo(

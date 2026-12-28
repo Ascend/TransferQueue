@@ -106,7 +106,7 @@ Controller calls, input preparation, manager-side TensorDict reassembly and trai
 outside the timed requests.
 
 Each client uses one PyTorch CPU thread. The storage worker uses the normal `TQ_NUM_THREADS`
-setting (default 8, capped by available cores). This controls parallelism within CPU operations.
+setting (default 4, capped by available CPUs). This controls parallelism within CPU operations.
 One worker still handles requests sequentially. The console and `worker_torch_threads` report
 the value read in that worker. To compare revisions with one compute thread, run
 `export TQ_NUM_THREADS=1` before starting both commands.

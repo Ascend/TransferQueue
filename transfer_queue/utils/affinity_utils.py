@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from transfer_queue.utils.common import set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.rdma_utils import RdmaDeviceInfo, discover_rdma_devices
 
@@ -75,6 +76,15 @@ def get_process_cpu_affinity() -> frozenset[int]:
         except OSError:
             pass
     return frozenset(range(os.cpu_count() or 1))
+
+
+def configure_storage_worker_threads(plan: LocalAffinityPlan | None, info: str) -> None:
+    """Limit PyTorch intra-op parallelism on the calling SimpleStorage worker."""
+    # Repeated small merges can spend more time synchronizing a large thread team than copying.
+    threads = min(int(os.environ.get("TQ_NUM_THREADS", 4)), len(get_process_cpu_affinity()))
+    if plan is not None and plan.cpu_set:
+        threads = min(threads, len(plan.cpu_set))
+    set_pytorch_auto_parallel_threads(target_num_threads=max(1, threads), info=info)
 
 
 def discover_numa_cpus(sys_node_root: Path = Path("/sys/devices/system/node")) -> dict[int, frozenset[int]]:
