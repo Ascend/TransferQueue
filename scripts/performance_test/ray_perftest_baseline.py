@@ -63,7 +63,7 @@ def create_test_case(
 
     total_size_gb = regular_field_size_gb * field_num
 
-    logger.info(f"Total data size: {total_size_gb:.6f} GB")
+    logger.info(f"Total data size: {total_size_gb:.6f} GiB")
 
     # Determine torch device
     torch_device = None
@@ -145,7 +145,7 @@ def create_complex_test_case(
         + nontensor_field_size_gb * num_nontensor_fields
     )
 
-    logger.info(f"Total data size: {total_size_gb:.6f} GB")
+    logger.info(f"Total data size: {total_size_gb:.6f} GiB")
 
     # Determine torch device
     torch_device = None
@@ -241,7 +241,7 @@ class RayBaselineTester:
             global_batch_size: Global batch size
             field_num: Number of fields
             seq_len: Sequence length
-            num_test_iterations: Number of test iterations
+            num_test_iterations: Number of measured iterations
             head_node_ip: Head node IP address
             worker_node_ip: Worker node IP address
             output_csv: Path to output CSV file (optional)
@@ -279,6 +279,16 @@ class RayBaselineTester:
 
         logger.info(f"RemoteDataStore created on {reader_node}")
 
+    def run_iterations(self) -> list[dict[str, Any]]:
+        """Warm up once, then measure repeated round trips on the same dataset."""
+        logger.info("Warm-up (excluded from results)")
+        self.run_throughput_test()
+        results = []
+        for i in range(self.num_test_iterations):
+            logger.info(f"Measured iteration {i + 1}/{self.num_test_iterations}")
+            results.append(self.run_throughput_test(skip_dataset_create=True))
+        return results
+
     def run_throughput_test(self, skip_dataset_create=False) -> dict[str, Any]:
         """Run the throughput test and print results.
 
@@ -314,8 +324,6 @@ class RayBaselineTester:
         put_time = end_put - start_put
         put_gbit_per_sec = (self.total_data_size_gb * 8) / put_time
 
-        time.sleep(2)
-
         # GET operation - retrieve data from remote actor
         logger.info("Starting GET operation...")
         start_get = time.perf_counter()
@@ -334,12 +342,12 @@ class RayBaselineTester:
         logger.info("=" * 60)
         logger.info("RAY BASELINE THROUGHPUT TEST SUMMARY")
         logger.info("=" * 60)
-        logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
+        logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GiB")
         logger.info(f"PUT Time: {put_time:.8f}s")
         logger.info(f"GET Time: {get_time:.8f}s")
-        logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gb/s")
-        logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gb/s")
-        logger.info(f"Total Throughput (round-trip): {total_gbit_per_sec:.8f} Gb/s")
+        logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gibit/s")
+        logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gibit/s")
+        logger.info(f"Total Throughput (round-trip): {total_gbit_per_sec:.8f} Gibit/s")
         logger.info("=" * 60)
 
         size_label = (
@@ -408,8 +416,8 @@ def main() -> None:
     parser.add_argument(
         "--num_test_iterations",
         type=int,
-        default=4,
-        help="Number of test iterations (default: 4)",
+        default=5,
+        help="Measured iterations after one warm-up (default: 5)",
     )
     parser.add_argument(
         "--head_node_ip",
@@ -455,6 +463,8 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    if args.num_test_iterations < 1:
+        parser.error("--num_test_iterations must be positive")
 
     # Create and run tester
     tester = RayBaselineTester(
@@ -471,16 +481,7 @@ def main() -> None:
         group=args.group,
     )
 
-    # Run test multiple times
-    all_results = []
-    for i in range(args.num_test_iterations):
-        logger.info("-" * 60)
-        logger.info(f"Iteration {i + 1}/{args.num_test_iterations}")
-        logger.info("-" * 60)
-        result = tester.run_throughput_test(skip_dataset_create=(i != 0))
-        all_results.append(result)
-
-    # Write to CSV if output path is specified
+    all_results = tester.run_iterations()
     if args.output_csv:
         write_results_to_csv(all_results, args.output_csv)
 
