@@ -33,6 +33,7 @@ from transfer_queue.storage.managers.base import StorageManager, StorageManagerF
 from transfer_queue.storage.payload_transfer import (
     DirectTensorDestination,
     Operation,
+    OutputColumn,
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransfer,
@@ -42,7 +43,6 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
-from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
@@ -202,12 +202,12 @@ class _RoutedGetRequest(NamedTuple):
     fields: tuple[str, ...]
     rows: list[_ReadMapping]
 
-    def destinations(self, columns: dict[str, Column]) -> dict[str, DirectTensorDestination] | None:
+    def destinations(self, columns: dict[str, OutputColumn]) -> dict[str, DirectTensorDestination] | None:
         """Build per-field direct destinations sharing this SU request's output row positions."""
         fields = [f for f in self.fields if f in columns]
         if not fields:
             return None
-        # For aligned kv_link groups, write only slot 0 per group; Column.finish() broadcasts the rest.
+        # For aligned kv_link groups, write only slot 0 per group; OutputColumn.finish() broadcasts the rest.
         rows = tuple(row.output_positions[0] for row in self.rows)
         # Compress equal-step positions into a range so the codec takes its O(1) 1-D/2-D slice path.
         step = rows[1] - rows[0] if len(rows) > 1 else 1
@@ -237,7 +237,7 @@ def _request_group_size(rows: list[_ReadMapping]) -> int:
     return 0
 
 
-def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGetRequest]) -> dict[str, Column]:
+def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGetRequest]) -> dict[str, OutputColumn]:
     """Allocate a column only if all its requests agree on the output group size."""
     groups: dict[str, int] = {}
     for req in routed_requests:
@@ -249,7 +249,7 @@ def _preallocate_get_fields(metadata: BatchMeta, routed_requests: list[_RoutedGe
     columns = {}
     for field, group_size in groups.items():
         if group_size and metadata.size % group_size == 0:
-            column = Column.allocate(metadata.field_schema.get(field), metadata.size, group_size)
+            column = OutputColumn.allocate(metadata.field_schema.get(field), metadata.size, group_size)
             if column is not None:
                 columns[field] = column
     return columns

@@ -38,6 +38,7 @@ from transfer_queue.storage.payload_transfer import (
     DirectTensorDestination,
     NixlPayloadTransfer,
     Operation,
+    OutputColumn,
     PayloadPeerInfo,
     PayloadReply,
     PayloadTransferFactory,
@@ -47,7 +48,6 @@ from transfer_queue.storage.payload_transfer import (
 )
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import prepare_payload_plan
-from transfer_queue.storage.payload_transfer.direct_get import Column
 from transfer_queue.storage.payload_transfer.nixl import transfer as nixl_transfer
 from transfer_queue.storage.payload_transfer.nixl import utils as nixl_utils
 from transfer_queue.storage.payload_transfer.nixl.engine import NixlClientEngine
@@ -787,7 +787,7 @@ async def test_real_nixl_ucx_streaming_direct_get_and_invalid_backend():
         ones = [torch.ones(1024, dtype=torch.float32) for _ in range(96)]
         await cli.request(peer, RequestHeader(Operation.UPDATE, {"key": "rows"}), send={"x": ones})
 
-        col = Column((96, 1024), torch.float32)
+        col = OutputColumn((96, 1024), torch.float32)
         col.values.zero_()
         dest = DirectTensorDestination(col, range(96))
         reply = await cli.request(peer, RequestHeader(Operation.GET, {"key": "rows"}), destinations={"x": dest})
