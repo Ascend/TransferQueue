@@ -105,8 +105,6 @@ class PayloadTransfer(ABC):
     # True when ``request(..., destinations=...)`` can unpack GET CPU tensor rows directly
     # into caller-preallocated buffers instead of allocating intermediate receive buffers.
     supports_direct_get: bool = False
-    # Accept JaggedColumn views as PUT and UPDATE inputs.
-    supports_jagged_put: bool = False
 
     # ==================== Server-side (called by SimpleStorageUnit) ====================
 
@@ -141,7 +139,8 @@ class PayloadTransfer(ABC):
         """Send one storage request to ``peer_info`` and await its ``PayloadReply``.
 
         Write path (``PUT`` / ``UPDATE``):
-            Pass unencoded field values in ``send`` (``destinations`` must be ``None``). Returns
+            Pass unencoded field values, including selected ``JaggedColumn`` views, in
+            ``send`` (``destinations`` must be ``None``). Returns
             ``PayloadReply(meta=..., payload=None)`` after the StorageUnit commits the write. Once
             returned, the backend no longer reads ``send`` and source buffers may be reused.
 

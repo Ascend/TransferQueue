@@ -198,7 +198,7 @@ async def mock_async_storage_manager():
         # Mock the manager without actually connecting
         manager = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         manager.storage_manager_id = "test_storage_manager"
-        manager.payload_transfer = Mock(supports_jagged_put=False, supports_direct_get=False)
+        manager.payload_transfer = Mock(supports_direct_get=False)
         manager.config = config
         manager.controller_info = controller_info
         manager.storage_unit_infos = storage_unit_infos
@@ -237,7 +237,6 @@ async def test_get_rejects_inconsistent_direct_completion(mock_async_storage_man
 async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storage_manager):
     """One shard has only an empty row. The other has adjacent rows and a hole."""
     manager = mock_async_storage_manager
-    manager.payload_transfer.supports_jagged_put = True
     manager.notify_data_update = AsyncMock(return_value=True)
     values = torch.arange(42).reshape(14, 3)[2:]
     seq = torch.nested.nested_tensor_from_jagged(

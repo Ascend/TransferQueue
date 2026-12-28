@@ -275,7 +275,7 @@ async def test_transient_put_and_get_failures_recover_without_diagnosis():
 
 @pytest.mark.asyncio
 async def test_update_reports_controller_rejection_after_storage_commit():
-    manager = _manager(transfer=MagicMock(supports_jagged_put=False))
+    manager = _manager()
     manager._update_to_single_storage_unit = AsyncMock(
         return_value={"input_ids": {"dtype": torch.int64, "shapes": [(3,)]}}
     )
