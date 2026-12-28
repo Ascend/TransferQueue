@@ -24,7 +24,7 @@ import warnings
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextvars import ContextVar
-from typing import Any, TypeAlias
+from typing import Any, TypeAlias, TypedDict
 
 import cloudpickle
 import msgspec
@@ -521,7 +521,7 @@ class MsgpackDecoder:
             meta = pickle.loads(data)
             return self._decode_numpy(meta)
         if code == CUSTOM_TYPE_BATCH_META:
-            return _batch_meta_from_wire(msgpack.decode(data))
+            return _decode_batch_meta(data)
 
         raise NotImplementedError(f"Extension type code {code} is not supported")
 
@@ -585,11 +585,50 @@ def _batch_meta_to_wire(metadata: BatchMeta) -> dict[str, Any]:
     return wire
 
 
-def _batch_meta_from_wire(wire: dict[str, Any]) -> BatchMeta:
+class _BatchField(msgspec.Struct, forbid_unknown_fields=True):
+    """Decode controller shapes as tuples without allocating a temporary list per row."""
+
+    dtype: str | None
+    shape: tuple[int, ...] | None
+    is_nested: bool
+    is_non_tensor: bool
+    per_sample_shapes: list[tuple[int, ...] | None] | None | msgspec.UnsetType = msgspec.UNSET
+
+
+class _BatchMetaWire(TypedDict, total=False):
+    global_indexes: list[int]
+    partition_ids: list[str]
+    field_schema: dict[str, _BatchField]
+    production_status: bytes
+    custom_meta: list[dict[str, Any]]
+    custom_backend_meta: list[dict[str, Any]]
+    links: list[dict[str, int]]
+
+
+_batch_meta_decoder = msgpack.Decoder(_BatchMetaWire)
+
+
+def _decode_batch_meta(data: memoryview) -> BatchMeta:
+    try:
+        wire = _batch_meta_decoder.decode(data)
+    except msgspec.ValidationError:
+        # User-created BatchMeta fields can omit controller keys or carry extra attributes.
+        wire = msgpack.decode(data)
+        fields = decode_field_schema(wire["field_schema"])
+    else:
+        fields = {}
+        for name, field in wire["field_schema"].items():
+            meta = msgspec.structs.asdict(field)
+            if field.per_sample_shapes is msgspec.UNSET:
+                del meta["per_sample_shapes"]
+            if field.dtype is not None:
+                meta["dtype"] = parse_torch_dtype(field.dtype, name)
+            fields[name] = meta
+
     return BatchMeta(
         global_indexes=wire["global_indexes"],
         partition_ids=wire["partition_ids"],
-        field_schema=decode_field_schema(wire["field_schema"]),
+        field_schema=fields,
         production_status=np.frombuffer(wire["production_status"], dtype=np.int8),
         custom_meta=wire.get("custom_meta"),
         _custom_backend_meta=wire.get("custom_backend_meta"),

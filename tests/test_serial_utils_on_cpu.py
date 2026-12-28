@@ -276,6 +276,25 @@ def test_batch_meta_round_trips_through_native_msgpack():
     assert restored.production_status.flags.writeable
 
 
+@pytest.mark.parametrize("extra", [{}, {"labels": ["a", "b"]}])
+def test_batch_meta_preserves_controller_shapes_and_extra_fields(extra):
+    schema = {
+        "scalar": {"dtype": torch.int64, "shape": (), "is_nested": False, "is_non_tensor": False},
+        "tokens": {
+            "dtype": torch.float32,
+            "shape": None,
+            "is_nested": True,
+            "is_non_tensor": False,
+            "per_sample_shapes": [(8, 2), None, (0, 2)],
+            **extra,
+        },
+    }
+    metadata = BatchMeta([7, 4, 9], ["train"] * 3, field_schema=schema)
+    restored = decode(encode(metadata))
+    assert restored.field_schema == schema
+    assert restored.select_samples([2, 0]).get_shapes("tokens") == [(0, 2), (8, 2)]
+
+
 @pytest.mark.parametrize("dtype", [torch.int64, "int64", "torch.int64", "torch.long", None])
 def test_field_dtype_uses_canonical_wire_name(dtype):
     fields = {"ids": {"dtype": dtype}}
