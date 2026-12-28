@@ -76,8 +76,8 @@ class JaggedColumn:
             [self.shapes[i] for i in positions],
         )
 
-    def byte_spans(self) -> Iterator[memoryview]:
-        """Yield adjacent runs as independent slices so each send plan can release its own views."""
+    def byte_ranges(self) -> Iterator[tuple[int, int]]:
+        """Yield (byte offset, byte length) for adjacent runs in request order."""
         if not self.values:
             return
         start = end = 0
@@ -86,11 +86,11 @@ class JaggedColumn:
                 continue
             if offset != end:
                 if end > start:
-                    yield self.values[start * self.step_bytes : end * self.step_bytes]
+                    yield start * self.step_bytes, (end - start) * self.step_bytes
                 start = offset
             end = offset + shape[0]
         if end > start:
-            yield self.values[start * self.step_bytes : end * self.step_bytes]
+            yield start * self.step_bytes, (end - start) * self.step_bytes
 
 
 def _pack_tensor_values(values: list[Any], fallback_logger: logging.Logger | None = None) -> Tensor | NonTensorStack:
