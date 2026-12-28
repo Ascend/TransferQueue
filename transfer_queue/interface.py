@@ -1451,6 +1451,11 @@ def get_client():
     return _TQ_CLIENT
 
 
+def get_aux_store():
+    """Return the local client's auxiliary store, attaching to an existing TQ runtime if needed."""
+    return _maybe_create_tq_client().get_aux_store()
+
+
 # ==================== Checkpoint API ====================
 
 _METADATA_FILE = "metadata.json"

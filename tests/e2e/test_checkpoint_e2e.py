@@ -22,6 +22,7 @@ Run with:
 import json
 import os
 import pickle
+from unittest.mock import Mock, patch
 
 import pytest
 import ray
@@ -150,6 +151,100 @@ class TestCheckpointRoundtrip:
         retrieved = tq.kv_batch_get(keys=keys, partition_id=partition_id)
         _assert_tensor_equal(retrieved["input_ids"], input_ids)
         _assert_tensor_equal(retrieved["attention_mask"], attention_mask)
+
+    def test_aux_output_fields(self, tq_system, checkpoint_dir, monkeypatch, request):
+        from transfer_queue.aux_output import AuxClientState, client_ops
+        from transfer_queue.aux_output.adapter import VllmAuxStoreAdapter
+
+        client = tq.get_client()
+        aux = AuxClientState.from_config({"object_store": "fake.Store", "restore_key_prefix": "new/"}, client.client_id)
+        monkeypatch.setattr(client, "_aux", aux)
+        request.addfinalizer(aux.close)
+
+        # Store bytes separately from keys so reads after restore exercise the remapped directories.
+        objects = {"v1/aa": b"routes", "v2/tail-1": b"tail", "teacher/bb": b"teacher"}
+        ids = torch.arange(8, dtype=torch.int32).reshape(4, 2)
+        payloads = {
+            b"routes": (0, {"routed_experts": torch.tensor([1, 2], dtype=torch.uint16).view(2, 1, 1)}),
+            b"tail": (2, {"routed_experts": torch.tensor([3], dtype=torch.uint16).view(1, 1, 1)}),
+            b"teacher": (0, {"topk_token_ids": ids, "topk_logprobs": -ids.float()}),
+        }
+        store = Mock(get=objects.get, put_batch=lambda keys, values: objects.update(zip(keys, values, strict=True)))
+
+        def read_fields(store, spans_list, fields, *, out=None):
+            rows = []
+            for i, spans in enumerate(spans_list):
+                row = {}
+                for field in fields:
+                    chunks = []
+                    for key, start, end in spans:
+                        offset, data = payloads[store.get(key)]
+                        chunks.append(data[field][start - offset : end - offset])
+                    row[field] = torch.cat(chunks)
+                    if out is not None:
+                        out[i][field].copy_(row[field])
+                rows.append((row, None, None))
+            return rows
+
+        adapter = VllmAuxStoreAdapter(store, read_fields)
+        factory = Mock(return_value=adapter)
+        monkeypatch.setattr(client_ops, "create_aux_store_adapter", factory)
+        route = tq.AuxRef.from_spans([("v1/aa", 0, 2), ("v2/tail-1", 2, 3)], seq_len=4)
+        teacher = tq.AuxRef.from_spans([("teacher/bb", 1, 3)], seq_len=4)
+        fields = TensorDict(
+            {
+                "score": torch.ones(2, 1),
+                tq.AUX_SLOT: NonTensorStack(route, route.zero_like(2)),
+                tq.AUX_TEACHER_SLOT: NonTensorStack(teacher, teacher.zero_like(2)),
+            },
+            batch_size=[2],
+        )
+        keys = ["sample", "pad"]
+        meta = tq.kv_batch_put(keys, "train", fields=fields)
+        assert set(meta.fields) == {"score", "routed_experts", "teacher_ids", "teacher_logprobs"}
+        raw = tq.kv_batch_get(keys, "train", resolve_aux=False)
+        assert raw[tq.AUX_SLOT][0] == route and raw[tq.AUX_TEACHER_SLOT][0] == teacher
+        scores = tq.kv_batch_get(keys, "train", select_fields=["score"])
+        _assert_tensor_equal(scores["score"], fields["score"])
+        factory.assert_not_called()
+
+        # A padding-only read probes the field shapes before the first real sample.
+        pad = tq.kv_batch_get(["pad"], "train")
+        assert not pad["routed_experts"].values().any() and not pad["teacher_ids"].values().any()
+        assert tq.get_aux_store() is adapter
+        factory.assert_called_once()
+        objects["missing.dropped"] = b"queue full"
+        with pytest.raises(RuntimeError, match="dropped"):
+            adapter.get_batch_bytes(["missing"], timeout_s=0.1)
+
+        with patch.object(client, "save_storage_checkpoint", side_effect=NotImplementedError):
+            tq.save_checkpoint(checkpoint_dir)
+        metadata = json.loads((checkpoint_dir / "metadata.json").read_text())
+        assert metadata["aux_saved"] and not metadata["storage_saved"]
+        tq.save_checkpoint(checkpoint_dir)
+        assert len(json.loads((checkpoint_dir / "aux_manifest.json").read_text())["objects"]) == 3
+        tq.kv_clear(keys, "train")
+        objects.clear()
+        tq.load_checkpoint(checkpoint_dir)
+        assert len(objects) == 3 and all(key.startswith("new/") for key in objects)
+        restored = tq.kv_batch_get(keys, "train")
+        routes = restored["routed_experts"]
+        assert routes.dtype == torch.int16 and routes.offsets().tolist() == [0, 4, 6]
+        assert routes.values().flatten().tolist() == [1, 2, 3, 0, 0, 0]
+        expected = torch.zeros(6, 2, dtype=torch.int32)
+        expected[1:3] = ids[1:3]
+        torch.testing.assert_close(restored["teacher_ids"].values(), expected)
+        torch.testing.assert_close(restored["teacher_logprobs"].values(), -expected.float())
+
+        tq.kv_clear(["sample"], "train", fields=["routed_experts", "teacher_ids", "teacher_logprobs"])
+        assert tq.kv_exists(["sample"], "train") == {"sample": ["score"]}
+
+        # Inline and external routes can coexist, but cannot be resolved as one column.
+        tq.kv_put("sample", "train", fields={"routed_experts": torch.ones(4, 1, 1, dtype=torch.int16)})
+        assert "routed_experts" not in tq.kv_batch_get(keys, "train")
+        mixed = tq.BatchMeta.concat([client.kv_retrieve_meta([key], "train") for key in keys], validate=False)
+        with pytest.raises(ValueError, match="cannot mix AuxRef and inline rows"):
+            client.get_data(mixed)
 
     def test_controller_metadata(self, tq_system, checkpoint_dir, controller):
         # Define test data

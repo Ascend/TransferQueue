@@ -24,6 +24,7 @@ import zmq
 from msgspec import msgpack
 from tensordict import LazyStackedTensorDict, NonTensorData, NonTensorStack, TensorDict
 
+from transfer_queue import AUX_SLOT, AuxRef
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.serial_utils import (
     _PICKLE_FALLBACK_SENTINEL,
@@ -232,6 +233,8 @@ def test_batch_meta_round_trips_through_native_msgpack():
     """A standard MessagePack decoder can read a populated BatchMeta payload."""
     tags = [{"source": ["rollout", 5, 0.5, False, None], "empty": []}, {}]
     backend_meta = [{"scalar": None, "nested": {"n_chunks": 2}}, {"scalar": "strategy"}]
+    spans = [("v1/aa", 0, 2), ("v1/bb", 2, 4), ("v1/tail-1", 4, 5), ("v2/cc", 5, 7)]
+    backend_meta[0][AUX_SLOT] = AuxRef.from_spans(spans, seq_len=7).to_meta()
     metadata = BatchMeta(
         global_indexes=[np.int64(101), 7],
         partition_ids=["train", "train"],
@@ -269,6 +272,7 @@ def test_batch_meta_round_trips_through_native_msgpack():
     assert restored.get_shapes("nested") == [(3,), None]
     assert restored.custom_meta == tags
     assert restored._custom_backend_meta == backend_meta
+    assert AuxRef.from_meta(restored._custom_backend_meta[0][AUX_SLOT]).to_spans() == spans
     assert restored._links == metadata._links
     assert restored.extra_info == {}
     assert metadata.extra_info == {"large_int": 2**70}

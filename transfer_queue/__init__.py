@@ -34,6 +34,7 @@ from .interface import (
     async_kv_update,
     close,
     dump_data_by_key,
+    get_aux_store,
     get_client,
     get_metrics_endpoint,
     init,
@@ -134,6 +135,7 @@ __all__ = (
     + [
         # Low-Level Native Interface
         "get_client",
+        "get_aux_store",
         "BatchMeta",
         "TransferQueueClient",
         "StorageKeyNotFoundError",
