@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import subprocess
+
 import pytest
 
 from transfer_queue.storage.bootstrap import yuanrong_bootstrap as bootstrap
@@ -42,8 +44,49 @@ def test_worker_lifecycle(mocker, ds_version, is_head):
         expected.extend(["--enable_worker_worker_batch_get", "true"])
     assert run.call_args.args[0] == [*expected, "--shared_memory_size_mb", "512"]
 
-    bootstrap.stop_datasystem_worker(worker, started)
-    stop = ["dscli", "stop", "--worker_address", worker]
     if owns_coordinator:
-        stop.extend(["--coordinator_address", address])
-    assert run.call_args.args[0] == stop
+        assert run.call_args.kwargs["timeout"] > 2 * 90
+    bootstrap.stop_datasystem_worker(worker, started)
+    stops = [["dscli", "stop", "--worker_address", worker]]
+    if owns_coordinator:
+        stops.append(["dscli", "stop", "--coordinator_address", address])
+    assert [call.args[0] for call in run.call_args_list[1:]] == stops
+
+
+@pytest.mark.parametrize("flag", ["--remote_h2d_device_ids", "--ascend_device_ids"])
+@pytest.mark.parametrize("ds_version", ["0.8.1", "0.10.0", "0.10.1"])
+def test_npu_worker_args(mocker, monkeypatch, ds_version, flag):
+    """Both flag spellings restore device visibility for a CPU-only actor."""
+    mocker.patch.object(bootstrap, "version", return_value=ds_version)
+    mocker.patch.object(bootstrap.shutil, "which", return_value="dscli")
+    run = mocker.patch.object(bootstrap.subprocess, "run")
+    run.return_value = subprocess.CompletedProcess([], 0, "[  OK  ]")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "")
+    for name in ("DS_D2H_MEMCPY_POLICY", "DS_H2D_MEMCPY_POLICY"):
+        monkeypatch.delenv(name, raising=False)
+    bootstrap.start_datasystem_worker("host:31501", "host:2379", True, f"{flag} 0,1")
+    expected = "--ascend_device_ids" if ds_version == "0.10.1" else "--remote_h2d_device_ids"
+    assert run.call_args.args[0][-2:] == [expected, "0,1"]
+    env = run.call_args.kwargs["env"]
+    assert env["ASCEND_RT_VISIBLE_DEVICES"] == "0,1"
+    assert env["DS_D2H_MEMCPY_POLICY"] == env["DS_H2D_MEMCPY_POLICY"] == "direct"
+
+
+@pytest.mark.parametrize(
+    "args", ["--ascend_device_ids", "--remote_h2d_device_ids 0,x", "--ascend_device_ids=0 --remote_h2d_device_ids 1"]
+)
+def test_invalid_device_args(args):
+    """Reject ambiguous or malformed device lists before starting services."""
+    with pytest.raises(RuntimeError, match="device ID"):
+        bootstrap._normalize_npu_args(args, True)
+
+
+@pytest.mark.parametrize("failure", [subprocess.CompletedProcess([], 1), subprocess.TimeoutExpired("dscli", 90)])
+def test_coordinator_stop_after_worker_failure(mocker, failure):
+    """An absent or hung worker must not prevent Coordinator cleanup."""
+    run = mocker.patch.object(bootstrap.subprocess, "run", side_effect=[failure, subprocess.CompletedProcess([], 0)])
+    bootstrap.stop_datasystem_worker("host:31501", "host:2379")
+    assert [call.args[0] for call in run.call_args_list] == [
+        ["dscli", "stop", "--worker_address", "host:31501"],
+        ["dscli", "stop", "--coordinator_address", "host:2379"],
+    ]
