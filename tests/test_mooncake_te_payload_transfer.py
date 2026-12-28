@@ -32,6 +32,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, patch
 
+import cloudpickle
 import numpy as np
 import pytest
 import torch
@@ -1450,7 +1451,7 @@ async def test_manager_direct_get_e2e_fallbacks_and_retry(monkeypatch):
                 res = su1_hook[0](res)
             parser = h.params.get("data_parser")
             if parser is not None:
-                res = parser(res, h.params.get("parser_args"))
+                res = cloudpickle.loads(parser)(res, h.params.get("parser_args"))
             return PayloadReply(meta={"ok": True}, payload=res)
 
         return _handle
