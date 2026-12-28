@@ -22,6 +22,7 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
+import msgspec
 import torch
 import zmq
 from omegaconf import DictConfig
@@ -43,8 +44,10 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
+from transfer_queue.utils.serial_utils import PackedCallable
 from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
@@ -71,6 +74,14 @@ TQ_SIMPLE_STORAGE_DUMP_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_DUMP_TIME
 
 
 _SHAREABLE_PARSER_ARG_TYPES = (type(None), bool, int, float, str)
+
+
+async def _pack_callback(fn: Callable) -> PackedCallable:
+    """Serialize once before dispatch, keeping large closures off the event loop."""
+    try:
+        return await asyncio.to_thread(PackedCallable, fn)
+    except Exception as exc:
+        raise RuntimeError(f"Failed to serialize storage callback: {type(exc).__name__}: {exc}") from exc
 
 
 def _parser_arg_identity(parser_arg: Any, pos: int) -> tuple:
@@ -126,9 +137,13 @@ def _describe_unit_state(body: dict[str, Any]) -> str:
     return f"verdict=unit_serving_again ({' '.join(parts)})"
 
 
+_StoredShapes = dict[str, tuple[str, list[tuple[int, ...]]] | None]
+_STORED_SHAPES_DECODER = msgspec.msgpack.Decoder(_StoredShapes)
+
+
 def _build_update_field_schema(
     global_indexes: list[int],
-    per_unit: list[tuple[list[int], dict[str, dict[str, Any]]]],
+    per_unit: list[tuple[list[int], _StoredShapes]],
 ) -> FieldSchema:
     """Assemble field schemas in batch order from per-unit shapes and batch positions."""
     repeated_positions = None
@@ -137,20 +152,18 @@ def _build_update_field_schema(
         # last stored value, even when earlier occurrences had different shapes.
         last_positions = {idx: pos for pos, idx in enumerate(global_indexes)}
         repeated_positions = [last_positions[idx] for idx in global_indexes]
-    dtypes: dict[str, Any] = {}
+    dtypes: dict[str, str] = {}
     shapes: dict[str, list[tuple | None]] = defaultdict(lambda: [None] * len(global_indexes))
     non_tensor: set[str] = set()
     for batch_positions, described in per_unit:
         for field_name, description in described.items():
-            unit_shapes = description["shapes"]
-            if unit_shapes is None:
+            if description is None:
                 non_tensor.add(field_name)
                 continue
-            dtypes[field_name] = description["dtype"]
+            dtypes[field_name], unit_shapes = description
             ordered = shapes[field_name]
-            # Serialization turns the unit's tuples into lists; shapes are compared and hashed here.
             for pos, shape in zip(batch_positions, unit_shapes, strict=True):
-                ordered[pos] = tuple(shape)
+                ordered[pos] = shape
 
     field_schema: dict[str, dict[str, Any]] = {}
     for field_name in non_tensor | set(shapes):
@@ -165,7 +178,7 @@ def _build_update_field_schema(
             ordered = [ordered[pos] for pos in repeated_positions]
         is_nested = len(set(ordered)) > 1
         field_schema[field_name] = {
-            "dtype": dtypes[field_name],
+            "dtype": serial_utils.parse_torch_dtype(dtypes[field_name], field_name),
             "shape": None if is_nested else ordered[0],
             "is_nested": is_nested,
             "is_non_tensor": False,
@@ -526,6 +539,8 @@ class AsyncSimpleStorageManager(StorageManager):
 
         field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
+        if data_parser is not None and len(routing) > 1:
+            data_parser = await _pack_callback(data_parser)
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             tasks.append(
@@ -579,6 +594,8 @@ class AsyncSimpleStorageManager(StorageManager):
             return {}
 
         routing = self._group_by_hash(metadata.global_indexes)
+        if len(routing) > 1:
+            merge_fn = await _pack_callback(merge_fn)
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             unit_columns = {
@@ -736,7 +753,7 @@ class AsyncSimpleStorageManager(StorageManager):
         merge_fn: Callable[[Any, Any], Any],
         merge_plan: dict[str, dict[str, Any]],
         target_storage_unit: str,
-    ) -> dict[str, dict[str, Any]]:
+    ) -> _StoredShapes:
         # A merge reads stored state, so _request_payload's default max_attempts=1 prevents double folding.
         reply = await self._request_payload(
             target_storage_unit,
@@ -744,7 +761,7 @@ class AsyncSimpleStorageManager(StorageManager):
             {"global_indexes": global_indexes, "merge_fn": merge_fn, "merge_plan": merge_plan},
             data=storage_data,
         )
-        return reply.meta.get("stored_shapes", {})
+        return _STORED_SHAPES_DECODER.decode(reply.meta["stored_shapes"])
 
     @staticmethod
     def _pack_field_values(values: list) -> torch.Tensor | NonTensorStack:
@@ -832,6 +849,8 @@ class AsyncSimpleStorageManager(StorageManager):
             for fields, rows in rows_by_fields.items()
             for su_id, group in self._group_by_hash([row.global_index for row in rows]).items()
         ]
+        if data_parser is not None and len(routed_requests) > 1:
+            data_parser = await _pack_callback(data_parser)
         columns = _preallocate_get_fields(metadata, routed_requests) if use_direct_get else {}
         tasks = [
             self._get_from_single_storage_unit(
