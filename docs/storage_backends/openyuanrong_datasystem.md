@@ -286,7 +286,31 @@ TransferQueue automatically handles cleanup when calling `tq.close()`, which sto
 
 When you need to manually manage Yuanrong datasystem (e.g., independent deployment, integration with other systems), you can use `dscli` command-line tool.
 
-### Start Metastore + Worker on Head Node
+### Datasystem 0.10.1: Coordinator + Worker
+
+The `yuanrong` extra stays below 0.10.1 pending NPU validation. To test 0.10.1 explicitly, install the base TransferQueue package and `openyuanrong-datasystem==0.10.1` with `packaging` instead of the extra. With `auto_init=True`, TransferQueue reuses `metastore_port` for the Coordinator and accepts either `--remote_h2d_device_ids` or `--ascend_device_ids` in `worker_args` (not both). It translates the flag name, not device numbers. Non-zero device subsets have not been verified on Ascend hardware.
+
+For manual deployment use `--ascend_device_ids` with logical IDs visible to the Worker. Do not pass `--enable_worker_worker_batch_get` on 0.10.x.
+
+```bash
+# Head: start both services. Set HEAD_IP to the head's reachable address.
+dscli start -a --worker_address "${HEAD_IP}:31501" --coordinator_address "${HEAD_IP}:2379" \
+    --arena_per_tenant 1 --shared_memory_size_mb 8192
+
+# Each other node: set WORKER_IP to that node's address.
+dscli start -w --worker_address "${WORKER_IP}:31501" --coordinator_address "${HEAD_IP}:2379" \
+    --arena_per_tenant 1 --shared_memory_size_mb 8192
+
+# Stop other workers first, then run these independently on the head.
+dscli stop --worker_address "${HEAD_IP}:31501"
+dscli stop --coordinator_address "${HEAD_IP}:2379"
+```
+
+### Datasystem 0.8.1 and 0.10.0: Metastore + Worker
+
+The examples below use 0.8.1. For 0.10.0 omit `--enable_worker_worker_batch_get true`, including in the RDMA examples. Both versions use `--remote_h2d_device_ids` for NPU devices.
+
+#### Start Metastore + Worker on Head Node
 
 ```bash
 dscli start -w --worker_address <HEAD_IP>:31501 \

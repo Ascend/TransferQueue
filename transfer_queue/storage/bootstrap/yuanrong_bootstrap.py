@@ -17,6 +17,7 @@ import logging
 import os
 import shutil
 import subprocess
+from importlib.metadata import version
 from typing import Any
 
 import ray
@@ -29,48 +30,27 @@ logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("TQ_LOGGING_LEVEL", logging.WARNING))
 
 
-def _parse_remote_h2d_device_ids(worker_args: str) -> str | None:
-    """Parse --remote_h2d_device_ids parameter from worker_args string.
+_STOP_TIMEOUT = 90
 
-    Args:
-        worker_args: Worker arguments string, e.g., "--arg1 value1 --remote_h2d_device_ids 0,1,2,3"
 
-    Returns:
-        The device IDs string if found and valid, None otherwise.
-
-    Raises:
-        RuntimeError: If --remote_h2d_device_ids flag is found but has invalid format.
-    """
-    if not worker_args:
-        return None
-
-    args_list = worker_args.split()
-
-    # Find the index of --remote_h2d_device_ids
-    try:
-        idx = args_list.index("--remote_h2d_device_ids")
-    except ValueError:
-        return None
-
-    # Check if there's a value after the flag
-    if idx + 1 >= len(args_list):
-        raise RuntimeError("--remote_h2d_device_ids flag found but no value provided")
-
-    device_ids = args_list[idx + 1]
-
-    # Validate the format: comma-separated digits
-    if not device_ids:
-        raise RuntimeError("Empty device IDs value after --remote_h2d_device_ids")
-
-    # Validate each segment is a digit
-    parts = device_ids.split(",")
-    for part in parts:
-        if not part.isdigit():
-            raise RuntimeError(
-                f"Invalid device ID format: '{device_ids}'. Expected comma-separated digits (e.g., '0,1,2,3')."
-            )
-
-    return device_ids
+def _normalize_npu_args(worker_args: str, use_coordinator: bool) -> tuple[list[str], str | None]:
+    """Normalize the dscli flag and return the device list for the subprocess environment."""
+    args = worker_args.split()
+    device_ids = None
+    for i, arg in enumerate(args):
+        flag, sep, value = arg.partition("=")
+        if flag not in ("--remote_h2d_device_ids", "--ascend_device_ids"):
+            continue
+        if device_ids is not None:
+            raise RuntimeError("Specify NPU device IDs only once")
+        if not sep:
+            value = args[i + 1] if i + 1 < len(args) else ""
+        if not all(part.isdigit() for part in value.split(",")):
+            raise RuntimeError(f"Invalid device ID format for {flag}: expected comma-separated digits")
+        device_ids = value
+        target = "--ascend_device_ids" if use_coordinator else "--remote_h2d_device_ids"
+        args[i : i + (1 if sep else 2)] = [target, value]
+    return args, device_ids
 
 
 def start_datasystem_worker(
@@ -80,32 +60,42 @@ def start_datasystem_worker(
     worker_args: str = "",
     enable_rdma: bool = False,
     ucx_env_vars: dict | None = None,
-) -> None:
-    """Start Yuanrong datasystem worker in metastore mode.
+) -> str | None:
+    """Start a worker and return the address of any standalone Coordinator started with it.
 
     Args:
         worker_address: Worker address in format host:port
-        metastore_address: Metastore address in format host:port
-        is_head: Whether this node should start metastore service
+        metastore_address: Shared Metastore or Coordinator address in format host:port
+        is_head: Whether this node should start the coordination service
         worker_args: Additional arguments to append to dscli start command
+        enable_rdma: Enable RDMA for worker communication.
+        ucx_env_vars: UCX environment overrides for the worker.
 
     Raises:
         RuntimeError: If dscli command fails
     """
+    from packaging.version import Version
+
     if not shutil.which("dscli"):
         raise RuntimeError("dscli executable not found in PATH. Please run `pip install openyuanrong-datasystem`.")
 
-    cmd = ["dscli", "start", "-w", "--worker_address", worker_address]
-    cmd.extend(["--metastore_address", metastore_address])
-    if is_head:
-        cmd.extend(["--start_metastore_service", "true"])
+    ds_version = Version(version("openyuanrong-datasystem"))
+    use_coordinator = ds_version >= Version("0.10.1")
+    start_coordinator = use_coordinator and is_head
+    cmd = ["dscli", "start", "-a" if start_coordinator else "-w", "--worker_address", worker_address]
+    if use_coordinator:
+        cmd.extend(["--coordinator_address", metastore_address])
+    else:
+        cmd.extend(["--metastore_address", metastore_address])
+        if is_head:
+            cmd.extend(["--start_metastore_service", "true"])
 
-    # Built-in default options
-    cmd.extend(["--arena_per_tenant", "1", "--enable_worker_worker_batch_get", "true"])
+    cmd.extend(["--arena_per_tenant", "1"])
+    if ds_version < Version("0.10.0"):
+        cmd.extend(["--enable_worker_worker_batch_get", "true"])
 
-    # Append worker_args if provided
-    if worker_args:
-        cmd.extend(worker_args.split())
+    args, device_ids = _normalize_npu_args(worker_args, use_coordinator)
+    cmd.extend(args)
 
     # Append --enable_rdma if enabled
     if enable_rdma:
@@ -116,7 +106,6 @@ def start_datasystem_worker(
 
     # Build environment with ASCEND_RT_VISIBLE_DEVICES if specified
     env = None
-    device_ids = _parse_remote_h2d_device_ids(worker_args)
     if device_ids or enable_rdma or ucx_env_vars:
         env = os.environ.copy()
         if device_ids:
@@ -145,48 +134,41 @@ def start_datasystem_worker(
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
-            timeout=90,
+            # Joint startup allows 90 Coordinator probes (1s connect + 1s sleep), 90s for Worker and rollback.
+            timeout=300 if start_coordinator else 90,
             env=env,
         )
     except subprocess.TimeoutExpired as err:
         raise RuntimeError(f"dscli start timed out: {err}") from err
 
+    mode = "coordinator" if use_coordinator else "metastore"
     if ds_result.returncode == 0 and "[  OK  ]" in ds_result.stdout:
-        logger.info(
-            f"dscli started Yuanrong datasystem ({node_type}, metastore mode) at {worker_address} successfully."
-        )
+        logger.info(f"dscli started Yuanrong datasystem ({node_type}, {mode} mode) at {worker_address} successfully.")
+        return metastore_address if start_coordinator else None
     else:
         raise RuntimeError(
-            f"Failed to start datasystem ({node_type}, metastore mode) at {worker_address}. "
+            f"Failed to start datasystem ({node_type}, {mode} mode) at {worker_address}. "
             f"Return code: {ds_result.returncode}, Output: {ds_result.stdout}"
         )
 
 
-def stop_datasystem_worker(worker_address: str) -> None:
-    """Stop Yuanrong datasystem worker.
-
-    Args:
-        worker_address: Worker address in format host:port
-    """
-    if worker_address:
+def stop_datasystem_worker(worker_address: str, coordinator_address: str | None = None) -> None:
+    """Stop the worker and any Coordinator started by this actor."""
+    # A combined dscli stop skips the Coordinator if the Worker has already exited.
+    for service, address in (("worker", worker_address), ("coordinator", coordinator_address)):
+        if not address:
+            continue
         try:
             result = subprocess.run(
-                ["dscli", "stop", "--worker_address", worker_address],
-                timeout=90,
+                ["dscli", "stop", f"--{service}_address", address],
+                timeout=_STOP_TIMEOUT,
                 capture_output=True,
+                text=True,
             )
-            if result.returncode == 0:
-                logger.info(f"Stopped datasystem worker at {worker_address} via dscli stop")
-            else:
-                error_msg = (result.stderr or result.stdout or b"").decode()
-                logger.warning(
-                    f"Failed to stop datasystem worker at {worker_address}. "
-                    f"Return code: {result.returncode}, Error: {error_msg}"
-                )
-        except subprocess.TimeoutExpired as err:
-            logger.warning(f"dscli stop timed out for {worker_address}: {err}")
-        except Exception as e:
-            logger.warning(f"Failed to stop datasystem worker via dscli: {e}")
+            if result.returncode:
+                logger.warning(f"Failed to stop {service} at {address}: {result.stderr or result.stdout}")
+        except (OSError, subprocess.SubprocessError) as err:
+            logger.warning(f"Failed to stop {service} at {address}: {err}")
 
 
 @ray.remote(num_cpus=0.1)
@@ -245,6 +227,7 @@ class YuanrongWorkerActor:
         self.head_node_ip = node_ips[0]
         self.metastore_address = f"{self.head_node_ip}:{metastore_port}"
         self.is_head = self.my_ip == self.head_node_ip
+        self.started_coordinator: str | None = None
 
         logger.info(
             f"YuanrongWorkerActor initialized on node {self.my_ip}: "
@@ -262,7 +245,7 @@ class YuanrongWorkerActor:
             RuntimeError: If dscli command fails
         """
         logger.info(f"Starting datasystem worker at {self.worker_address}...")
-        start_datasystem_worker(
+        self.started_coordinator = start_datasystem_worker(
             self.worker_address,
             metastore_address=self.metastore_address,
             is_head=self.is_head,
@@ -289,8 +272,8 @@ class YuanrongWorkerActor:
     def stop(self) -> None:
         """Stop the datasystem worker on this node."""
         logger.info(f"Stopping datasystem worker at {self.worker_address}...")
-        stop_datasystem_worker(self.worker_address)
-        logger.info(f"Datasystem worker stopped successfully at {self.worker_address}")
+        stop_datasystem_worker(self.worker_address, self.started_coordinator)
+        self.started_coordinator = None
 
 
 @StorageBootstrapProvider.register_provider("Yuanrong")
@@ -446,7 +429,8 @@ def initialize_yuanrong_storage(conf: DictConfig) -> dict[str, Any] | None:
                         stop_exceptions.append(stop_e)
                         logger.warning(f"Failed to stop worker node actor {idx}: {stop_e}")
             try:
-                ray.get(worker_actors[head_actor_index].stop.remote(), timeout=30)
+                # The head may need two independent dscli stop calls before the actor is killed.
+                ray.get(worker_actors[head_actor_index].stop.remote(), timeout=2 * _STOP_TIMEOUT + 30)
             except Exception as stop_e:
                 stop_exceptions.append(stop_e)
                 logger.warning(f"Failed to stop head node actor: {stop_e}")
