@@ -39,7 +39,7 @@ python perftest.py \
 | `--global_batch_size` | Global batch size | 301 for Verification, 1024 for Simple and Complex | No |
 | `--field_num` | Number of fields for Simple and Complex | 10 | No |
 | `--seq_len` | Sequence length for Simple and Complex | 8192 | No |
-| `--num_test_iterations` | Number of test iterations | 4 | No |
+| `--num_test_iterations` | Measured iterations after one warm-up | 5 | No |
 | `--head_node_ip` | Head node IP address | - | Yes |
 | `--worker_node_ip` | Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore) | None | No |
 | `--output_csv` | Path to output CSV file | None | No |
@@ -131,7 +131,7 @@ Each iteration performs a PUT → LIST → GET → DELETE cycle via TransferQueu
 3. **GET** (`kv_batch_get`): Reader fetches data for those keys.
 4. **DELETE** (`kv_clear`): Writer removes the written data.
 
-Throughput mode runs `--num_test_iterations` iterations and reuses the first TensorDict to isolate transfer overhead.
+Throughput mode runs one warm-up followed by five measured iterations by default. Both TQ and the Ray baseline reuse the same dataset. The warm-up appears in the log and is excluded from the CSV and summary. Each operation waits for the preceding call to finish. Before GET, the reader checks that LIST returned the requested batch size.
 
 With `--verify`, `perftest.py` runs one untimed CPU round trip. Add `--use_complex_case` or `--no-use_complex_case` to verify the Complex or Simple workload with custom `--field_num` and `--seq_len`. Verification ignores `--num_test_iterations` and `--output_csv`.
 
@@ -156,10 +156,10 @@ Configure via environment variables:
 | `WORKER_NODE_IP` | Worker node IP address | `127.0.0.1` |
 | `CONTROLLER_BACKEND` | Controller backend (`python` or `rust`) | `rust` |
 | `DEVICE` | Device type (`cpu`, `npu`, `gpu`) | `cpu` |
-| `NUM_TEST_ITERATIONS` | Number of iterations per test | `4` |
+| `NUM_TEST_ITERATIONS` | Measured iterations per test, after one warm-up | `5` |
 | `USE_COMPLEX_CASE` | Use the complex case for throughput | `false` |
 | `VERIFY` | Run the mixed-dtype verification case once per backend on CPU (ignores `DEVICE` and `USE_COMPLEX_CASE`) and skip the Ray baseline and charts | `false` |
-| `DROP_WORST` | Number of lowest `total_gbit_per_sec` iterations excluded per config group when plotting | `1` |
+| `DROP_WORST` | Number of lowest `total_gbit_per_sec` iterations excluded per config group when plotting | `0` |
 | `BACKENDS` | Space-separated storage backends to benchmark | `SimpleStorage Yuanrong MooncakeStore` |
 | `OVERRIDES` | Space-separated `--override` dotlist entries (e.g. `backend.SimpleStorage.payload_transfer.backend=mooncake_te`; for values containing spaces, invoke `perftest.py --override ...` directly) | `""` |
 | `LABEL` | Optional `--label` recorded in CSV (requires a single entry in `BACKENDS`) | `""` |
@@ -195,11 +195,15 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 ### Ray Baseline
 
-`ray_perftest_baseline.py` measures raw Ray inter-node transfer throughput without TransferQueue, serving as a baseline. It passes a TensorDict directly to a remote Ray actor (via `ray.get`), using the same test data format. It is automatically included in `run_perf_test.sh`.
+`ray_perftest_baseline.py` measures raw Ray inter-node transfer throughput without TransferQueue, serving as a baseline. It passes a TensorDict directly to a remote Ray actor (via `ray.get`), using the same test data format. Its timings include the Ray RPC. The shell script runs it by default.
 
 ### draw_figure.py
 
-After running the tests, `draw_figure.py` reads all CSV files from `--results_dir` (default: `results/`), generates a 3-column (`PUT`, `GET`, `Total`) grouped bar chart (1 row per `workload` present in the directory; saved as 300-DPI `.png` and vector `.pdf`), and prints a Markdown `Mean ± SD` summary table.
+The plotter reads the per-iteration CSV files in `--results_dir`. It saves a PNG and PDF with PUT, GET and round-trip throughput for each workload. Bars and comparison badges use medians. Whiskers show the observed minimum and maximum. The Markdown table reports the sample count and `median [min, max]` for each metric.
+
+Ray is the standalone baseline. The legend and summary identify TransferQueue configurations with `TQ`. ZMQ, MooncakeTE and NIXL are transports for TQ SimpleStorage. MooncakeStore is a separate TQ storage backend. Use the original CSV labels for `--compare`.
+
+With five runs the median is the middle observation. The range shows how far a slow or fast run fell from that value. It does not estimate tail percentiles. All runs count by default.
 
 | Argument | Description | Default |
 |----------|-------------|---------|
@@ -207,7 +211,7 @@ After running the tests, `draw_figure.py` reads all CSV files from `--results_di
 | `--drop_worst` | Exclude the `N` iterations with lowest `total_gbit_per_sec` per `(workload, group, size_label, label)` group when rows `> N` | `0` |
 | `--output_name` | Output filename stem without extension (`.png` + `.pdf`) | `performance_comparison` |
 | `--title` | Main figure title | `TransferQueue Storage Throughput Comparison` |
-| `--subtitle` | Subtitle describing hardware, topology, and aggregation | Auto |
+| `--subtitle` | Optional hardware and topology details | Empty |
 | `--palette` | Palette name: `npg` (Nature scientific palette) or any matplotlib/seaborn palette | `npg` |
 | `--compare BASELINE TARGET` | Annotate `TARGET` bars with speedup badges vs `BASELINE` (quote labels containing spaces) | None |
 | `--group_order G1 G2 ...` | Explicit left-to-right order for multi-group section headers | Encounter order |
@@ -217,13 +221,12 @@ Example:
 ```bash
 python draw_figure.py \
   --results_dir=results \
-  --drop_worst=1 \
   --compare "SimpleStorage (ZMQ)" "MooncakeStore (RDMA)" \
   --title "TransferQueue Storage Throughput (2-Node RoCE)" \
-  --subtitle "CPU Tensors | 4 iters, Drop-Worst-1 (by Total) Mean ± SD"
+  --subtitle "CPU tensors · 5 measured iterations"
 ```
 
-*(Note: `--drop_worst` selects iterations to exclude by `total_gbit_per_sec` so PUT, GET, and Total statistics always come from the same set of iterations.)*
+If explicitly set, `--drop_worst` excludes entire rows by round-trip throughput before computing the three summaries. The raw CSV stays intact.
 
 ## Examples
 
@@ -267,7 +270,7 @@ python perftest.py --backend_config=perftest_config.yaml --backend=SimpleStorage
 
 `perftest.py` measures PUT in the writer and GET in the reader. GET ends when the batch is ready, before it is released. On GPUs without GDR, GET includes the copy to the GPU and CUDA synchronization.
 
-Round-trip throughput is twice the payload size divided by `put_time + get_time`. The log labels GB and Gb/s refer to GiB and Gibit/s.
+For each iteration, round-trip throughput is twice the payload size divided by `put_time + get_time`. The plotter takes the median of these per-iteration rates. Sizes use GiB (2³⁰ bytes). Throughput uses Gibit/s (8 × GiB/s). The CSV keeps its original column names so older results can be plotted together.
 
 ### CSV Columns
 

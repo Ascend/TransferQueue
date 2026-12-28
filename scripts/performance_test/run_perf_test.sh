@@ -15,10 +15,10 @@ HEAD_NODE_IP="${HEAD_NODE_IP:-127.0.0.1}"
 WORKER_NODE_IP="${WORKER_NODE_IP:-127.0.0.1}"
 CONTROLLER_BACKEND="${CONTROLLER_BACKEND:-rust}"
 DEVICE="${DEVICE:-cpu}"
-NUM_TEST_ITERATIONS="${NUM_TEST_ITERATIONS:-4}"
+NUM_TEST_ITERATIONS="${NUM_TEST_ITERATIONS:-5}"
 VERIFY="${VERIFY:-false}"
 USE_COMPLEX_CASE="${USE_COMPLEX_CASE:-false}"
-DROP_WORST="${DROP_WORST:-1}"
+DROP_WORST="${DROP_WORST:-0}"
 # Space-separated backends to test (passed via --backend to perftest.py)
 BACKENDS="${BACKENDS:-SimpleStorage Yuanrong MooncakeStore}"
 # Optional space-separated OmegaConf dotlist overrides (for values containing spaces, invoke perftest.py directly)
@@ -139,8 +139,6 @@ for backend in "${BACKEND_LIST[@]}"; do
             "${OVERRIDE_ARGS[@]}" \
             "${EXTRA_META_ARGS[@]}" \
             ${COMPLEX_FLAG}
-
-        sleep 10
     done
 done
 

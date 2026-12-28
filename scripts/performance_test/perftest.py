@@ -92,7 +92,7 @@ def create_test_case(
     # Total size = sum of all field types
     total_size_gb = regular_field_size_gb * field_num
 
-    logger.info(f"Total data size: {total_size_gb:.6f} GB")
+    logger.info(f"Total data size: {total_size_gb:.6f} GiB")
 
     # Determine torch device
     torch_device = None
@@ -179,7 +179,7 @@ def create_complex_test_case(
         + nontensor_field_size_gb * num_nontensor_fields
     )
 
-    logger.info(f"Total data size: {total_size_gb:.6f} GB")
+    logger.info(f"Total data size: {total_size_gb:.6f} GiB")
 
     # Determine torch device
     torch_device = None
@@ -433,7 +433,7 @@ class TQThroughputTester:
             global_batch_size: Global batch size
             field_num: Number of fields
             seq_len: Sequence length
-            num_test_iterations: Number of test iterations
+            num_test_iterations: Number of measured iterations
             head_node_ip: Head node IP address
             worker_node_ip: Worker node IP address (required for Yuanrong; enables inter-node mode for MooncakeStore)
             output_csv: Path to output CSV file (optional)
@@ -688,6 +688,16 @@ class TQThroughputTester:
         ray.get(self.writer.delete.remote(partition_id=partition_id))
         logger.info(f"Verification passed for {len(keys)} rows and {len(actual)} fields")
 
+    def run_iterations(self) -> list[dict[str, Any]]:
+        """Warm up once, then measure repeated round trips on the same dataset."""
+        logger.info("Warm-up (excluded from results)")
+        self.run_throughput_test()
+        results = []
+        for i in range(self.num_test_iterations):
+            logger.info(f"Measured iteration {i + 1}/{self.num_test_iterations}")
+            results.append(self.run_throughput_test(skip_dataset_create=True))
+        return results
+
     def run_throughput_test(self, skip_dataset_create=False) -> dict[str, Any]:
         """Run the throughput test and print results.
 
@@ -714,13 +724,11 @@ class TQThroughputTester:
         put_gbit_per_sec = (self.total_data_size_gb * 8) / put_time
         put_gbyte_per_sec = self.total_data_size_gb / put_time
 
-        time.sleep(2)
-
         # LIST_KEYS operation using kv_list
         logger.info("Starting LIST_KEYS operation (kv_list)...")
         keys = ray.get(self.reader.list_keys.remote(partition_id=partition_id))
-
-        time.sleep(2)
+        if len(keys) != self.global_batch_size:
+            raise RuntimeError(f"Expected {self.global_batch_size} keys after PUT, got {len(keys)}")
 
         # GET_DATA operation using kv_batch_get; move_to_gpu adds H2D into get_time
         move_to_gpu = self.device == "gpu" and not self.use_gdr
@@ -728,8 +736,6 @@ class TQThroughputTester:
         get_time = ray.get(self.reader.get_data.remote(partition_id=partition_id, keys=keys, move_to_gpu=move_to_gpu))
         get_gbit_per_sec = (self.total_data_size_gb * 8) / get_time
         get_gbyte_per_sec = self.total_data_size_gb / get_time
-
-        time.sleep(2)
 
         # DELETE operation using kv_clear
         logger.info("Starting DELETE operation (kv_clear)...")
@@ -745,15 +751,14 @@ class TQThroughputTester:
         logger.info(f"Backend: {self.backend}")
         logger.info(f"Device: {self.device}")
         logger.info(f"GDR: {self.use_gdr}")
-        logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GB")
+        logger.info(f"Total Data Size: {self.total_data_size_gb:.6f} GiB")
         logger.info(f"PUT Time: {put_time:.8f}s")
         logger.info(f"GET Time: {get_time:.8f}s")
-        logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gb/s ({put_gbyte_per_sec:.8f} GB/s)")
-        logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gb/s ({get_gbyte_per_sec:.8f} GB/s)")
-        logger.info(f"Total Throughput: {total_gbit_per_sec:.8f} Gb/s ({total_gbyte_per_sec:.8f} GB/s)")
+        logger.info(f"PUT Throughput: {put_gbit_per_sec:.8f} Gibit/s ({put_gbyte_per_sec:.8f} GiB/s)")
+        logger.info(f"GET Throughput: {get_gbit_per_sec:.8f} Gibit/s ({get_gbyte_per_sec:.8f} GiB/s)")
+        logger.info(f"Total Throughput: {total_gbit_per_sec:.8f} Gibit/s ({total_gbyte_per_sec:.8f} GiB/s)")
         logger.info("=" * 60)
 
-        # Return results (only Gb/s for CSV, not GB/s)
         size_label = (
             self.size_label
             or STANDARD_SIZE_LABELS.get((self.global_batch_size, self.field_num, self.seq_len))
@@ -850,8 +855,8 @@ def main() -> None:
     parser.add_argument(
         "--num_test_iterations",
         type=int,
-        default=4,
-        help="Number of test iterations (default: 4)",
+        default=5,
+        help="Measured iterations after one warm-up (default: 5)",
     )
     parser.add_argument(
         "--head_node_ip",
@@ -911,6 +916,8 @@ def main() -> None:
     )
 
     args = parser.parse_args()
+    if not args.verify and args.num_test_iterations < 1:
+        parser.error("--num_test_iterations must be positive")
     if args.verify and args.device != "cpu":
         parser.error(f"--verify requires --device cpu, got {args.device!r}")
     use_verify_case = args.verify and args.use_complex_case is None
@@ -942,17 +949,7 @@ def main() -> None:
         if args.verify:
             tester.run_verification(use_verify_case=use_verify_case)
         else:
-            # Run test multiple times for consistent results using a for loop
-            all_results = []
-            for i in range(args.num_test_iterations):
-                logger.info("-" * 60)
-                logger.info(f"Iteration {i + 1}/{args.num_test_iterations}")
-                logger.info("-" * 60)
-                result = tester.run_throughput_test(skip_dataset_create=(i != 0))
-                all_results.append(result)
-                time.sleep(10)
-
-            # Write to CSV if output path is specified
+            all_results = tester.run_iterations()
             if args.output_csv:
                 write_results_to_csv(all_results, args.output_csv)
     except BaseException:

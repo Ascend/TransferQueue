@@ -83,15 +83,26 @@ NPG_PALETTE = [
 GROUP_COLS = ["workload", "group", "size_label", "label"]
 
 
+def _display_label(label: str) -> str:
+    """Distinguish standalone Ray from TQ configurations without changing CSV or comparison keys."""
+    if label == "Ray":
+        return "Ray (baseline)"
+    if label in {"ZMQ", "MooncakeTE", "NIXL"}:
+        return f"TQ · SimpleStorage ({label})"
+    if label.startswith(("SimpleStorage", "MooncakeStore")) or label == "openYuanrong":
+        return f"TQ · {label}"
+    return label
+
+
 def format_size(size_gb: float) -> str:
-    """Format a data size in GB to a human-readable string with appropriate unit."""
+    """Format a data size in GiB to a human-readable string with appropriate unit."""
     if size_gb >= 1.0:
-        return f"{size_gb:.2f} GB"
+        return f"{size_gb:.2f} GiB"
     size_mb = size_gb * 1024
     if size_mb >= 1.0:
-        return f"{size_mb:.2f} MB"
+        return f"{size_mb:.2f} MiB"
     size_kb = size_mb * 1024
-    return f"{size_kb:.2f} KB"
+    return f"{size_kb:.2f} KiB"
 
 
 def format_value(value: float) -> str:
@@ -254,53 +265,39 @@ def _plot_panel(
     bar_w = total_w / max(n_bars, 1)
     offsets = (np.arange(n_bars) - (n_bars - 1) / 2.0) * bar_w
 
-    means: dict[str, np.ndarray] = {}
-    stds: dict[str, np.ndarray] = {}
-    max_top = 0.0
-    for b_label in labels:
-        m = np.full(n_groups, np.nan)
-        s = np.zeros(n_groups)
-        for idx, (grp, sz) in enumerate(x_keys):
-            vals = df_row[(df_row["group"] == grp) & (df_row["size_label"] == sz) & (df_row["label"] == b_label)][
-                metric_col
-            ]
-            if len(vals) > 0:
-                m[idx] = float(vals.mean())
-                s[idx] = float(vals.std(ddof=1)) if len(vals) > 1 else 0.0
-                max_top = max(max_top, m[idx] + s[idx])
-        means[b_label] = m
-        stds[b_label] = s
-
+    stats = {
+        label: rows.groupby(["group", "size_label"])[metric_col].agg(["median", "min", "max"]).reindex(x_keys)
+        for label, rows in df_row.groupby("label")
+    }
     headroom = 1.44 if (compare or has_groups) else 1.24
-    y_max = max(max_top * headroom, 1.0)
+    y_max = max(float(df_row[metric_col].max()) * headroom, 1.0)
     ax.set_ylim(0, y_max)
 
     for b_idx, b_label in enumerate(labels):
-        m = means[b_label]
-        s = stds[b_label]
-        valid = ~np.isnan(m)
-        if not np.any(valid):
+        if b_label not in stats:
             continue
-        xpos = x[valid] + offsets[b_idx]
+        values = stats[b_label]
+        xpos = x[values["median"].notna()] + offsets[b_idx]
+        median, low, high = values.dropna().to_numpy().T
         ax.bar(
             xpos,
-            m[valid],
+            median,
             width=bar_w * 0.92,
             color=colors[b_label],
             edgecolor="white",
             linewidth=0.8,
-            yerr=s[valid],
+            yerr=(median - low, high - median),
             capsize=2.5,
             error_kw={"elinewidth": 1.0, "ecolor": "#444444", "capthick": 1.0},
             label=b_label,
             zorder=3,
         )
         val_fontsize = 7.8 if n_bars >= 5 else (8.6 if n_bars == 4 else 9.2)
-        for xi, mi, si in zip(xpos, m[valid], s[valid], strict=True):
+        for xi, mid, top in zip(xpos, median, high, strict=True):
             ax.text(
                 xi,
-                mi + si + y_max * 0.015,
-                format_value(mi),
+                top + y_max * 0.015,
+                format_value(mid),
                 ha="center",
                 va="bottom",
                 fontsize=val_fontsize,
@@ -309,12 +306,12 @@ def _plot_panel(
                 zorder=5,
             )
 
-    if compare is not None and compare[0] in means and compare[1] in means:
+    if compare is not None and compare[0] in stats and compare[1] in stats:
         base_label, target_label = compare
         t_idx = labels.index(target_label)
         for i in range(n_groups):
-            base_v = means[base_label][i]
-            tgt_v = means[target_label][i]
+            base_v = stats[base_label]["median"].iat[i]
+            tgt_v = stats[target_label]["median"].iat[i]
             if np.isnan(base_v) or np.isnan(tgt_v):
                 continue
             badge, is_gain = format_badge(tgt_v, base_v)
@@ -322,7 +319,7 @@ def _plot_panel(
                 continue
             # Anchor directly above the target bar so non-adjacent comparisons never overlap other bars.
             target_x = x[i] + offsets[t_idx]
-            pill_y = tgt_v + stds[target_label][i] + y_max * 0.095
+            pill_y = stats[target_label]["max"].iat[i] + y_max * 0.095
             ax.text(
                 target_x,
                 pill_y,
@@ -379,9 +376,10 @@ def print_markdown_summary(
     labels: list[str],
     group_order: list[str],
 ) -> None:
-    """Print a copy-paste-ready Markdown summary table of mean ± std throughput."""
-    print("\n| Workload | Group | Size | Backend | PUT (Gbps) | GET (Gbps) | Total (Gbps) |")
-    print("|---|---|---|---|---:|---:|---:|")
+    """Print throughput medians and the observed range in each group."""
+    print("\nThroughput in Gibit/s, median [min, max]\n")
+    print("| Workload | Group | Size | Configuration | Runs | PUT | GET | Total |")
+    print("|---|---|---|---|---:|---:|---:|---:|")
     for wk in workloads:
         sub_wk = df[df["workload"] == wk]
         for grp in _ordered_unique(sub_wk["group"].tolist(), group_order):
@@ -395,10 +393,13 @@ def print_markdown_summary(
                         continue
                     cols = []
                     for col, _, _ in METRICS:
-                        m = float(rows[col].mean())
-                        s = float(rows[col].std(ddof=1)) if len(rows) > 1 else 0.0
-                        cols.append(f"{m:.2f} ± {s:.2f}" if len(rows) > 1 else f"{m:.2f}")
-                    print(f"| {wk} | {grp or '-'} | {sz_disp} | {lbl} | {cols[0]} | {cols[1]} | {cols[2]} |")
+                        values = rows[col]
+                        cell = f"{values.median():.2f}"
+                        if len(values) > 1:
+                            cell += f" [{values.min():.2f}, {values.max():.2f}]"
+                        cols.append(cell)
+                    name = _display_label(lbl)
+                    print(f"| {wk} | {grp or '-'} | {sz_disp} | {name} | {len(rows)} | {' | '.join(cols)} |")
 
 
 def _build_colors(labels: list[str], palette_name: str, plt_module: Any) -> dict[str, Any]:
@@ -456,7 +457,7 @@ def main() -> None:
         "--subtitle",
         type=str,
         default="",
-        help="Optional subtitle describing hardware, topology, and aggregation",
+        help="Optional subtitle describing hardware and topology",
     )
     parser.add_argument(
         "--palette",
@@ -523,7 +524,7 @@ def main() -> None:
 
     for r_idx, wk in enumerate(workloads):
         df_row = df[df["workload"] == wk]
-        row_ylabel = f"{wk}\nBandwidth (Gbps)" if n_rows > 1 else "Bandwidth (Gbps)"
+        row_ylabel = f"{wk}\nBandwidth (Gibit/s)" if n_rows > 1 else "Bandwidth (Gibit/s)"
         for c_idx, (metric_col, col_title, col_sub) in enumerate(METRICS):
             _plot_panel(
                 axes[r_idx, c_idx],
@@ -538,30 +539,30 @@ def main() -> None:
                 group_order=group_order,
             )
 
-    handles = [Patch(facecolor=colors[lbl], edgecolor="white", linewidth=0.8, label=lbl) for lbl in labels]
+    handles = [
+        Patch(facecolor=colors[lbl], edgecolor="white", linewidth=0.8, label=_display_label(lbl)) for lbl in labels
+    ]
     n_leg = len(labels)
     legend_ncol = n_leg if n_leg <= 5 else (n_leg + 1) // 2
     legend_rows = (n_leg + legend_ncol - 1) // legend_ncol
 
-    subtitle_text = args.subtitle
-    if not subtitle_text and dropped_any:
-        subtitle_text = f"Drop-Worst-{args.drop_worst} (by Total) Mean ± SD"
+    notes = [args.subtitle, "Bars show medians, whiskers show min–max"]
+    if dropped_any:
+        notes.append(f"Excluded {args.drop_worst} lowest totals per eligible group")
     if compare_pair:
-        badge_note = f"Badges = {compare_pair[1]} vs {compare_pair[0]}"
-        subtitle_text = f"{subtitle_text} · {badge_note}" if subtitle_text else badge_note
+        notes.append(f"Badges = {_display_label(compare_pair[1])} vs {_display_label(compare_pair[0])}")
+    subtitle_text = " · ".join(filter(None, notes))
 
     top_title_y = 0.985 if n_rows > 1 else 0.98
     subtitle_y = 0.944 if n_rows > 1 else 0.915
-    legend_y = (0.915 if n_rows > 1 else 0.865) if subtitle_text else (0.935 if n_rows > 1 else 0.90)
+    legend_y = 0.915 if n_rows > 1 else 0.865
     rect_top = (0.875 if n_rows > 1 else 0.80) - 0.03 * max(0, legend_rows - 1)
 
     fig.suptitle(args.title, fontsize=16, fontweight="bold", color="#111827", y=top_title_y)
-    if subtitle_text:
-        fig.text(0.5, subtitle_y, subtitle_text, ha="center", fontsize=10.5, color="#555555")
+    fig.text(0.5, subtitle_y, subtitle_text, ha="center", fontsize=10.5, color="#555555")
 
     fig.legend(
-        handles,
-        labels,
+        handles=handles,
         loc="upper center",
         bbox_to_anchor=(0.5, legend_y),
         ncol=legend_ncol,
