@@ -22,6 +22,7 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
+import msgspec
 import torch
 import zmq
 from omegaconf import DictConfig
@@ -43,6 +44,7 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
@@ -126,9 +128,13 @@ def _describe_unit_state(body: dict[str, Any]) -> str:
     return f"verdict=unit_serving_again ({' '.join(parts)})"
 
 
+_StoredShapes = dict[str, tuple[str, list[tuple[int, ...]]] | None]
+_STORED_SHAPES_DECODER = msgspec.msgpack.Decoder(_StoredShapes)
+
+
 def _build_update_field_schema(
     global_indexes: list[int],
-    per_unit: list[tuple[list[int], dict[str, dict[str, Any]]]],
+    per_unit: list[tuple[list[int], _StoredShapes]],
 ) -> FieldSchema:
     """Assemble field schemas in batch order from per-unit shapes and batch positions."""
     repeated_positions = None
@@ -137,20 +143,18 @@ def _build_update_field_schema(
         # last stored value, even when earlier occurrences had different shapes.
         last_positions = {idx: pos for pos, idx in enumerate(global_indexes)}
         repeated_positions = [last_positions[idx] for idx in global_indexes]
-    dtypes: dict[str, Any] = {}
+    dtypes: dict[str, str] = {}
     shapes: dict[str, list[tuple | None]] = defaultdict(lambda: [None] * len(global_indexes))
     non_tensor: set[str] = set()
     for batch_positions, described in per_unit:
         for field_name, description in described.items():
-            unit_shapes = description["shapes"]
-            if unit_shapes is None:
+            if description is None:
                 non_tensor.add(field_name)
                 continue
-            dtypes[field_name] = description["dtype"]
+            dtypes[field_name], unit_shapes = description
             ordered = shapes[field_name]
-            # RDMA already returns tuples. Normalize list shapes from other transports for hashing.
             for pos, shape in zip(batch_positions, unit_shapes, strict=True):
-                ordered[pos] = tuple(shape)
+                ordered[pos] = shape
 
     field_schema: dict[str, dict[str, Any]] = {}
     for field_name in non_tensor | set(shapes):
@@ -165,7 +169,7 @@ def _build_update_field_schema(
             ordered = [ordered[pos] for pos in repeated_positions]
         is_nested = len(set(ordered)) > 1
         field_schema[field_name] = {
-            "dtype": dtypes[field_name],
+            "dtype": serial_utils.parse_torch_dtype(dtypes[field_name], field_name),
             "shape": None if is_nested else ordered[0],
             "is_nested": is_nested,
             "is_non_tensor": False,
@@ -736,7 +740,7 @@ class AsyncSimpleStorageManager(StorageManager):
         merge_fn: Callable[[Any, Any], Any],
         merge_plan: dict[str, dict[str, Any]],
         target_storage_unit: str,
-    ) -> dict[str, dict[str, Any]]:
+    ) -> _StoredShapes:
         # A merge reads stored state, so _request_payload's default max_attempts=1 prevents double folding.
         reply = await self._request_payload(
             target_storage_unit,
@@ -744,7 +748,7 @@ class AsyncSimpleStorageManager(StorageManager):
             {"global_indexes": global_indexes, "merge_fn": merge_fn, "merge_plan": merge_plan},
             data=storage_data,
         )
-        return reply.meta.get("stored_shapes", {})
+        return _STORED_SHAPES_DECODER.decode(reply.meta["stored_shapes"])
 
     @staticmethod
     def _pack_field_values(values: list) -> torch.Tensor | NonTensorStack:

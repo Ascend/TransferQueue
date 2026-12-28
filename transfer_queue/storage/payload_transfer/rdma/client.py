@@ -48,7 +48,6 @@ from transfer_queue.storage.payload_transfer.buffer_pool import (
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     PayloadPlan,
-    decode_write_reply,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError, TransferTimeout
@@ -671,7 +670,7 @@ class RdmaClient:
         if not isinstance(reply, FinalResp):
             conn.close()
             raise TransferError(f"Unexpected inline PUT reply: {type(reply).__name__}", transient=False)
-        return decode_write_reply(op_name, reply.meta, wire_bytes)
+        return PayloadReply(meta=decode_bytes(reply.meta), payload=None, wire_bytes=wire_bytes)
 
     async def _do_put(
         self,
@@ -806,7 +805,7 @@ class RdmaClient:
                         if not isinstance(reply, FinalResp):
                             put_conn.close()
                             raise TransferError(f"Unexpected final PUT reply: {type(reply).__name__}", transient=False)
-                        return decode_write_reply(op_name, reply.meta, wire_bytes)
+                        return PayloadReply(meta=decode_bytes(reply.meta), payload=None, wire_bytes=wire_bytes)
                     if not isinstance(reply, WindowReady) or reply.lease_id <= commit_id:
                         put_conn.close()
                         raise TransferError(f"Unexpected PUT continuation reply: {reply!r}", transient=False)

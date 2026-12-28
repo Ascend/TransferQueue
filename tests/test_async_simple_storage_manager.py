@@ -32,7 +32,7 @@ from transfer_queue.storage.managers.base import prepare_write_fields
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
 from transfer_queue.storage.payload_transfer import Operation, PayloadReply
 from transfer_queue.storage.payload_transfer.codec import PayloadAssembler, prepare_payload_plan
-from transfer_queue.storage.simple_storage import SimpleStorageUnit, StorageUnitData
+from transfer_queue.storage.simple_storage import SimpleStorageUnit, StorageUnitData, _encode_stored_shapes
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
 
@@ -264,7 +264,7 @@ async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storag
             store.put_data(received, indexes)
             return PayloadReply()
         shapes = store.apply_update(indexes, received, params["merge_fn"], params["merge_plan"])
-        return PayloadReply(meta={"stored_shapes": shapes})
+        return PayloadReply(meta={"stored_shapes": _encode_stored_shapes(shapes)})
 
     manager._request_payload = exchange
     merge = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True, True]}}
@@ -275,6 +275,29 @@ async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storag
     assert updated["seq"]["per_sample_shapes"] == [(4, 3), (3, 3), (0, 3), (4, 3)]
     actual = store.get_data(["seq"], meta.global_indexes)["seq"]
     torch.testing.assert_close(actual, [values[1:3].repeat(2, 1), values[3:6], values[8:8], values[9:11].repeat(2, 1)])
+
+
+@pytest.mark.asyncio
+async def test_update_schema_preserves_mixed_fields_and_last_repeated_row(monkeypatch):
+    """The last value of a repeated index determines every occurrence's shape."""
+    rows = [torch.ones(n, 2, dtype=torch.bfloat16) for n in (1, 3, 4, 0)]
+    data = TensorDict(
+        {
+            "seq": torch.nested.as_nested_tensor(rows, layout=torch.jagged),
+            "scalar": torch.arange(4),
+            "tag": NonTensorStack("a", "b", "c", "d"),
+        },
+        batch_size=4,
+    )
+    plan = {name: {"dtype": None, "is_non_tensor": None, "held": [False] * 4} for name in data.keys()}
+    with local_storage_manager(monkeypatch, 2) as (controller, manager, _):
+        meta = controller.get_metadata(list(data.keys()), "train", mode="insert", batch_size=3)
+        schema = await manager.update_data(meta.select_samples([2, 1, 2, 0]), data, lambda old, new: new, plan)
+
+    assert schema["seq"]["dtype"] == torch.bfloat16
+    assert schema["seq"]["per_sample_shapes"] == [(4, 2), (3, 2), (4, 2), (0, 2)]
+    assert schema["scalar"]["shape"] == ()
+    assert schema["tag"]["is_non_tensor"]
 
 
 def test_jagged_write_falls_back_for_unsupported_layouts():

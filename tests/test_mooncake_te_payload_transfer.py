@@ -62,7 +62,6 @@ from transfer_queue.storage.payload_transfer import (
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
-    decode_write_reply,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
@@ -79,7 +78,7 @@ from transfer_queue.storage.simple_storage import StorageUnitData
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.rdma_utils import RdmaDeviceInfo
-from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
+from transfer_queue.utils.serial_utils import encode_bytes
 from transfer_queue.utils.zmq_utils import ZMQServerInfo
 
 
@@ -371,51 +370,6 @@ def test_codec_roundtrip_strided_packed_and_bounds(monkeypatch):
 # =============================================================================
 # 2. Inline Fast Path & Asymmetric Multi-Chunk Streaming
 # =============================================================================
-
-
-@pytest.mark.asyncio
-async def test_update_reply_preserves_shape_tuples_inline_and_across_windows():
-    """Both UPDATE paths decode the post-merge shapes without rebuilding per-row lists."""
-    fabric = FakeRdmaFabric()
-    srv = _te("srv-shapes", fabric)
-    cli = _te("cli-shapes", fabric)
-    meta = {
-        "stored_shapes": {
-            "ragged": {"dtype": torch.bfloat16, "shapes": [(0, 2), (3, 2)]},
-            "scalar": {"dtype": torch.int64, "shapes": [(), ()]},
-            "label": {"dtype": None, "shapes": None},
-        }
-    }
-    cli.start_client()
-    try:
-        peer = srv.listen(handle=lambda _header, _data: PayloadReply(meta=meta), address="127.0.0.1")
-        for size in (2, 48 * 1024):
-            reply = await cli.request(peer, RequestHeader(Operation.UPDATE), send={"x": torch.ones(size)})
-            assert reply.meta == meta
-            assert bool(fabric.ops) == (size > 2)
-    finally:
-        cli.shutdown()
-        srv.shutdown()
-
-
-def test_write_reply_preserves_custom_metadata_and_generic_put_decoding():
-    """Unknown keys, auxiliary frames and pickle fallbacks keep the generic decoding contract."""
-    field = {"dtype": torch.float32, "shapes": [(3,)]}
-    meta = {"stored_shapes": {"x": field}}
-    for operation, body in (
-        (Operation.PUT, meta),
-        (Operation.UPDATE, {**meta, "count": 1}),
-        (Operation.UPDATE, {"stored_shapes": {"x": {**field, "extra": True}}}),
-        (Operation.UPDATE, {"result": torch.arange(3)}),
-        (Operation.UPDATE, {"large": 2**80}),
-    ):
-        raw = encode_bytes(body)
-        reply = decode_write_reply(operation.value, raw, 123)
-        assert reply.wire_bytes == 123
-        if "result" in body:
-            torch.testing.assert_close(reply.meta["result"], body["result"])
-        else:
-            assert reply.meta == decode_bytes(raw)
 
 
 @pytest.mark.asyncio
