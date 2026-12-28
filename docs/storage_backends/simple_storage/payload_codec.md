@@ -28,7 +28,9 @@ flowchart LR
 
 ## Backend Contract
 
-Any RDMA `PayloadTransfer` backend with bounded staging buffers integrates with the codec through two core entry points (with control-plane metadata such as `RequestHeader.params`, `PayloadReply.meta`, and `data_parser` / `merge_fn` callables encoded via `serial_utils.encode_bytes()` / `serial_utils.decode_bytes()`):
+The SimpleStorage manager serializes each `data_parser` or `merge_fn` once per request with `cloudpickle`. Every shard carries the same bytes in `RequestHeader.params`. Each storage unit decodes the callback before use. Both ZMQ and RDMA treat those bytes as ordinary metadata.
+
+RDMA backends encode `RequestHeader.params` and `PayloadReply.meta` with `serial_utils.encode_bytes()` and decode them with `serial_utils.decode_bytes()`. They use two codec entry points for payloads in bounded staging buffers.
 
 - **`prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan`** (sender): Classifies fields, produces a small control-plane `plan.layout` dict and `plan.total_bytes`, and indexes zero-copy source segments. Call `plan.write_slice(dst_mv, offset, length)` per chunk into staging slots, and always call `plan.close()` in `finally` to release held source `memoryview`s.
 - **`PayloadAssembler(stream_meta, expected_total_bytes=..., destinations=...)`** (receiver) validates the stream metadata and binds receive spans. For GET, each optional `DirectTensorDestination` identifies an output column and the rows this request may write. The receiver uses ordinary buffers for fields without a matching destination. Pass each chunk to `consume_slice()`. After all local copies complete, call `finish_get(meta, wire_bytes)` for a GET reply or `finish()` for a PUT or UPDATE payload. Neither result aliases the staging pool.

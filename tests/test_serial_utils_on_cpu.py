@@ -16,7 +16,6 @@
 
 import dataclasses
 import enum
-from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -32,14 +31,11 @@ from transfer_queue.utils.serial_utils import (
     CUSTOM_TYPE_TENSOR_LIST,
     MsgpackDecoder,
     MsgpackEncoder,
-    PackedCallable,
     PackedTensorList,
     _is_pickle_fallback,
     decode,
-    decode_bytes,
     decode_field_schema,
     encode,
-    encode_bytes,
     encode_field_schema,
     merge_adjacent_cpu_tensors,
     split_tensor_list,
@@ -47,26 +43,6 @@ from transfer_queue.utils.serial_utils import (
 )
 from transfer_queue.utils.tensor_utils import JaggedColumn
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQMessageDecodeError, ZMQRequestType
-
-
-def test_packed_callable_keeps_wire_format_and_survives_whole_message_pickle():
-    def merge(old, new):
-        return old + new
-
-    packed = PackedCallable(merge)
-    assert packed(2, 3) == 5
-    params = encode_bytes({"merge_fn": packed})
-    assert params == encode_bytes({"merge_fn": merge})
-    assert decode_bytes(params)["merge_fn"](2, 3) == 5
-
-    frames = encode({"merge_fn": packed, "large": 2**70})
-    assert _is_pickle_fallback(frames[0])
-    assert decode(frames)["merge_fn"](2, 3) == 5
-
-
-def test_packed_callable_preserves_pickle_fallback_when_cloudpickle_fails():
-    with patch("cloudpickle.dumps", side_effect=TypeError("unsupported callable")):
-        assert decode(encode(PackedCallable(max)))(2, 3) == 3
 
 
 def test_tensor_list_extension_keeps_row_shapes_and_copies_readonly_input_once():

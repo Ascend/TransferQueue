@@ -22,6 +22,7 @@ from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
+import cloudpickle
 import msgspec
 import torch
 import zmq
@@ -47,7 +48,6 @@ from transfer_queue.storage.payload_transfer import (
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.serial_utils import PackedCallable
 from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
@@ -76,10 +76,10 @@ TQ_SIMPLE_STORAGE_DUMP_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_DUMP_TIME
 _SHAREABLE_PARSER_ARG_TYPES = (type(None), bool, int, float, str)
 
 
-async def _pack_callback(fn: Callable) -> PackedCallable:
-    """Serialize once before dispatch, keeping large closures off the event loop."""
+def _encode_callback(fn: Callable) -> bytes:
+    """Take one callback snapshot before dispatching any shards."""
     try:
-        return await asyncio.to_thread(PackedCallable, fn)
+        return cloudpickle.dumps(fn)
     except Exception as exc:
         raise RuntimeError(f"Failed to serialize storage callback: {type(exc).__name__}: {exc}") from exc
 
@@ -539,8 +539,7 @@ class AsyncSimpleStorageManager(StorageManager):
 
         field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
-        if data_parser is not None and len(routing) > 1:
-            data_parser = await _pack_callback(data_parser)
+        parser_bytes = _encode_callback(data_parser) if data_parser is not None else None
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             tasks.append(
@@ -548,7 +547,7 @@ class AsyncSimpleStorageManager(StorageManager):
                     group.global_indexes,
                     storage_data,
                     target_storage_unit=su_id,
-                    data_parser=data_parser,
+                    data_parser=parser_bytes,
                 )
             )
 
@@ -594,8 +593,7 @@ class AsyncSimpleStorageManager(StorageManager):
             return {}
 
         routing = self._group_by_hash(metadata.global_indexes)
-        if len(routing) > 1:
-            merge_fn = await _pack_callback(merge_fn)
+        merge_bytes = _encode_callback(merge_fn)
         tasks = []
         for su_id, group, storage_data in self._iter_write_shards(fields, routing):
             unit_columns = {
@@ -605,7 +603,7 @@ class AsyncSimpleStorageManager(StorageManager):
                 self._update_to_single_storage_unit(
                     group.global_indexes,
                     storage_data,
-                    merge_fn,
+                    merge_bytes,
                     unit_columns,
                     target_storage_unit=su_id,
                 )
@@ -735,7 +733,7 @@ class AsyncSimpleStorageManager(StorageManager):
         global_indexes: list[int],
         storage_data: dict[str, Any],
         target_storage_unit: str,
-        data_parser: Callable[[Any], Any] | None = None,
+        data_parser: bytes | None = None,
     ):
         # Parser-backed puts are not replayed: the public API does not constrain parser side effects.
         await self._request_payload(
@@ -750,7 +748,7 @@ class AsyncSimpleStorageManager(StorageManager):
         self,
         global_indexes: list[int],
         storage_data: dict[str, Any],
-        merge_fn: Callable[[Any, Any], Any],
+        merge_fn: bytes,
         merge_plan: dict[str, dict[str, Any]],
         target_storage_unit: str,
     ) -> _StoredShapes:
@@ -849,15 +847,14 @@ class AsyncSimpleStorageManager(StorageManager):
             for fields, rows in rows_by_fields.items()
             for su_id, group in self._group_by_hash([row.global_index for row in rows]).items()
         ]
-        if data_parser is not None and len(routed_requests) > 1:
-            data_parser = await _pack_callback(data_parser)
+        parser_bytes = _encode_callback(data_parser) if data_parser is not None else None
         columns = _preallocate_get_fields(metadata, routed_requests) if use_direct_get else {}
         tasks = [
             self._get_from_single_storage_unit(
                 req.global_indexes,
                 list(req.fields),
                 target_storage_unit=req.su_id,
-                data_parser=data_parser,
+                data_parser=parser_bytes,
                 parser_args=None if parser_args is None else [row.parser_arg for row in req.rows],
                 destinations=req.destinations(columns) if columns else None,
             )
@@ -918,7 +915,7 @@ class AsyncSimpleStorageManager(StorageManager):
         global_indexes: list[int],
         fields: list[str],
         target_storage_unit: str,
-        data_parser: Callable[[Any, Any], Any] | None = None,
+        data_parser: bytes | None = None,
         parser_args: list | None = None,
         destinations: dict[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:

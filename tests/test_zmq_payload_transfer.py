@@ -804,7 +804,7 @@ async def test_update_lost_reply_is_not_replayed_through_payload_adapter(monkeyp
             await manager._update_to_single_storage_unit(
                 [0],
                 {"value": [torch.tensor([2])]},
-                merge,
+                ssm._encode_callback(merge),
                 {"value": {"held": [True], "dtype": torch.int64, "is_non_tensor": False}},
                 peer.id,
             )

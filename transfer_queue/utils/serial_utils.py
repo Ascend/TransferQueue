@@ -158,24 +158,6 @@ def split_tensor_list(flat: torch.Tensor, shapes: list[tuple[int, ...]]) -> list
     return [row if row.shape == shape else row.view(shape) for row, shape in zip(rows, shapes, strict=True)]
 
 
-class PackedCallable:
-    """Share a callable's serialized bytes across the peers of one request."""
-
-    def __init__(self, fn: Callable):
-        self.fn = fn
-        try:
-            self.data = cloudpickle.dumps(fn)
-        except _ENCODE_FALLBACK_ERRORS:
-            self.data = pickle.dumps(fn, protocol=pickle.HIGHEST_PROTOCOL)
-
-    def __call__(self, *args, **kwargs):
-        return self.fn(*args, **kwargs)
-
-    def __reduce__(self):
-        # Whole-message pickle bypasses the MessagePack extension decoder.
-        return cloudpickle.loads, (self.data,)
-
-
 class PackedTensorList:
     """Internal opt-in for one column. Ordinary lists still use the per-item codec."""
 
@@ -299,8 +281,7 @@ class MsgpackEncoder:
         if callable(obj):
             # cloudpickle for arbitrary callables (functions, lambdas, functools.partial,
             # callable class instances, bound methods, etc.)
-            data = obj.data if isinstance(obj, PackedCallable) else cloudpickle.dumps(obj)
-            return msgpack.Ext(CUSTOM_TYPE_CLOUDPICKLE, data)
+            return msgpack.Ext(CUSTOM_TYPE_CLOUDPICKLE, cloudpickle.dumps(obj))
 
         # Fallback to pickle for unknown types
         return msgpack.Ext(CUSTOM_TYPE_PICKLE, pickle.dumps(obj, protocol=pickle.HIGHEST_PROTOCOL))

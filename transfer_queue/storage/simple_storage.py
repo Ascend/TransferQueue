@@ -46,6 +46,7 @@ from threading import Event, Lock, Thread
 from typing import TYPE_CHECKING, Any, Callable
 from uuid import uuid4
 
+import cloudpickle
 import msgspec
 import numpy as np
 import psutil
@@ -892,6 +893,11 @@ def _element_count(value: Any) -> int | None:
         return None
 
 
+def _decode_callback(fn: bytes | Callable | None) -> Callable | None:
+    """The manager sends bytes. In-process handlers can receive a callable directly."""
+    return cloudpickle.loads(fn) if isinstance(fn, bytes) else fn
+
+
 def _apply_data_parser(field_data: dict[str, Any], data_parser: Callable[..., Any], *args: Any) -> dict[str, Any]:
     """Run a user ``data_parser(field_data, *args)`` and check it kept every key and element count."""
     if not callable(data_parser):
@@ -1223,19 +1229,19 @@ class SimpleStorageUnit:
                     fields = params["fields"]
                     with self._storage_lock:
                         result = self.storage_data.get_data(fields, indexes)
-                    if (parser := params.get("data_parser")) is not None:
+                    if (parser := _decode_callback(params.get("data_parser"))) is not None:
                         result = _apply_data_parser(result, parser, params.get("parser_args"))
                     return PayloadReply(payload=result)
                 if operation == Operation.PUT:
                     if data is None:
                         raise TypeError("PUT requires field data")
-                    if (parser := params.get("data_parser")) is not None:
+                    if (parser := _decode_callback(params.get("data_parser"))) is not None:
                         data = _apply_data_parser(data, parser)
                     with self._storage_lock:
                         self.storage_data.put_data(data, indexes)
                     return PayloadReply()
 
-                merge_fn = params.get("merge_fn")
+                merge_fn = _decode_callback(params.get("merge_fn"))
                 merge_plan = params.get("merge_plan")
                 if not callable(merge_fn):
                     raise TypeError(f"merge_fn must be callable, got {type(merge_fn).__name__}")
