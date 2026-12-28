@@ -24,6 +24,7 @@ import ray
 import torch
 from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
 
+from transfer_queue.utils.affinity_utils import LocalAffinityPlan, get_process_cpu_affinity
 from transfer_queue.utils.logging_utils import get_logger
 
 logger = get_logger(__name__)
@@ -111,6 +112,15 @@ def set_pytorch_auto_parallel_threads(target_num_threads: int | None = None, inf
         f"setting to {target_num_threads}."
     )
     return target_num_threads
+
+
+def configure_storage_worker_threads(plan: LocalAffinityPlan | None, info: str) -> None:
+    """Limit PyTorch intra-op parallelism on the calling SimpleStorage worker."""
+    # Repeated small merges can spend more time synchronizing a large thread team than copying.
+    threads = min(int(os.environ.get("TQ_NUM_THREADS", 4)), len(get_process_cpu_affinity()))
+    if plan is not None and plan.cpu_set:
+        threads = min(threads, len(plan.cpu_set))
+    set_pytorch_auto_parallel_threads(target_num_threads=max(1, threads), info=info)
 
 
 @contextmanager

@@ -64,10 +64,9 @@ from transfer_queue.storage.payload_transfer import (
     ZmqPayloadTransfer,
 )
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
-from transfer_queue.storage.worker import configure_storage_worker_threads
 from transfer_queue.utils import compact_pickle
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan, apply_numa_affinity
-from transfer_queue.utils.common import get_env_bool
+from transfer_queue.utils.common import configure_storage_worker_threads, get_env_bool
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor

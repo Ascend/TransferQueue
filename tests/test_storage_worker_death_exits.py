@@ -33,7 +33,7 @@ import torch
 import zmq
 import zmq.utils.garbage
 
-from transfer_queue.storage import simple_storage, worker
+from transfer_queue.storage import simple_storage
 from transfer_queue.storage.simple_storage import SimpleStorageUnit
 from transfer_queue.utils import common
 from transfer_queue.utils.affinity_utils import LocalAffinityPlan
@@ -188,10 +188,10 @@ def test_storage_worker_threads(monkeypatch, override, available, planned, expec
     if override is not None:
         monkeypatch.setenv("TQ_NUM_THREADS", override)
     monkeypatch.setattr(common, "CPU_COUNT", 8)
-    monkeypatch.setattr(worker, "get_process_cpu_affinity", lambda: frozenset(range(available)))
+    monkeypatch.setattr(common, "get_process_cpu_affinity", lambda: frozenset(range(available)))
     plan = LocalAffinityPlan(0, frozenset(range(planned))) if planned else None
 
-    with ThreadPoolExecutor(1, initializer=worker.configure_storage_worker_threads, initargs=(plan, "test")) as pool:
+    with ThreadPoolExecutor(1, initializer=common.configure_storage_worker_threads, initargs=(plan, "test")) as pool:
         assert pool.submit(torch.get_num_threads).result() == expected
 
 

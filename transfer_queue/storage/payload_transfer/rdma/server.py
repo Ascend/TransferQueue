@@ -71,7 +71,7 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     read_signaling_frame,
     write_signaling_frame,
 )
-from transfer_queue.storage.worker import configure_storage_worker_threads
+from transfer_queue.utils.common import configure_storage_worker_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
 
