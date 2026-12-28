@@ -83,6 +83,17 @@ NPG_PALETTE = [
 GROUP_COLS = ["workload", "group", "size_label", "label"]
 
 
+def _display_label(label: str) -> str:
+    """Distinguish standalone Ray from TQ configurations without changing CSV or comparison keys."""
+    if label == "Ray":
+        return "Ray (baseline)"
+    if label in {"ZMQ", "MooncakeTE", "NIXL"}:
+        return f"TQ · SimpleStorage ({label})"
+    if label.startswith(("SimpleStorage", "MooncakeStore")) or label == "openYuanrong":
+        return f"TQ · {label}"
+    return label
+
+
 def format_size(size_gb: float) -> str:
     """Format a data size in GiB to a human-readable string with appropriate unit."""
     if size_gb >= 1.0:
@@ -367,7 +378,7 @@ def print_markdown_summary(
 ) -> None:
     """Print throughput medians and the observed range in each group."""
     print("\nThroughput in Gibit/s, median [min, max]\n")
-    print("| Workload | Group | Size | Backend | Runs | PUT | GET | Total |")
+    print("| Workload | Group | Size | Configuration | Runs | PUT | GET | Total |")
     print("|---|---|---|---|---:|---:|---:|---:|")
     for wk in workloads:
         sub_wk = df[df["workload"] == wk]
@@ -387,7 +398,8 @@ def print_markdown_summary(
                         if len(values) > 1:
                             cell += f" [{values.min():.2f}, {values.max():.2f}]"
                         cols.append(cell)
-                    print(f"| {wk} | {grp or '-'} | {sz_disp} | {lbl} | {len(rows)} | {' | '.join(cols)} |")
+                    name = _display_label(lbl)
+                    print(f"| {wk} | {grp or '-'} | {sz_disp} | {name} | {len(rows)} | {' | '.join(cols)} |")
 
 
 def _build_colors(labels: list[str], palette_name: str, plt_module: Any) -> dict[str, Any]:
@@ -527,7 +539,9 @@ def main() -> None:
                 group_order=group_order,
             )
 
-    handles = [Patch(facecolor=colors[lbl], edgecolor="white", linewidth=0.8, label=lbl) for lbl in labels]
+    handles = [
+        Patch(facecolor=colors[lbl], edgecolor="white", linewidth=0.8, label=_display_label(lbl)) for lbl in labels
+    ]
     n_leg = len(labels)
     legend_ncol = n_leg if n_leg <= 5 else (n_leg + 1) // 2
     legend_rows = (n_leg + legend_ncol - 1) // legend_ncol
@@ -536,7 +550,7 @@ def main() -> None:
     if dropped_any:
         notes.append(f"Excluded {args.drop_worst} lowest totals per eligible group")
     if compare_pair:
-        notes.append(f"Badges = {compare_pair[1]} vs {compare_pair[0]}")
+        notes.append(f"Badges = {_display_label(compare_pair[1])} vs {_display_label(compare_pair[0])}")
     subtitle_text = " · ".join(filter(None, notes))
 
     top_title_y = 0.985 if n_rows > 1 else 0.98
@@ -548,8 +562,7 @@ def main() -> None:
     fig.text(0.5, subtitle_y, subtitle_text, ha="center", fontsize=10.5, color="#555555")
 
     fig.legend(
-        handles,
-        labels,
+        handles=handles,
         loc="upper center",
         bbox_to_anchor=(0.5, legend_y),
         ncol=legend_ncol,

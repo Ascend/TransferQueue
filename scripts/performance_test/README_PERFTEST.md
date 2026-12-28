@@ -201,6 +201,8 @@ HEAD_NODE_IP=192.168.0.1 WORKER_NODE_IP=192.168.0.2 DEVICE=npu ./run_perf_test.s
 
 The plotter reads the per-iteration CSV files in `--results_dir`. It saves a PNG and PDF with PUT, GET and round-trip throughput for each workload. Bars and comparison badges use medians. Whiskers show the observed minimum and maximum. The Markdown table reports the sample count and `median [min, max]` for each metric.
 
+Ray is the standalone baseline. The legend and summary identify TransferQueue configurations with `TQ`. ZMQ, MooncakeTE and NIXL are transports for TQ SimpleStorage. MooncakeStore is a separate TQ storage backend. Use the original CSV labels for `--compare`.
+
 With five runs the median is the middle observation. The range shows how far a slow or fast run fell from that value. It does not estimate tail percentiles. All runs count by default.
 
 | Argument | Description | Default |
