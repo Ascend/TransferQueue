@@ -421,7 +421,7 @@ class AsyncTransferQueueClient:
         """
 
         self._require_storage_manager()
-        has_aux = self._aux is not None and aux_output.prepare_aux_put(data)
+        has_aux = self._aux is not None and aux_output.validate_aux_put(data)
 
         for field_name, field_data in data.items():
             if isinstance(field_data, torch.Tensor) and field_data.ndim == 1:
@@ -538,20 +538,18 @@ class AsyncTransferQueueClient:
             if len(parser_args) != metadata.size:
                 raise ValueError(f"parser_args has {len(parser_args)} entries for {metadata.size} samples")
 
+        async def get_regular(meta: BatchMeta) -> TensorDict:
+            if data_parser is None:
+                return await self.storage_manager.get_data(meta)
+            return await self.storage_manager.get_data(meta, data_parser=data_parser, parser_args=parser_args)
+
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_get_data"
         ):
             if self._aux is not None:
-                results = await aux_output.get_with_aux(
-                    self, metadata, data_parser=data_parser, parser_args=parser_args
-                )
-            # Passed only when set, so custom managers with get_data(self, metadata) keep working.
-            elif data_parser is None:
-                results = await self.storage_manager.get_data(metadata)
+                results = await aux_output.get_with_aux(self._aux, metadata, get_regular)
             else:
-                results = await self.storage_manager.get_data(
-                    metadata, data_parser=data_parser, parser_args=parser_args
-                )
+                results = await get_regular(metadata)
 
         logger.debug(f"[{self.client_id}]: get_data with {metadata.size} samples successfully.")
 

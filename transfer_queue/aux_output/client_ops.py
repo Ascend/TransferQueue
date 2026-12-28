@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
@@ -24,7 +24,7 @@ import torch
 from omegaconf import DictConfig, OmegaConf
 from tensordict import NonTensorData, NonTensorStack, TensorDict
 
-from transfer_queue.aux_output.adapter import AuxStoreAdapter, create_aux_store_adapter
+from transfer_queue.aux_output.adapter import VllmAuxStoreAdapter, create_aux_store_adapter
 from transfer_queue.aux_output.ref import (
     AUX_SLOTS,
     AUX_SPECS,
@@ -73,7 +73,7 @@ class AuxClientState:
     def __init__(self, config: dict[str, Any], client_id: str) -> None:
         self.config = config
         self.client_id = client_id
-        self._store: AuxStoreAdapter | None = None
+        self._store: VllmAuxStoreAdapter | None = None
         self._lock = threading.Lock()
         self._executor: ThreadPoolExecutor | None = None
         self.slot_specs: dict[str, dict[str, _CachedFieldSchema]] = {}
@@ -83,7 +83,7 @@ class AuxClientState:
         normalized = normalize_aux_store_config(cfg)
         return None if normalized is None else cls(normalized, client_id)
 
-    def get_store(self) -> AuxStoreAdapter:
+    def get_store(self) -> VllmAuxStoreAdapter:
         if self._store is None:
             with self._lock:
                 if self._store is None:
@@ -112,12 +112,8 @@ class AuxClientState:
         self.slot_specs.clear()
 
 
-def _extract_aux_refs(column: Any) -> list[AuxRef]:
-    items = column.tolist() if isinstance(column, NonTensorStack) else column
-    return [item.data if isinstance(item, NonTensorData) else item for item in items]
-
-
-def prepare_aux_put(data: TensorDict) -> bool:
+def validate_aux_put(data: TensorDict) -> bool:
+    """Reject a put that carries both an aux slot and one of its resolved fields; return whether any slot is present."""
     data_fields = set(data.keys())
     for slot, fields in _SLOT_TO_FIELDS.items():
         if slot not in data_fields:
@@ -169,7 +165,10 @@ async def put_with_aux(
     slot_schema: dict[str, dict[str, Any]] = {}
     for slot in present_slots:
         slot_schema[slot] = dict(AUX_VIRTUAL_FIELD_SCHEMA)
-        for global_idx, ref in zip(metadata.global_indexes, _extract_aux_refs(data[slot]), strict=True):
+        column = data[slot]
+        items = column.tolist() if isinstance(column, NonTensorStack) else column
+        for global_idx, item in zip(metadata.global_indexes, items, strict=True):
+            ref = item.data if isinstance(item, NonTensorData) else item
             aux_backend_meta[global_idx][slot] = ref.to_meta()
 
     regular_fields = [field for field in data.keys() if field not in AUX_SLOTS]
@@ -219,17 +218,6 @@ def normalize_kv_meta(metadata: BatchMeta) -> BatchMeta:
     if schema_updated:
         metadata._field_names = sorted(metadata.field_schema.keys())
     return metadata
-
-
-async def _get_regular_data(
-    client: AsyncTransferQueueClient,
-    metadata: BatchMeta,
-    data_parser: Callable[[Any, Any], Any] | None = None,
-    parser_args: list | None = None,
-) -> TensorDict:
-    if data_parser is None:
-        return await client.storage_manager.get_data(metadata)
-    return await client.storage_manager.get_data(metadata, data_parser=data_parser, parser_args=parser_args)
 
 
 def _can_direct_out(src_dtype: torch.dtype, target_dtype: torch.dtype) -> bool:
@@ -357,28 +345,15 @@ def _read_slot_sync(
     }
 
 
-async def _read_aux_slot(
-    client: AsyncTransferQueueClient,
-    metadata: BatchMeta,
-    slot: str,
-    selected: list[AuxField],
-) -> dict[str, torch.Tensor]:
-    aux_state = client._aux
-    assert aux_state is not None
-    refs = [AuxRef.from_meta(backend_meta[slot]) for backend_meta in metadata._custom_backend_meta]
-    loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(aux_state.get_executor(), _read_slot_sync, aux_state, slot, selected, refs)
-
-
 async def get_with_aux(
-    client: AsyncTransferQueueClient,
+    aux_state: AuxClientState,
     metadata: BatchMeta,
-    *,
-    data_parser: Callable[[Any, Any], Any] | None = None,
-    parser_args: list | None = None,
+    get_regular: Callable[[BatchMeta], Awaitable[TensorDict]],
 ) -> TensorDict:
+    """Read aux fields from the object store concurrently with ``get_regular`` for the remaining fields."""
+    loop = asyncio.get_running_loop()
     raw_slots = []
-    slot_coros = []
+    slot_reads = []
     aux_fields: set[str] = set()
     for spec in AUX_SPECS:
         # select_fields keeps backend metadata even when the caller only requests ordinary fields.
@@ -386,31 +361,36 @@ async def get_with_aux(
         raw_requested = spec.slot in metadata.field_schema
         if not selected and not raw_requested:
             continue
-        if not all(spec.slot in row for row in metadata._custom_backend_meta):
+        has_ref = [spec.slot in row for row in metadata._custom_backend_meta]
+        if not any(has_ref) and not raw_requested:
+            # A same-named physical field, e.g. inline routed_experts when only teachers use AuxOutput.
             continue
+        if not all(has_ref):
+            missing = [idx for idx, ok in zip(metadata.global_indexes, has_ref, strict=True) if not ok]
+            raise ValueError(
+                f"{len(missing)}/{metadata.size} rows have no {spec.slot!r} AuxRef (global indexes {missing[:8]}); "
+                "a batch cannot mix AuxRef and inline rows, put AuxRef.zero_like() for rows without aux output"
+            )
         if raw_requested:
             raw_slots.append(spec.slot)
             aux_fields.add(spec.slot)
         if selected:
-            slot_coros.append(_read_aux_slot(client, metadata, spec.slot, selected))
+            refs = [AuxRef.from_meta(backend_meta[spec.slot]) for backend_meta in metadata._custom_backend_meta]
+            slot_reads.append(
+                loop.run_in_executor(aux_state.get_executor(), _read_slot_sync, aux_state, spec.slot, selected, refs)
+            )
             aux_fields.update(field.field_name for field in selected)
 
     if not aux_fields:
-        return await _get_regular_data(client, metadata, data_parser=data_parser, parser_args=parser_args)
+        return await get_regular(metadata)
 
     regular_fields = [field for field in metadata.field_names if field not in aux_fields]
 
     if regular_fields:
-        gathered = await asyncio.gather(
-            _get_regular_data(
-                client, metadata.select_fields(regular_fields), data_parser=data_parser, parser_args=parser_args
-            ),
-            *slot_coros,
-        )
-        results, slot_dicts = gathered[0], gathered[1:]
+        results, *slot_dicts = await asyncio.gather(get_regular(metadata.select_fields(regular_fields)), *slot_reads)
     else:
         results = TensorDict({}, batch_size=[metadata.size])
-        slot_dicts = await asyncio.gather(*slot_coros) if slot_coros else ()
+        slot_dicts = await asyncio.gather(*slot_reads)
 
     for field_map in slot_dicts:
         for field, tensor in field_map.items():

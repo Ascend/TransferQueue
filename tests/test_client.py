@@ -1521,8 +1521,20 @@ def test_aux_output_kv_put_get_and_clear(monkeypatch, tmp_path):
             assert "teacher_ids" not in tq.kv_batch_get(keys=["a", "b"], partition_id="train")
             with pytest.raises(ValueError):
                 tq.kv_batch_get_by_meta(wb_meta, select_fields=["teacher_ids"])
-
             client = tq.get_client()
+            # A batch mixing AuxRef and inline teacher rows fails before reaching storage,
+            # as does requesting a raw aux slot when no row carries an AuxRef.
+            mixed_meta = BatchMeta.concat(
+                [client.kv_retrieve_meta(["a"], "train"), client.kv_retrieve_meta(["b"], "train")],
+                validate=False,
+            )
+            with pytest.raises(ValueError, match="cannot mix AuxRef and inline rows"):
+                client.get_data(mixed_meta)
+            raw_missing_meta = client.kv_retrieve_meta(["b"], "train", resolve_aux=False)
+            raw_missing_meta.apply_field_schema({AUX_TEACHER_SLOT: dict(raw_missing_meta.field_schema[AUX_SLOT])})
+            with pytest.raises(ValueError, match=f"no {AUX_TEACHER_SLOT!r} AuxRef"):
+                client.get_data(raw_missing_meta)
+
             no_storage_ckpt = tmp_path / "no_storage"
             with patch.object(client, "save_storage_checkpoint", side_effect=NotImplementedError):
                 tq.save_checkpoint(no_storage_ckpt)

@@ -20,9 +20,9 @@ from .client_ops import (
     map_exists_fields,
     normalize_aux_store_config,
     normalize_kv_meta,
-    prepare_aux_put,
     put_with_aux,
     strip_virtual_fields,
+    validate_aux_put,
 )
 from .ref import AUX_SLOT, AUX_TEACHER_SLOT, AuxRef
 
@@ -37,8 +37,8 @@ __all__ = [
     "map_exists_fields",
     "normalize_aux_store_config",
     "normalize_kv_meta",
-    "prepare_aux_put",
     "put_with_aux",
     "save_aux_checkpoint",
     "strip_virtual_fields",
+    "validate_aux_put",
 ]

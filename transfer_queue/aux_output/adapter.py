@@ -16,34 +16,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Protocol
+from typing import Any
 
 import torch
-
-
-class AuxStoreAdapter(Protocol):
-    """Minimal object-store adapter boundary used by TransferQueue AuxOutput."""
-
-    def read_fields_batch(
-        self,
-        spans_list: Sequence[Sequence[tuple[str, int, int]]],
-        fields: Sequence[str],
-        *,
-        out: Sequence[Mapping[str, torch.Tensor] | None] | None = None,
-    ) -> list[dict[str, torch.Tensor]]: ...
-
-    def get_batch_bytes(
-        self,
-        keys: Sequence[str],
-        *,
-        timeout_s: float,
-    ) -> dict[str, bytes]: ...
-
-    def put_batch(self, keys: Sequence[str], values: Sequence[bytes]) -> None: ...
-
-    def remove_prefix(self, prefix: str) -> None: ...
-
-    def close(self) -> None: ...
 
 
 class VllmAuxStoreAdapter:
@@ -102,7 +77,7 @@ class VllmAuxStoreAdapter:
         self._store.close()
 
 
-def create_aux_store_adapter(object_store: str, extra_config: dict[str, Any]) -> AuxStoreAdapter:
+def create_aux_store_adapter(object_store: str, extra_config: dict[str, Any]) -> VllmAuxStoreAdapter:
     from vllm.distributed.aux_output_connector.object_store import (
         create_aux_object_store,
         read_aux_fields_batch,

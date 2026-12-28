@@ -42,6 +42,7 @@ async def _scan_alive_aux_rows(
     seen_objs: set[tuple[str, str]] = set()
     for partition_id, key_tags in partitions.items():
         all_keys = list(key_tags.keys())
+        # Batch metadata keeps backend metadata only for fields shared by every key, so group keys by slot set.
         keys_by_slots: dict[tuple[str, ...], list[str]] = {}
         for batch_start in range(0, len(all_keys), _AUX_CKPT_BATCH_KEYS):
             key_batch = all_keys[batch_start : batch_start + _AUX_CKPT_BATCH_KEYS]

@@ -33,11 +33,10 @@ class AuxSlotSpec:
 
 AUX_SLOT = "__aux__"
 AUX_TEACHER_SLOT = "__aux_teacher__"
-AUX_FIELD = "routed_experts"
 AUX_SPECS: tuple[AuxSlotSpec, ...] = (
     AuxSlotSpec(
         slot=AUX_SLOT,
-        fields=(AuxField(AUX_FIELD, "routed_experts", torch.int16),),
+        fields=(AuxField("routed_experts", "routed_experts", torch.int16),),
     ),
     AuxSlotSpec(
         slot=AUX_TEACHER_SLOT,
@@ -152,33 +151,21 @@ class AuxRef:
         return not self.segs or self.segs[0].seg_start == self.segs[-1].seg_end
 
     def zero_like(self, seq_len: int) -> "AuxRef":
+        """Return an all-zero ref of ``seq_len`` rows that keeps this ref's first object as a schema probe."""
         if seq_len < 0:
             raise ValueError(f"Invalid seq_len {seq_len}")
         if not self.segs:
             return AuxRef(seq_len=seq_len, segs=())
         first = self.segs[0]
-        if first.hash_nbytes and first.packed_hashes:
-            probe_seg = AuxSeg(
-                first.dir_prefix,
-                first.seg_start,
-                first.seg_start,
-                0,
-                first.hash_nbytes,
-                first.packed_hashes[: first.hash_nbytes],
-                None,
-                first.seg_start,
-            )
-        else:
-            probe_seg = AuxSeg(
-                first.dir_prefix,
-                first.seg_start,
-                first.seg_start,
-                0,
-                0,
-                b"",
-                first.tail_name,
-                first.seg_start,
-            )
+        has_hash = bool(first.hash_nbytes and first.packed_hashes)
+        probe_seg = first._replace(
+            first_end=first.seg_start,
+            block_size=0,
+            hash_nbytes=first.hash_nbytes if has_hash else 0,
+            packed_hashes=first.packed_hashes[: first.hash_nbytes] if has_hash else b"",
+            tail_name=None if has_hash else first.tail_name,
+            seg_end=first.seg_start,
+        )
         return AuxRef(seq_len=seq_len, segs=(probe_seg,))
 
     def probe_span(self) -> tuple[str, int, int]:
