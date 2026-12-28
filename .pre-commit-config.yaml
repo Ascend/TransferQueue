@@ -10,6 +10,7 @@ repos:
     rev: 'v1.17.0'
     hooks:
       - id: mypy
+        additional_dependencies: [msgspec==0.19.0]
         # Check the whole package: with `follow_imports = "skip"` in pyproject.toml,
         # passing only changed files makes types from other modules (e.g. ExplicitEnum)
         # unresolved and produces false errors.

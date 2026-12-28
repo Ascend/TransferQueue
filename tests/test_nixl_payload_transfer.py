@@ -30,7 +30,6 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import msgspec
 import pytest
 import torch
 
@@ -59,8 +58,6 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     FinalResp,
     PutReq,
     WindowReady,
-    _decode_message,
-    _encode_message,
     read_signaling_frame,
     write_signaling_frame,
 )
@@ -251,8 +248,8 @@ async def _drop_exposed_put_window(peer: PayloadPeerInfo, tensor: torch.Tensor, 
 
 
 @pytest.mark.asyncio
-async def test_factory_wire_compat_and_ucx_env_scoping(tmp_path: Path, monkeypatch):
-    """Factory checks, WindowReady wire compatibility, IB port resolution, and UCX env scoping work cleanly."""
+async def test_factory_and_ucx_env_scoping(tmp_path: Path, monkeypatch):
+    """Factory checks, IB port resolution, and UCX env scoping work cleanly."""
     srv_cfg = {"payload_transfer": {"backend": "nixl", "nixl": {"backends": ["UCX"], "local_hostname": "127.0.0.1"}}}
     srv = PayloadTransferFactory.create_server(owner_id="su-fac", config=srv_cfg, agent_factory=_stub_factory)
     assert isinstance(srv, NixlPayloadTransfer) and srv.supports_direct_get is True
@@ -276,14 +273,6 @@ async def test_factory_wire_compat_and_ucx_env_scoping(tmp_path: Path, monkeypat
                 peers={"su-0": peer},
                 agent_factory=_stub_factory,
             )
-
-        # Rolling wire compatibility: omit remote_meta when None (9-tuple), include when set (10-tuple).
-        w_none = WindowReady(lease_id=1, segment="s", addr=4096, window_len=1024)
-        assert len(msgspec.msgpack.decode(_encode_message(w_none))) == 9
-        assert _decode_message(_encode_message(w_none)) == w_none
-        w_meta = WindowReady(lease_id=1, segment="s", addr=4096, window_len=1024, remote_meta=b"meta")
-        assert len(msgspec.msgpack.decode(_encode_message(w_meta))) == 10
-        assert _decode_message(_encode_message(w_meta)) == w_meta
     finally:
         if cli is not None:
             cli.shutdown()

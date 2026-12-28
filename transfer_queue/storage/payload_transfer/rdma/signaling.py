@@ -27,11 +27,10 @@ import asyncio
 import socket
 import struct
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Any
 
 import msgspec
 
+from transfer_queue.storage.payload_transfer.codec import StreamMeta
 from transfer_queue.storage.payload_transfer.errors import TransferError
 
 FRAME_MAGIC = b"TQRD"
@@ -40,21 +39,19 @@ DEFAULT_MAX_FRAME_BYTES = 128 * 1024 * 1024  # 128 MiB cap on a single control/i
 DEFAULT_STREAM_READER_LIMIT = 4 * 1024 * 1024  # 4 MiB asyncio StreamReader buffer
 
 
-@dataclass(slots=True)
-class PutReq:
+class PutReq(msgspec.Struct, array_like=True, tag=1):
     """Client -> Server PUT / UPDATE request (inline bytes for small payloads, else RDMA WRITE)."""
 
     operation: str
     params: bytes
-    stream_meta: dict[str, Any]
+    stream_meta: StreamMeta
     total_bytes: int
     inline: bytes | None = None
     deadline_s: float = 0.0
     confirm_grace_s: float = 0.0
 
 
-@dataclass(slots=True)
-class GetReq:
+class GetReq(msgspec.Struct, array_like=True, tag=2):
     """Client -> Server GET request."""
 
     params: bytes
@@ -62,8 +59,7 @@ class GetReq:
     confirm_grace_s: float = 0.0
 
 
-@dataclass(slots=True)
-class WindowReady:
+class WindowReady(msgspec.Struct, array_like=True, tag=3):
     """Server -> Client authorization exposing the SU fixed RDMA window for one PUT/GET chunk.
 
     ``remote_meta`` carries optional transport-specific remote memory/connection metadata
@@ -76,13 +72,12 @@ class WindowReady:
     window_len: int
     total_bytes: int = 0
     is_last: bool = True
-    stream_meta: dict[str, Any] | None = None
+    stream_meta: StreamMeta | None = None
     meta: bytes | None = None
     remote_meta: bytes | None = None
 
 
-@dataclass(slots=True)
-class WindowAck:
+class WindowAck(msgspec.Struct, array_like=True, tag=4):
     """Client -> Server settlement for one exposed chunk (PUT commit, GET next/done, or clean abort)."""
 
     lease_id: int
@@ -90,17 +85,15 @@ class WindowAck:
     is_last: bool = True
 
 
-@dataclass(slots=True)
-class FinalResp:
+class FinalResp(msgspec.Struct, array_like=True, tag=5):
     """Server -> Client terminal reply (PUT metadata reply or inline GET payload)."""
 
     meta: bytes
     inline: bytes | None = None
-    stream_meta: dict[str, Any] | None = None
+    stream_meta: StreamMeta | None = None
 
 
-@dataclass(slots=True)
-class ErrorResp:
+class ErrorResp(msgspec.Struct, array_like=True, tag=6):
     """Server -> Client application or transport error."""
 
     message: str
@@ -112,78 +105,18 @@ class ErrorResp:
 SignalingMessage = PutReq | GetReq | WindowReady | WindowAck | FinalResp | ErrorResp
 
 _ENCODER = msgspec.msgpack.Encoder()
-_DECODER = msgspec.msgpack.Decoder()
-
-_TAG_TO_CLS: dict[int, type[Any]] = {
-    1: PutReq,
-    2: GetReq,
-    3: WindowReady,
-    4: WindowAck,
-    5: FinalResp,
-    6: ErrorResp,
-}
+_DECODER = msgspec.msgpack.Decoder(SignalingMessage)
 
 
 def _encode_message(msg: SignalingMessage) -> bytes:
-    if isinstance(msg, PutReq):
-        wire: tuple[Any, ...] = (
-            1,
-            msg.operation,
-            msg.params,
-            msg.stream_meta,
-            msg.total_bytes,
-            msg.inline,
-            msg.deadline_s,
-            msg.confirm_grace_s,
-        )
-    elif isinstance(msg, GetReq):
-        wire = (2, msg.params, msg.deadline_s, msg.confirm_grace_s)
-    elif isinstance(msg, WindowReady):
-        if msg.remote_meta is None:
-            wire = (
-                3,
-                msg.lease_id,
-                msg.segment,
-                msg.addr,
-                msg.window_len,
-                msg.total_bytes,
-                msg.is_last,
-                msg.stream_meta,
-                msg.meta,
-            )
-        else:
-            wire = (
-                3,
-                msg.lease_id,
-                msg.segment,
-                msg.addr,
-                msg.window_len,
-                msg.total_bytes,
-                msg.is_last,
-                msg.stream_meta,
-                msg.meta,
-                msg.remote_meta,
-            )
-    elif isinstance(msg, WindowAck):
-        wire = (4, msg.lease_id, msg.written_len, msg.is_last)
-    elif isinstance(msg, FinalResp):
-        wire = (5, msg.meta, msg.inline, msg.stream_meta)
-    elif isinstance(msg, ErrorResp):
-        wire = (6, msg.message, msg.rejected, msg.missing_key, msg.transient)
-    else:
-        raise TypeError(f"Unsupported signaling message type: {type(msg)!r}")
-    return _ENCODER.encode(wire)
+    if isinstance(msg, WindowReady) and msg.remote_meta is None:
+        # The original short frame omits the last field entirely, even when other fields are null.
+        return _ENCODER.encode((msg.__struct_config__.tag, *msgspec.structs.astuple(msg)[:-1]))
+    return _ENCODER.encode(msg)
 
 
 def _decode_message(payload: bytes) -> SignalingMessage:
-    raw = _DECODER.decode(payload)
-    if not isinstance(raw, list) or not raw:
-        raise ValueError(f"Malformed signaling frame payload: {type(raw).__name__}")
-    tag = raw[0]
-    msg_cls = _TAG_TO_CLS.get(tag) if isinstance(tag, int) else None
-    if msg_cls is None:
-        raise ValueError(f"Unknown signaling message tag: {tag!r}")
-    return msg_cls(*raw[1:])
+    return _DECODER.decode(payload)
 
 
 def configure_tcp_socket(writer: asyncio.StreamWriter) -> None:

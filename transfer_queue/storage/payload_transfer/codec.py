@@ -32,7 +32,7 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Mapping
-from typing import Any
+from typing import Any, TypedDict
 
 import numpy as np
 import torch
@@ -239,13 +239,21 @@ def _append_coalesced_tensor_segments(
     return cursor, cursor - start_cursor
 
 
+class StreamMeta(TypedDict, total=False):
+    """Payload layout shared by planning and decoding. Tuple shapes avoid tracking a list per row."""
+
+    frames: list[int]
+    strided: list[tuple[str, str, tuple[int, ...], int]]
+    tensor_lists: list[tuple[str, str, list[tuple[int, ...]], int]]
+
+
 class PayloadPlan:
     """Zero-intermediate-copy streaming plan built on ``serial_utils.encode``."""
 
     def __init__(
         self,
         *,
-        stream_meta: dict[str, Any],
+        stream_meta: StreamMeta,
         total_bytes: int,
         segments: list[tuple[int, int, Any]],
         owned_views: list[memoryview],
@@ -339,38 +347,32 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
                 segments.append((cursor, nb, mv))
                 cursor += nb
 
-        strided_meta: list[list[Any]] = []
+        stream_meta = StreamMeta(frames=frame_sizes, strided=[], tensor_lists=[])
         for name, tensor, arr_2d, row_b in strided_entries:
             nb = arr_2d.shape[0] * row_b
             dtype_name = str(tensor.dtype).removeprefix("torch.")
-            strided_meta.append([name, dtype_name, list(tensor.shape), nb])
+            stream_meta["strided"].append((name, dtype_name, tuple(tensor.shape), nb))
             if nb > 0:
                 segments.append((cursor, nb, (tensor, arr_2d, row_b)))
                 cursor += nb
 
-        tlist_meta: list[list[Any]] = []
         for name, dtype, rows in tensor_list_entries:
             cursor, total_nb = _append_coalesced_tensor_segments(rows, cursor, segments, owned_views)
             dtype_name = str(dtype).removeprefix("torch.")
-            shapes = [list(r.shape) for r in rows]
-            tlist_meta.append([name, dtype_name, shapes, total_nb])
+            shapes = [tuple(r.shape) for r in rows]
+            stream_meta["tensor_lists"].append((name, dtype_name, shapes, total_nb))
     except BaseException:
         for mv in owned_views:
             mv.release()
         raise
 
-    stream_meta: dict[str, Any] = {
-        "frames": frame_sizes,
-        "strided": strided_meta,
-        "tensor_lists": tlist_meta,
-    }
     return PayloadPlan(stream_meta=stream_meta, total_bytes=cursor, segments=segments, owned_views=owned_views)
 
 
 def _build_tensor_list_slabs(
     name: str,
     dtype: torch.dtype,
-    shape_lists: list[Any],
+    shapes: list[tuple[int, ...]],
     raw_len: int,
     cursor: int,
     spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]],
@@ -396,8 +398,7 @@ def _build_tensor_list_slabs(
         slab_shapes = []
         slab_elems = 0
 
-    for shape_list in shape_lists:
-        shape = tuple(int(d) for d in shape_list)
+    for shape in shapes:
         if any(d < 0 for d in shape):
             raise ValueError(f"Invalid negative dimension in tensor_list {name!r}: {shape}")
         numel = math.prod(shape)
@@ -408,7 +409,7 @@ def _build_tensor_list_slabs(
         total_bytes += numel * itemsize
     flush()
 
-    if int(raw_len) != total_bytes:
+    if raw_len != total_bytes:
         raise ValueError(f"Tensor list {name!r} byte mismatch: {raw_len} != {total_bytes}")
     return cursor, slabs
 
@@ -416,7 +417,7 @@ def _build_tensor_list_slabs(
 def _bind_destination_rows(
     name: str,
     dtype: torch.dtype,
-    shapes: list[Any],
+    shapes: list[tuple[int, ...]],
     raw_len: int,
     dest: DirectTensorDestination,
 ) -> torch.Tensor | _ScatterSpan | None:
@@ -437,14 +438,14 @@ def _bind_destination_rows(
     tail = column.shape[1:]
     unit_bytes = math.prod(tail) * dtype.itemsize
     if offsets is None:
-        if any(tuple(shape) != tail for shape in shapes):
+        if any(shape != tail for shape in shapes):
             return None
         total = len(positions) * unit_bytes
     else:
         total = 0
         for i, shape in zip(positions, shapes, strict=True):
             length = offsets[i + 1] - offsets[i]
-            if tuple(shape) != (length, *tail):
+            if shape != (length, *tail):
                 return None
             total += length * unit_bytes
     if raw_len != total:
@@ -481,7 +482,7 @@ class PayloadAssembler:
 
     def __init__(
         self,
-        stream_meta: dict[str, Any],
+        stream_meta: StreamMeta,
         *,
         expected_total_bytes: int | None = None,
         destinations: Mapping[str, DirectTensorDestination] | None = None,
@@ -496,8 +497,7 @@ class PayloadAssembler:
         self._spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]] = []
         cursor = 0
 
-        for raw_len in stream_meta["frames"]:
-            nb = int(raw_len)
+        for nb in stream_meta["frames"]:
             if nb < 0:
                 raise ValueError(f"Invalid negative frame length {nb}")
             if nb == 0:
@@ -508,34 +508,28 @@ class PayloadAssembler:
                 self._spans.append((cursor, nb, buf))
                 cursor += nb
 
-        for entry in stream_meta["strided"]:
-            name, dtype_name, shape_list, raw_len = entry
-            dtype = serial_utils.parse_torch_dtype(str(dtype_name), str(name))
-            shape = tuple(int(d) for d in shape_list)
-            nb = int(raw_len)
+        for name, dtype_name, shape, nb in stream_meta["strided"]:
+            dtype = serial_utils.parse_torch_dtype(dtype_name, name)
             expected = math.prod(shape) * dtype.itemsize
             if nb != expected:
                 raise ValueError(f"Strided tensor {name!r} byte mismatch: {nb} != {expected}")
             tensor = torch.empty(shape, dtype=dtype)
-            self._strided_tensors[str(name)] = tensor
+            self._strided_tensors[name] = tensor
             if nb > 0:
                 self._spans.append((cursor, nb, tensor.reshape(-1).view(torch.uint8)))
                 cursor += nb
 
-        for entry in stream_meta.get("tensor_lists", ()):
-            name, dtype_name, shape_lists, raw_len = entry
-            field_name = str(name)
-            dtype = serial_utils.parse_torch_dtype(str(dtype_name), field_name)
+        for field_name, dtype_name, shapes, nb in stream_meta.get("tensor_lists", ()):
+            dtype = serial_utils.parse_torch_dtype(dtype_name, field_name)
             dest = destinations.get(field_name) if destinations is not None else None
-            nb = int(raw_len)
-            target = _bind_destination_rows(field_name, dtype, shape_lists, nb, dest) if dest else None
+            target = _bind_destination_rows(field_name, dtype, shapes, nb, dest) if dest else None
             if target is not None:
                 self._direct_fields.add(field_name)
                 if nb:
                     self._spans.append((cursor, nb, target))
                     cursor += nb
             else:
-                cursor, slabs = _build_tensor_list_slabs(field_name, dtype, shape_lists, raw_len, cursor, self._spans)
+                cursor, slabs = _build_tensor_list_slabs(field_name, dtype, shapes, nb, cursor, self._spans)
                 self._tensor_list_slabs[field_name] = slabs
 
         self._span_ends = [off + nb for off, nb, _ in self._spans]

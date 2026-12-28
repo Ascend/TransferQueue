@@ -61,15 +61,17 @@ reply = assembler.finish_get(meta, wire_bytes)
 
 ## Stream Layout (`stream_meta`)
 
-A payload is represented as a single flat logical byte stream `[0, total_bytes)` partitioned into three contiguous sections described by `stream_meta`:
+`StreamMeta` describes three contiguous sections of the payload byte stream `[0, total_bytes)`.
 
 ```python
 {
     "frames": [frame0_bytes, frame1_bytes, ...],                        # serial_utils frames
-    "strided": [[name, dtype, shape, nbytes], ...],                     # row-contiguous strided CPU tensors
-    "tensor_lists": [[name, dtype, [row_shape, ...], nbytes], ...],     # homogeneous CPU list[Tensor]
+    "strided": [(name, dtype, shape, nbytes), ...],                     # row-contiguous strided CPU tensors
+    "tensor_lists": [(name, dtype, [row_shape, ...], nbytes), ...],     # homogeneous CPU list[Tensor]
 }
 ```
+
+MessagePack encodes both lists and tuples as arrays. In Python, `StreamMeta` uses tuples for `shape` and `row_shape`. When calling `PayloadAssembler` directly, pass row shapes as a list of tuples, such as `[(2, 3), (4, 3)]`. Inner lists fail the Direct-GET shape comparison and the field falls back to receive slabs.
 
 Both `PayloadPlan.write_slice()` and `PayloadAssembler.consume_slice()` locate overlapping segments/spans via `bisect.bisect_right`, so arbitrary chunk sizes and unaligned window boundaries work transparently without coupling field boundaries to RDMA window sizes.
 
