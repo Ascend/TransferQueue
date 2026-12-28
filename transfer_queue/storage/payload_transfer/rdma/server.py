@@ -51,6 +51,7 @@ from transfer_queue.storage.payload_transfer.buffer_pool import BufferLease, Reg
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     PayloadPlan,
+    StreamMeta,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.errors import StorageRejected, TransferError
@@ -772,7 +773,7 @@ class RdmaServer:
                 await self._send_error(conn, "PUT reached total_bytes without is_last=True")
                 return
 
-    def _exec_get_prepare(self, msg: GetReq) -> tuple[PayloadPlan | None, dict[str, Any], bytes, bytes | None]:
+    def _exec_get_prepare(self, msg: GetReq) -> tuple[PayloadPlan | None, StreamMeta, bytes, bytes | None]:
         reply = self._invoke_handler(RequestHeader(Operation("GET"), decode_bytes(msg.params)), None)
         plan = prepare_payload_plan(reply.payload or {})
         try:
