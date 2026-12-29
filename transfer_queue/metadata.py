@@ -790,9 +790,10 @@ class BatchMeta:
         all_field_schema: dict[str, dict[str, Any]] = {}
         first_chunk = data[0]
         for field_name, meta in first_chunk.field_schema.items():
-            # Check if any chunk marks this field as nested
-            any_nested = any(chunk.field_schema.get(field_name, {}).get("is_nested", False) for chunk in data)
-            merged_is_nested = meta.get("is_nested", False) or any_nested
+            # Individually dense chunks can have different row shapes.
+            fields = [chunk.field_schema.get(field_name, {}) for chunk in data]
+            shapes = {tuple(field["shape"]) for field in fields if field.get("shape") is not None}
+            merged_is_nested = len(shapes) > 1 or any(field.get("is_nested") for field in fields)
 
             all_field_schema[field_name] = {
                 "dtype": meta.get("dtype"),
@@ -802,12 +803,9 @@ class BatchMeta:
             }
 
             # Build per_sample_shapes when the merged field is nested or any chunk already has them
-            if merged_is_nested or any(
-                chunk.field_schema.get(field_name, {}).get("per_sample_shapes") for chunk in data
-            ):
+            if merged_is_nested or any(field.get("per_sample_shapes") for field in fields):
                 all_shapes = []
-                for chunk in data:
-                    chunk_meta = chunk.field_schema.get(field_name, {})
+                for chunk, chunk_meta in zip(data, fields, strict=True):
                     chunk_shapes = chunk_meta.get("per_sample_shapes")
                     if chunk_shapes:
                         all_shapes.extend(chunk_shapes)
