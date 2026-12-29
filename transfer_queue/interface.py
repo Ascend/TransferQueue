@@ -390,6 +390,7 @@ def kv_put(
                      a list. Return a dict with the same keys, element counts, and
                      inner sample order, replacing entries with new values rather than
                      mutating input buffers in place. Only supported by SimpleStorage.
+                     Field order can vary across storage units. Look up fields by name.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -454,6 +455,7 @@ def kv_batch_put(
             before storage. The input is a plain dict (not TensorDict) mapping field names to
             batched values. Return a dict with the same keys, element counts, and sample order,
             replacing entries with new values rather than mutating input buffers in place.
+            Field order can vary across storage units. Look up fields by name.
             Only supported by ``SimpleStorage`` backend.
 
     Returns:
@@ -891,6 +893,7 @@ async def async_kv_put(
                      a list. Return a dict with the same keys, element counts, and
                      inner sample order, replacing entries with new values rather than
                      mutating input buffers in place. Only supported by SimpleStorage.
+                     Field order can vary across storage units. Look up fields by name.
 
     Returns:
         KVBatchMeta: Metadata containing the key, tags, partition_id, and fields.
@@ -1006,6 +1009,7 @@ async def async_kv_batch_put(
                      a list. Return a dict with the same keys, element counts, and
                      inner sample order, replacing entries with new values rather than
                      mutating input buffers in place. Only supported by SimpleStorage.
+                     Field order can vary across storage units. Look up fields by name.
 
     Returns:
         KVBatchMeta: Metadata containing the keys, tags, partition_id, and fields.
