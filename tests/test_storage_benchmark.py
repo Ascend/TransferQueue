@@ -90,7 +90,7 @@ async def test_rpc_measurement_excludes_setup_and_warmup():
         calls.append(header.operation)
         if header.operation == Operation.PUT:
             assert header.params["global_indexes"] == [0, 1]
-            stored.update(send)
+            stored.update(send.fields)
             return
         assert header.params["global_indexes"] == [1, 0]
         return SimpleNamespace(payload={"f0": list(reversed(stored["f0"].unbind()))})

@@ -17,8 +17,7 @@ import asyncio
 import os
 import time
 from collections import defaultdict
-from collections.abc import Coroutine, Iterator, Mapping, Sequence
-from operator import itemgetter
+from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Callable, NamedTuple, TypeVar
 
@@ -44,12 +43,14 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
+    WriteBatch,
+    WriteShard,
+    regular_rows,
 )
-from transfer_queue.storage.payload_transfer.codec import IndexedRows
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
+from transfer_queue.utils.tensor_utils import _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
@@ -124,8 +125,8 @@ class StorageUnitTimeout(RuntimeError):
     """
 
 
-def _request_context(params: dict[str, Any], data: dict[str, Any] | None) -> str:
-    fields = list(data) if data is not None else list(params.get("fields", ()))
+def _request_context(params: dict[str, Any], data: WriteShard | None) -> str:
+    fields = list(data.fields) if data is not None else list(params.get("fields", ()))
     return f"samples={len(params['global_indexes'])} fields={fields}"
 
 
@@ -220,17 +221,6 @@ class _ReadMapping(NamedTuple):
     output_positions: list[int]
 
 
-def _regular_rows(rows: Sequence[int]) -> range | None:
-    """Use the same positive-stride row views for reads and writes."""
-    step = rows[1] - rows[0] if len(rows) > 1 else 1
-    if step <= 0:
-        return None
-    for i in range(2, len(rows)):
-        if rows[i] - rows[i - 1] != step:
-            return None
-    return range(rows[0], rows[-1] + 1, step)
-
-
 class _RoutedGetRequest(NamedTuple):
     """Single StorageUnit GET request after hash routing."""
 
@@ -246,7 +236,7 @@ class _RoutedGetRequest(NamedTuple):
             return None
         # For aligned kv_link groups, write only slot 0 per group; OutputColumn.finish() broadcasts the rest.
         rows = tuple(row.output_positions[0] for row in self.rows)
-        positions = _regular_rows(rows) or rows
+        positions = regular_rows(rows) or rows
         return {f: DirectTensorDestination(columns[f], positions) for f in fields}
 
 
@@ -496,54 +486,6 @@ class AsyncSimpleStorageManager(StorageManager):
 
         return f"{tcp} {_describe_unit_state(body)}"
 
-    @staticmethod
-    def _select_by_positions(
-        fields: dict[str, Any], positions: list[int], *, matrices: dict[str, torch.Tensor] | None = None
-    ) -> dict[str, Any]:
-        """Share one slice or index tensor across the dense fields of a shard."""
-        if not positions:
-            raise ValueError("No positions specified for selection.")
-        shard: dict[str, Any] = {}
-        rows = _regular_rows(positions)
-        indices = None
-        for name, value in fields.items():
-            if isinstance(value, JaggedColumn):
-                shard[name] = value.select(positions)
-            elif isinstance(value, torch.Tensor):
-                if rows is not None:
-                    shard[name] = value[rows.start : rows.stop : rows.step]
-                    continue
-                if indices is None:
-                    indices = torch.tensor(positions, device="cpu")
-                if (
-                    matrices is not None
-                    and serial_utils.is_plain_cpu_tensor(value)
-                    and value.is_contiguous()
-                    and value.numel()
-                ):
-                    if name not in matrices:
-                        matrices[name] = IndexedRows.byte_matrix(value)
-                    shard[name] = IndexedRows(value, indices, matrices[name])
-                else:
-                    shard[name] = torch.index_select(value, 0, indices.to(value.device))
-            elif isinstance(value, NonTensorStack):
-                items = value.tolist()
-                shard[name] = NonTensorStack(*(items[i] for i in positions))
-            elif isinstance(value, list):
-                shard[name] = [value[positions[0]]] if len(positions) == 1 else list(itemgetter(*positions)(value))
-            else:
-                shard[name] = value[positions]
-        return shard
-
-    def _iter_write_shards(
-        self, fields: dict[str, Any], routing: dict[str, RoutingGroup]
-    ) -> Iterator[tuple[str, RoutingGroup, dict[str, Any]]]:
-        """Select each unit's rows in the same order as its global indexes."""
-        matrices: dict[str, torch.Tensor] | None = {} if self.payload_transfer.supports_indexed_put else None
-        for su_id, group in routing.items():
-            shard = self._select_by_positions(fields, group.batch_positions, matrices=matrices)
-            yield su_id, group, shard
-
     async def put_data(
         self, data: TensorDict, metadata: BatchMeta, data_parser: Callable[[Any], Any] | None = None
     ) -> FieldSchema:
@@ -571,12 +513,13 @@ class AsyncSimpleStorageManager(StorageManager):
         field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
         parser_bytes = _encode_callback(data_parser) if data_parser is not None else None
+        batch = WriteBatch(fields)
         tasks = []
-        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
+        for su_id, group in routing.items():
             tasks.append(
                 self._put_to_single_storage_unit(
                     group.global_indexes,
-                    storage_data,
+                    self.payload_transfer.prepare_shard(batch, group.batch_positions),
                     target_storage_unit=su_id,
                     data_parser=parser_bytes,
                 )
@@ -625,15 +568,16 @@ class AsyncSimpleStorageManager(StorageManager):
 
         routing = self._group_by_hash(metadata.global_indexes)
         merge_bytes = _encode_callback(merge_fn)
+        batch = WriteBatch(fields)
         tasks = []
-        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
+        for su_id, group in routing.items():
             unit_columns = {
                 f: {**merge_plan[f], "held": [merge_plan[f]["held"][p] for p in group.batch_positions]} for f in fields
             }
             tasks.append(
                 self._update_to_single_storage_unit(
                     group.global_indexes,
-                    storage_data,
+                    self.payload_transfer.prepare_shard(batch, group.batch_positions),
                     merge_bytes,
                     unit_columns,
                     target_storage_unit=su_id,
@@ -675,7 +619,7 @@ class AsyncSimpleStorageManager(StorageManager):
             )
         return field_schema
 
-    def _describe_payload_request(self, target: str, header: RequestHeader, data: dict[str, Any] | None) -> str:
+    def _describe_payload_request(self, target: str, header: RequestHeader, data: WriteShard | None) -> str:
         direction = "from" if header.operation == Operation.GET else "to"
         return f"{direction} {target} at {self._describe_storage_unit(target)} {_request_context(header.params, data)}"
 
@@ -685,7 +629,7 @@ class AsyncSimpleStorageManager(StorageManager):
         operation: Operation,
         params: dict[str, Any],
         *,
-        data: dict[str, Any] | None = None,
+        data: WriteShard | None = None,
         destinations: dict[str, DirectTensorDestination] | None = None,
         max_attempts: int = 1,
     ) -> PayloadReply:
@@ -762,7 +706,7 @@ class AsyncSimpleStorageManager(StorageManager):
     async def _put_to_single_storage_unit(
         self,
         global_indexes: list[int],
-        storage_data: dict[str, Any],
+        storage_data: WriteShard,
         target_storage_unit: str,
         data_parser: bytes | None = None,
     ):
@@ -778,7 +722,7 @@ class AsyncSimpleStorageManager(StorageManager):
     async def _update_to_single_storage_unit(
         self,
         global_indexes: list[int],
-        storage_data: dict[str, Any],
+        storage_data: WriteShard,
         merge_fn: bytes,
         merge_plan: dict[str, dict[str, Any]],
         target_storage_unit: str,

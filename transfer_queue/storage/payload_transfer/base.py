@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from transfer_queue.storage.payload_transfer.direct_get import DirectTensorDestination as DirectTensorDestination
+from transfer_queue.storage.payload_transfer.write_batch import WriteBatch, WriteShard
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     plan_storage_unit_affinity,
@@ -105,8 +106,6 @@ class PayloadTransfer(ABC):
     # True when ``request(..., destinations=...)`` can unpack GET CPU tensor rows directly
     # into caller-preallocated buffers instead of allocating intermediate receive buffers.
     supports_direct_get: bool = False
-    # Accept an indexed CPU column for direct gathering into PUT and UPDATE windows.
-    supports_indexed_put: bool = False
 
     # ==================== Server-side (called by SimpleStorageUnit) ====================
 
@@ -129,20 +128,29 @@ class PayloadTransfer(ABC):
 
     # ==================== Client-side (called by AsyncSimpleStorageManager) ====================
 
+    @staticmethod
+    def prepare_shard(batch: WriteBatch, positions: list[int]) -> WriteShard:
+        """Select the peer's rows before dispatch so retries reuse the selection."""
+        shard = WriteShard(batch, positions)
+        shard.fields = {name: shard.select(value) for name, value in batch.fields.items()}
+        # Eager selection is complete. Keeping the temporary index can pin pages between large row buffers.
+        shard.indices = None
+        return shard
+
     @abstractmethod
     async def request(
         self,
         peer_info: PayloadPeerInfo,
         header: RequestHeader,
         *,
-        send: dict[str, Any] | None = None,
+        send: WriteShard | None = None,
         destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Send one storage request to ``peer_info`` and await its ``PayloadReply``.
 
         Write path (``PUT`` / ``UPDATE``):
-            Pass unencoded field values, including selected ``JaggedColumn`` views, in
-            ``send`` (``destinations`` must be ``None``). Returns
+            Pass the result of ``prepare_shard`` or ``WriteShard.full(fields)`` in
+            ``send`` (``destinations`` must be ``None``). Only selected rows go on the wire. Returns
             ``PayloadReply(meta=..., payload=None)`` after the StorageUnit commits the write. Once
             returned, the backend no longer reads ``send`` and source buffers may be reused.
 

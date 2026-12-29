@@ -35,8 +35,8 @@ def test_prepared_rows_match_requested_layout(layout):
     assert [i for h, _ in writes for i in h.params["global_indexes"]] == list(range(5, 10))
     assert read.params["global_indexes"] == (list(range(9, 4, -1)) if layout == "reverse" else list(range(5, 10)))
     rows = {"f0": [], "f1": []}
-    for header, fields in writes:
-        for key, values in fields.items():
+    for header, shard in writes:
+        for key, values in shard.fields.items():
             assert len(values) == len(header.params["global_indexes"])
             if isinstance(values[0], torch.Tensor):
                 assert isinstance(values, list) == (layout in ("nested", "ragged"))

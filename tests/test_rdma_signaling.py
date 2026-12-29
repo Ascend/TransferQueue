@@ -19,7 +19,8 @@ import msgspec
 import pytest
 import torch
 
-from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan
+from transfer_queue.storage.payload_transfer import WriteBatch, WriteShard
+from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan, prepare_rdma_shard
 from transfer_queue.storage.payload_transfer.rdma.signaling import (
     ErrorResp,
     FinalResp,
@@ -69,10 +70,11 @@ def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
     column = JaggedColumn.from_nested(seq)
     assert column is not None
     positions = [3, 0, 1, 2, 0]
-    shard = column.select(positions)
+    ids = torch.arange(4).view(4, 1)
+    shard = prepare_rdma_shard(WriteBatch({"ids": ids, "tokens": column}), positions)
 
-    def encode(rows, window):
-        plan = prepare_payload_plan({"ids": torch.arange(10).reshape(10, 1)[::2], "tokens": rows})
+    def encode(data, window):
+        plan = prepare_payload_plan(data.fields, selection=data)
         try:
             payload = bytearray(plan.total_bytes)
             # Windows can start inside a nonzero source range or cross a field boundary.
@@ -84,7 +86,9 @@ def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
             plan.close()
 
     rows = seq.unbind()
-    expected = encode([rows[i] for i in positions], 1024)
+    # Match the old strided + tensor-list encoding, including repeated rows and an empty one.
+    expected_ids = ids[positions].repeat_interleave(2, dim=0)[::2]
+    expected = encode(WriteShard.full({"ids": expected_ids, "tokens": [rows[i] for i in positions]}), 1024)
     assert encode(shard, 7) == expected
     assert encode(shard, 13) == expected
 

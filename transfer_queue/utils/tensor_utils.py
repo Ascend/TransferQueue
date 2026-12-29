@@ -99,12 +99,14 @@ class JaggedColumn:
             [self.shapes[i] for i in positions],
         )
 
-    def byte_ranges(self) -> Iterator[tuple[int, int]]:
+    def byte_ranges(self, positions: list[int] | None = None) -> Iterator[tuple[int, int]]:
         """Yield (byte offset, byte length) for adjacent runs in request order."""
         if not self.values:
             return
         start = end = 0
-        for offset, shape in zip(self.offsets, self.shapes, strict=True):
+        rows = range(len(self.shapes)) if positions is None else positions
+        for i in rows:
+            offset, shape = self.offsets[i], self.shapes[i]
             if not shape[0]:
                 continue
             if offset != end:

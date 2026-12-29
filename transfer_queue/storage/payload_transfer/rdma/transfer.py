@@ -33,10 +33,12 @@ from transfer_queue.storage.payload_transfer.base import (
     StorageHandler,
 )
 from transfer_queue.storage.payload_transfer.buffer_pool import RegisteredBufferPool
+from transfer_queue.storage.payload_transfer.codec import prepare_rdma_shard
 from transfer_queue.storage.payload_transfer.errors import TransferError
 from transfer_queue.storage.payload_transfer.rdma.client import RdmaClient, RdmaClientEngine
 from transfer_queue.storage.payload_transfer.rdma.config import RdmaSettings
 from transfer_queue.storage.payload_transfer.rdma.server import RdmaServer, RdmaServerEngine
+from transfer_queue.storage.payload_transfer.write_batch import WriteShard
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     plan_storage_unit_affinity,
@@ -49,7 +51,6 @@ class RdmaPayloadTransfer(PayloadTransfer):
     """Shared base adapter for client-driven one-sided RDMA ``PayloadTransfer`` backends."""
 
     supports_direct_get: bool = True
-    supports_indexed_put: bool = True
     _backend_name: str = ""
     _diag_tag: str = "rdma_sig"
 
@@ -150,12 +151,14 @@ class RdmaPayloadTransfer(PayloadTransfer):
                 engine = self._build_client_engine()
                 self._client = RdmaClient(self._cfg, engine)
 
+    prepare_shard = staticmethod(prepare_rdma_shard)
+
     async def request(
         self,
         peer_info: PayloadPeerInfo,
         header: RequestHeader,
         *,
-        send: dict[str, Any] | None = None,
+        send: WriteShard | None = None,
         destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_info``."""

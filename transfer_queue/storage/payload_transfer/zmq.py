@@ -196,7 +196,7 @@ class ZmqPayloadTransfer(PayloadTransfer):
                     # Serialize only after acquiring a socket permit so queued callers keep zero-copy views.
                     body = dict(header.params)
                     if send is not None:
-                        body["data"] = send
+                        body["data"] = send.fields
                     request = ZMQMessage.create(
                         request_type=request_type,
                         sender_id=self.owner_id,

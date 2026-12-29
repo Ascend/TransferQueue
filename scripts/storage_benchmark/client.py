@@ -22,7 +22,7 @@ from time import perf_counter_ns
 import torch
 import zmq.asyncio
 
-from transfer_queue.storage.payload_transfer import Operation, RequestHeader, ZmqPayloadTransfer
+from transfer_queue.storage.payload_transfer import Operation, RequestHeader, WriteShard, ZmqPayloadTransfer
 from transfer_queue.utils.zmq_utils import STORAGE_MANAGER_IDENTITY_PREFIX, ZMQSocketPool
 
 
@@ -74,7 +74,7 @@ def prepare(case, rank):
         stop = min(case.rows, offset + case.block_rows)
         fields = {k: v[offset:stop] for k, v in data.items()}
         put = RequestHeader(Operation.PUT, {"global_indexes": indexes[offset:stop], "data_parser": None})
-        writes.append((put, fields))
+        writes.append((put, WriteShard.full(fields)))
     if case.layout == "reverse":
         indexes.reverse()
         for values in expected.values():
@@ -93,8 +93,8 @@ def init_client(barrier):
 
 async def exercise(client, peer, case, rank, warmup, iterations, barrier):
     writes, get, expected = prepare(case, rank)
-    for header, fields in writes:
-        await client.request(peer, header, send=fields)
+    for header, shard in writes:
+        await client.request(peer, header, send=shard)
     verify((await client.request(peer, get)).payload, expected)
     del expected
 
@@ -102,8 +102,8 @@ async def exercise(client, peer, case, rank, warmup, iterations, barrier):
     if case.op != "put":
         calls = [*calls, (get, None)]
     for _ in range(warmup):
-        for header, fields in calls:
-            await client.request(peer, header, send=fields)
+        for header, shard in calls:
+            await client.request(peer, header, send=shard)
 
     latencies = {"GET": array("Q"), "PUT": array("Q")}
     cycles = array("Q")
@@ -113,9 +113,9 @@ async def exercise(client, peer, case, rank, warmup, iterations, barrier):
     start = perf_counter_ns()
     for _ in range(iterations):
         begin = perf_counter_ns()
-        for header, fields in calls:
+        for header, shard in calls:
             tick = perf_counter_ns()
-            reply = await client.request(peer, header, send=fields)
+            reply = await client.request(peer, header, send=shard)
             latencies[header.operation.value].append(perf_counter_ns() - tick)
             del reply
         cycles.append(perf_counter_ns() - begin)
