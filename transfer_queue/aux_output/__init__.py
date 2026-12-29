@@ -1,3 +1,4 @@
+# Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2026 The TransferQueue Team
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -12,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+"""Auxiliary object-store integration for TransferQueue KV operations."""
+
 from .checkpoint import load_aux_checkpoint, save_aux_checkpoint
 from .client_ops import (
     AuxClientState,
@@ -21,14 +24,13 @@ from .client_ops import (
     normalize_kv_meta,
     put_with_aux,
     strip_virtual_fields,
-    validate_aux_put,
-    validate_aux_store_config,
 )
-from .ref import AUX_HIDDEN_SLOT, AUX_SLOT, AUX_TEACHER_HIDDEN_SLOT, AUX_TEACHER_SLOT, AuxRef
+from .ref import AUX_HIDDEN_SLOT, AUX_SLOT, AUX_SLOTS, AUX_TEACHER_HIDDEN_SLOT, AUX_TEACHER_SLOT, AuxRef
 
 __all__ = [
     "AUX_HIDDEN_SLOT",
     "AUX_SLOT",
+    "AUX_SLOTS",
     "AUX_TEACHER_HIDDEN_SLOT",
     "AUX_TEACHER_SLOT",
     "AuxClientState",
@@ -41,6 +43,4 @@ __all__ = [
     "put_with_aux",
     "save_aux_checkpoint",
     "strip_virtual_fields",
-    "validate_aux_put",
-    "validate_aux_store_config",
 ]

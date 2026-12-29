@@ -175,8 +175,6 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     controller_cls: Any
     if controller_backend not in ("python", "rust"):
         raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
-    if final_conf.aux_object_store is not None:
-        aux_output.validate_aux_store_config(final_conf.aux_object_store)
 
     sampler = resolve_sampler(final_conf.controller.sampler)
 
@@ -722,6 +720,7 @@ def kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str |
         fields: If given, clear only these fields and keep the keys. A cleared field
             reads as never written: it is not ready and can be put again. Tags and
             consumption status are kept. Missing keys and fields are ignored.
+            To clear a shared auxiliary reference, include all its fields together.
 
     Example:
         >>> import transfer_queue as tq

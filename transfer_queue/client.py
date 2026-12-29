@@ -419,9 +419,6 @@ class AsyncTransferQueueClient:
         """
 
         self._require_storage_manager()
-        has_aux = aux_output.validate_aux_put(data)
-        if has_aux and self._aux is None:
-            raise RuntimeError(f"[{self.client_id}]: aux_object_store is not configured.")
 
         for field_name, field_data in data.items():
             if isinstance(field_data, torch.Tensor) and field_data.ndim == 1:
@@ -447,7 +444,8 @@ class AsyncTransferQueueClient:
         if _validate_tags and not inserted:
             self.validate_tags(metadata.custom_meta)
         # A read-modify-write would otherwise turn every link into a private copy without notice.
-        linked = sorted({name for links in metadata._links for name in links if name in data.keys()})
+        data_fields = data.keys()
+        linked = sorted({name for links in metadata._links for name in links if name in data_fields})
         if linked:
             raise ValueError(
                 f"fields {linked} are linked by kv_link on some samples; leave them out of the put, "
@@ -461,7 +459,7 @@ class AsyncTransferQueueClient:
         if public_rows and not inserted:
             await self._check_public_write(public_rows)
 
-        if has_aux:
+        if self._aux is not None and any(slot in data_fields for slot in aux_output.AUX_SLOTS):
             return await aux_output.put_with_aux(self, data, metadata, data_parser=data_parser)
 
         with limit_pytorch_auto_parallel_threads(

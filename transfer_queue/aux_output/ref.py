@@ -1,3 +1,4 @@
+# Copyright 2026 Huawei Technologies Co., Ltd. All Rights Reserved.
 # Copyright 2026 The TransferQueue Team
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -11,6 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+
+"""Compact auxiliary span references and virtual slot definitions."""
 
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
@@ -66,8 +69,7 @@ class AuxRef:
 
     @classmethod
     def from_spans(cls, spans: Sequence[tuple[str, int, int]], seq_len: int) -> "AuxRef":
-        if not spans:
-            raise ValueError("AuxRef requires at least one span")
+        """Compress contiguous ``(object_key, start, end)`` spans by shared directory prefix."""
         segments: list[AuxSegment] = []
         current_dir = ""
         names: list[str] = []
@@ -75,16 +77,11 @@ class AuxRef:
         cursor = spans[0][1]
 
         for object_key, span_start, span_end in spans:
-            prefix, separator, name = object_key.rpartition("/")
-            if (
-                not prefix
-                or not separator
-                or not name
-                or span_start != cursor
-                or not (0 <= span_start < span_end <= seq_len)
-            ):
-                raise ValueError(f"Invalid aux span {(object_key, span_start, span_end)!r} after {cursor}")
-            span_dir = prefix + "/"
+            # Only the first start is stored, so a gap would shift all later tokens.
+            if span_start != cursor:
+                raise ValueError(f"Expected contiguous aux spans at {cursor}, got {span_start}")
+            prefix, name = object_key.rsplit("/", 1)
+            span_dir = f"{prefix}/"
             if current_dir and span_dir != current_dir:
                 segments.append(AuxSegment(current_dir, tuple(names), tuple(lengths)))
                 names.clear()
@@ -97,21 +94,8 @@ class AuxRef:
         segments.append(AuxSegment(current_dir, tuple(names), tuple(lengths)))
         return cls(seq_len=seq_len, start=spans[0][1], segments=tuple(segments))
 
-    @property
-    def span_bounds(self) -> tuple[int, int]:
-        end = self.start
-        for segment in self.segments:
-            end += sum(segment.lengths)
-        return (self.start, end)
-
-    @property
-    def is_empty(self) -> bool:
-        return self.segments[0].lengths == (0,)
-
     def zero_like(self, seq_len: int) -> "AuxRef":
-        """Return an all-zero ref of ``seq_len`` rows that keeps this ref's first object as a schema probe."""
-        if seq_len < 0:
-            raise ValueError(f"Invalid seq_len {seq_len}")
+        """Return an all-zero reference of ``seq_len`` rows retaining the first object as a schema probe."""
         first_segment = self.segments[0]
         probe_segment = AuxSegment(first_segment.dir_prefix, (first_segment.names[0],), (0,))
         return AuxRef(seq_len=seq_len, start=self.start, segments=(probe_segment,))
@@ -137,6 +121,7 @@ class AuxRef:
         )
 
     def to_meta(self) -> dict[str, Any]:
+        """Serialize this reference into a MessagePack-compatible dictionary."""
         return {
             "seq_len": self.seq_len,
             "start": self.start,
@@ -145,6 +130,7 @@ class AuxRef:
 
     @classmethod
     def from_meta(cls, meta: Mapping[str, Any]) -> "AuxRef":
+        """Restore a reference from its serialized dictionary."""
         return cls(
             seq_len=meta["seq_len"],
             start=meta["start"],
@@ -154,7 +140,8 @@ class AuxRef:
         )
 
     def to_spans(self) -> list[tuple[str, int, int]]:
-        if self.is_empty:
+        """Expand compressed segments back into ``(object_key, start, end)`` spans."""
+        if self.segments[0].lengths == (0,):
             return []
         spans: list[tuple[str, int, int]] = []
         cursor = self.start
