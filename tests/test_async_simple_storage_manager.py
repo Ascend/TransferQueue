@@ -253,7 +253,7 @@ async def mock_async_storage_manager():
         # Mock the manager without actually connecting
         manager = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         manager.storage_manager_id = "test_storage_manager"
-        manager.payload_transfer = Mock(supports_direct_get=False)
+        manager.payload_transfer = Mock(supports_direct_get=False, supports_indexed_put=False)
         manager.config = config
         manager.controller_info = controller_info
         manager.storage_unit_infos = storage_unit_infos
@@ -327,20 +327,49 @@ async def test_callback_serialization_error_precedes_dispatch(mock_async_storage
     manager.notify_data_update.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storage_manager):
-    """One shard has only an empty row. The other has adjacent rows and a hole."""
+def test_irregular_shards_share_byte_views_only_within_a_write(mock_async_storage_manager):
+    """Share each source view across shards without retaining data for the next write."""
     manager = mock_async_storage_manager
+    manager.payload_transfer.supports_indexed_put = True
+    routing = manager._group_by_hash([0, 2, 1, 4, 3, 5])
+    for start in (0, 100):
+        data = torch.arange(start, start + 6)
+        a, b = [shard["x"] for _, _, shard in manager._iter_write_shards({"x": data}, routing)]
+        assert a.matrix is b.matrix
+        assert a.matrix.data_ptr() == data.data_ptr()
+        assert a.indices.tolist() == [0, 1, 3]
+        assert b.indices.tolist() == [2, 4, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("indexed", [True, False])
+async def test_jagged_and_dense_writes_stream_only_selected_rows(mock_async_storage_manager, indexed):
+    """One shard has an empty sequence. The other selects batch positions 0, 1 and 3."""
+    manager = mock_async_storage_manager
+    manager.payload_transfer.supports_indexed_put = indexed
     manager.notify_data_update = AsyncMock(return_value=True)
     values = torch.arange(42).reshape(14, 3)[2:]
     seq = torch.nested.nested_tensor_from_jagged(
         values, offsets=torch.tensor([1, 3, 8, 9, 12]), lengths=torch.tensor([2, 3, 0, 2])
     )
-    data = TensorDict({"seq": seq}, batch_size=4)
+    columns = {
+        "scalar": torch.arange(4),
+        "dense": torch.arange(30, dtype=torch.bfloat16).reshape(5, 2, 3)[1:],
+        "sliced": torch.arange(24).reshape(4, 6)[:, ::2],
+    }
+    data = TensorDict({"seq": seq, **columns}, batch_size=4)
     meta = BatchMeta([2, 0, 1, 4], ["train"] * 4)
     store = StorageUnitData()
 
     async def exchange(target, operation, params, *, data, **kwargs):
+        positions = [0, 1, 3] if target == "storage_0" else [2]
+        for name, source in columns.items():
+            if indexed and len(positions) > 1 and source.is_contiguous():
+                assert data[name].tensor is source
+                assert data[name].indices.tolist() == positions
+            else:
+                assert isinstance(data[name], torch.Tensor)
+
         plan = prepare_payload_plan(data)
         try:
             assembler = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
@@ -352,6 +381,8 @@ async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storag
             received = assembler.finish()
         finally:
             plan.close()
+        for name, source in columns.items():
+            torch.testing.assert_close(received[name], source[positions])
         indexes = params["global_indexes"]
         if operation == Operation.PUT:
             store.put_data(received, indexes)
@@ -360,7 +391,8 @@ async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storag
         return PayloadReply(meta={"stored_shapes": _encode_stored_shapes(shapes)})
 
     manager._request_payload = exchange
-    merge = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True, True]}}
+    merge = {name: {"dtype": field.dtype, "is_non_tensor": False, "held": [False] * 4} for name, field in data.items()}
+    merge["seq"]["held"] = [True, False, True, True]
     with patch.object(seq, "unbind", side_effect=AssertionError("unexpected row materialization")):
         schema = await manager.put_data(data, meta)
         updated = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), merge)
@@ -870,36 +902,36 @@ class TestSelectByPositions:
 
     def test_regular_tensor(self):
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [0, 2])["x"]
         assert torch.equal(result, torch.tensor([[1.0, 2.0], [5.0, 6.0]]))
 
     def test_non_tensor_stack(self):
         nts = NonTensorStack("a", "b", "c")
-        result = AsyncSimpleStorageManager._select_by_positions(nts, [1, 2])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": nts}, [1, 2])["x"]
         assert isinstance(result, NonTensorStack)
         assert result.tolist() == ["b", "c"]
 
     def test_list(self):
         data = [{"x": 1}, {"x": 2}, {"x": 3}]
-        result = AsyncSimpleStorageManager._select_by_positions(data, [0, 2])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": data}, [0, 2])["x"]
         assert result == [{"x": 1}, {"x": 3}]
 
     def test_numpy_array(self):
         arr = np.array([10, 20, 30])
-        result = AsyncSimpleStorageManager._select_by_positions(arr, [0, 2])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": arr}, [0, 2])["x"]
         np.testing.assert_array_equal(result, np.array([10, 30]))
 
     def test_regular_tensor_single_element(self):
         """Case 1: Single element selection returns a single-row view."""
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [1])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [1])["x"]
         assert result.shape == (1, 2)
         assert torch.equal(result, torch.tensor([[3.0, 4.0]]))
 
     def test_regular_tensor_strided_slice(self):
         """Case 2: Constant stride (step > 1) uses Python slicing for zero-copy view."""
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2, 4])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [0, 2, 4])["x"]
         # positions form constant stride of 2
         expected = torch.tensor([[1.0, 2.0], [5.0, 6.0], [9.0, 10.0]])
         assert torch.equal(result, expected)
@@ -908,14 +940,14 @@ class TestSelectByPositions:
         """Case 3: Irregular indices fall back to index_select to avoid ZMQ frame fragmentation."""
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
         # positions [0, 2, 3] have irregular gaps (2, then 1) - not constant stride
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2, 3])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [0, 2, 3])["x"]
         expected = torch.tensor([[1.0, 2.0], [5.0, 6.0], [7.0, 8.0]])
         assert torch.equal(result, expected)
 
     def test_regular_tensor_irregular_reverse_order(self):
         """Irregular indices in reverse order also falls back to index_select."""
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [3, 1, 0])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [3, 1, 0])["x"]
         expected = torch.tensor([[7.0, 8.0], [3.0, 4.0], [1.0, 2.0]])
         assert torch.equal(result, expected)
 
@@ -923,13 +955,13 @@ class TestSelectByPositions:
         """Empty positions list should raise ValueError."""
         t = torch.tensor([1.0, 2.0, 3.0])
         with pytest.raises(ValueError, match="No positions specified"):
-            AsyncSimpleStorageManager._select_by_positions(t, [])
+            AsyncSimpleStorageManager._select_by_positions({"x": t}, [])["x"]
 
     def test_regular_tensor_negative_stride_rejected(self):
         """Negative stride (reversed order) should fall back to index_select."""
         t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
         # positions [2, 1, 0] have step = -1 (negative)
-        result = AsyncSimpleStorageManager._select_by_positions(t, [2, 1, 0])
+        result = AsyncSimpleStorageManager._select_by_positions({"x": t}, [2, 1, 0])["x"]
         expected = torch.tensor([[5.0, 6.0], [3.0, 4.0], [1.0, 2.0]])
         assert torch.equal(result, expected)
 

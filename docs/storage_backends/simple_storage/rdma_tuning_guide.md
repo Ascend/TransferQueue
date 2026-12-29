@@ -132,8 +132,8 @@ Measured by alternating `64 MiB` and `32 MiB` SU staging buffers inside the same
 - **Keep shared `_TORCH_COPY_MIN_BYTES = 2 MiB`**: Both SU PUT unpacking and Client GET unpacking rely on multi-threaded `torch.copy_` for multi-MB chunks.
 
 Copy-path instrumentation on regular-tensor `Simple` workloads explains why Client and SU behave asymmetrically:
-- **Client PUT**: `100%` of copies take `_copy_strided_into` (`np.copyto` on `field[su::16]`), running **0 `torch.copy_` calls** on the client.
-- **SU PUT & Client GET**: `100%` of multi-MB unpack copies execute **`torch.copy_`** (`_copy_into_tensor_u8`).
+- **Client PUT**: `100%` of copies use the strided send path (`np.copyto` on `field[su::16]`), running **0 `torch.copy_` calls** on the client.
+- **SU PUT & Client GET**: `100%` of multi-MB unpack copies execute **`torch.copy_`**.
 
 #### Same-Cluster Back-to-Back Sweep (`512 MiB = 16 × 32 MiB`, SU = 8 Threads, Iters 2–5 Median)
 

@@ -19,8 +19,8 @@ Standard fields are encoded and decoded through ``serial_utils.encode`` / ``seri
 so TransferQueue maintains a single serialization format, with two tensor streaming fast paths
 tailored to RDMA staging windows:
 
-1. Row-contiguous strided CPU tensors (such as ``field[su::N]`` from ``SimpleStorageManager``)
-   stream directly by row without allocating a full ``.contiguous()`` copy.
+1. Dense CPU rows selected by stride or index stream into the window without
+   materializing the whole shard.
 2. Jagged CPU columns and homogeneous lists of CPU tensors share the same tensor-list
    layout. The sender merges adjacent ranges and the receiver can reconstruct bounded
    contiguous slabs via ``serial_utils.split_tensor_list``.
@@ -31,7 +31,8 @@ from __future__ import annotations
 import bisect
 import math
 from collections.abc import Mapping
-from typing import Any, TypedDict
+from dataclasses import dataclass
+from typing import Any, TypeAlias, TypedDict
 
 import numpy as np
 import torch
@@ -45,7 +46,7 @@ from transfer_queue.utils.tensor_utils import JaggedColumn
 _TENSOR_LIST_SLAB_BYTES = 16 * 1024 * 1024
 
 
-def _try_row_contiguous_2d_u8(tensor: torch.Tensor) -> tuple[np.ndarray, int] | None:
+def _try_row_contiguous_2d_u8(tensor: torch.Tensor) -> torch.Tensor | None:
     """Return a zero-copy 2-D ``(N, row_bytes)`` strided ``uint8`` view when dim 1.. are contiguous."""
     if (
         not serial_utils.is_plain_cpu_tensor(tensor)
@@ -61,13 +62,12 @@ def _try_row_contiguous_2d_u8(tensor: torch.Tensor) -> tuple[np.ndarray, int] | 
     itemsize = tensor.dtype.itemsize
     row_bytes = tensor[0].numel() * itemsize
     t_u8 = tensor.detach().view(torch.uint8)
-    t_2d = torch.as_strided(
+    return torch.as_strided(
         t_u8,
         (tensor.shape[0], row_bytes),
         (tensor.stride(0) * itemsize, 1),
         t_u8.storage_offset(),
     )
-    return t_2d.numpy(), row_bytes
 
 
 def _try_homogeneous_cpu_tensor_list(rows: list[Any]) -> tuple[torch.dtype, list[torch.Tensor]] | None:
@@ -84,142 +84,97 @@ def _try_homogeneous_cpu_tensor_list(rows: list[Any]) -> tuple[torch.dtype, list
     return dtype, rows
 
 
-def _copy_into_tensor_u8(target_u8: torch.Tensor, dst_off: int, src_b: memoryview, src_off: int, length: int) -> None:
-    """Copy ``length`` bytes from ``src_b[src_off:]`` into ``target_u8[dst_off:]``."""
-    if length <= 0:
-        return
-    if not src_b.readonly and length >= serial_utils.TORCH_COPY_MIN_BYTES:
-        src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=length, offset=src_off)
+@dataclass(slots=True)
+class IndexedRows:
+    """A dense CPU column and the rows to gather into one shard, in wire order."""
+
+    tensor: torch.Tensor
+    indices: torch.Tensor
+    matrix: torch.Tensor
+
+    @staticmethod
+    def byte_matrix(tensor: torch.Tensor) -> torch.Tensor:
+        """View the original dense column as byte rows, shared across all shards."""
+        flat = tensor.detach().as_strided((tensor.numel(),), (1,))
+        return flat.view(torch.uint8).view(len(tensor), -1)
+
+
+def _window_bounds(ends: list[int], offset: int, length: int) -> tuple[int, int, int, int]:
+    """Locate a nonempty window's [first, stop) parts and bytes to trim at either end."""
+    first = bisect.bisect_right(ends, offset)
+    stop = bisect.bisect_left(ends, offset + length, first) + 1
+    skip = offset - (ends[first - 1] if first else 0)
+    trim = ends[stop - 1] - (offset + length)
+    return first, stop, skip, trim
+
+
+def _copy_rows(
+    rows: torch.Tensor, offset: int, window: memoryview, *, gather: bool, indices: torch.Tensor | None = None
+) -> None:
+    """Copy a byte window of a row matrix. Only the two boundary rows can be partial."""
+    width = rows.shape[1]
+    first, skip = divmod(offset, width)
+    head = min(width - skip, len(window)) if skip else 0
+    count, tail = divmod(len(window) - head, width)
+    stop = len(window) - tail
+
+    def partial(row: int, row_off: int, pos: int, size: int) -> None:
+        if indices is not None:
+            row = int(indices[row])
+        with rows[row].numpy().data as buf:
+            if gather:
+                serial_utils.copy_bytes_into(window, pos, buf, row_off, size, allow_torch=False)
+            else:
+                serial_utils.copy_bytes_into(buf, row_off, window, pos, size)
+
+    if head:
+        partial(first, skip, 0, head)
+        first += 1
+    if count:
+        # Use bytes even for the aligned rows. Previous fields can end inside a dtype element.
+        middle = np.frombuffer(window, dtype=np.uint8, count=stop - head, offset=head).reshape(count, width)
         try:
-            target_u8[dst_off : dst_off + length].copy_(src_t)
+            if indices is not None:
+                selected = indices if count == indices.numel() else indices[first : first + count]
+                torch.index_select(rows, 0, selected, out=torch.from_numpy(middle))
+            elif gather:
+                np.copyto(middle, rows.numpy()[first : first + count])
+            elif not window.readonly and middle.nbytes >= serial_utils.TORCH_COPY_MIN_BYTES:
+                rows[first : first + count].copy_(torch.from_numpy(middle))
+            else:
+                np.copyto(rows.numpy()[first : first + count], middle)
         finally:
-            del src_t
-    else:
-        src_np = np.frombuffer(src_b, dtype=np.uint8, count=length, offset=src_off)
-        np.copyto(target_u8[dst_off : dst_off + length].numpy(), src_np)
+            # A failed copy can keep this frame alive after the staging lease ends.
+            del middle
+    if tail:
+        partial(first + count, 0, stop, tail)
 
 
-def _copy_into_strided_u8(
-    target_2d: torch.Tensor,
-    dst_off: int,
-    src_b: memoryview,
-    src_off: int,
-    length: int,
-) -> None:
-    """Copy ``length`` bytes from ``src_b[src_off:]`` into a 2-D strided ``(rows, row_bytes)`` uint8 view."""
-    if length <= 0:
-        return
-    row_b = target_2d.shape[1]
-    pos = 0
-    row_idx, in_row = divmod(dst_off, row_b)
-    if in_row > 0:
-        head = min(row_b - in_row, length)
-        _copy_into_tensor_u8(target_2d[row_idx], in_row, src_b, src_off, head)
-        pos += head
-        row_idx += 1
-    rem = length - pos
-    full_rows = rem // row_b
-    if full_rows > 0:
-        mid = full_rows * row_b
-        if not src_b.readonly and mid >= serial_utils.TORCH_COPY_MIN_BYTES:
-            src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=mid, offset=src_off + pos).reshape(
-                full_rows, row_b
-            )
-            try:
-                target_2d[row_idx : row_idx + full_rows].copy_(src_t)
-            finally:
-                del src_t
-        else:
-            src_np = np.frombuffer(src_b, dtype=np.uint8, count=mid, offset=src_off + pos).reshape(full_rows, row_b)
-            np.copyto(target_2d[row_idx : row_idx + full_rows].numpy(), src_np)
-        pos += mid
-        row_idx += full_rows
-    tail = length - pos
-    if tail > 0:
-        _copy_into_tensor_u8(target_2d[row_idx], 0, src_b, src_off + pos, tail)
-
-
+@dataclass(slots=True)
 class _ScatterSpan:
-    """Single-span scatter target backed by pre-sliced non-empty 1-D contiguous ``uint8`` row views."""
+    """Non-empty Direct-GET row views and their exclusive stream ends."""
 
-    __slots__ = ("u8_rows", "row_ends")
+    rows: list[torch.Tensor]
+    ends: list[int]
 
-    def __init__(self, u8_rows: list[torch.Tensor], row_ends: list[int]) -> None:
-        self.u8_rows = u8_rows
-        self.row_ends = row_ends
-
-
-def _copy_into_scatter_u8(
-    target: _ScatterSpan,
-    dst_off: int,
-    src_b: memoryview,
-    src_off: int,
-    length: int,
-) -> None:
-    """Copy ``length`` bytes from ``src_b[src_off:]`` into scattered 1-D ``uint8`` row views."""
-    if length <= 0:
-        return
-    u8_rows = target.u8_rows
-    row_ends = target.row_ends
-    # Jump to the first row overlapping [dst_off, dst_off + length) and collect full/partial views.
-    idx = bisect.bisect_right(row_ends, dst_off)
-    row_skip = dst_off - (0 if idx == 0 else row_ends[idx - 1])
-    left = length
-    out_views: list[torch.Tensor] = []
-    sizes: list[int] = []
-    while left > 0:
-        row_u8 = u8_rows[idx]
-        row_len = row_u8.numel()
-        take = min(left, row_len - row_skip)
-        out_views.append(row_u8 if (row_skip == 0 and take == row_len) else row_u8[row_skip : row_skip + take])
-        sizes.append(take)
-        left -= take
-        row_skip = 0
-        idx += 1
-
-    if len(out_views) == 1:
-        _copy_into_tensor_u8(out_views[0], 0, src_b, src_off, sizes[0])
-        return
-    if src_b.readonly:
-        # Stage this slice once so a read-only reply can use the same batched scatter.
-        src_t = torch.frombuffer(bytearray(src_b[src_off : src_off + length]), dtype=torch.uint8)
-    else:
-        src_t = torch.frombuffer(src_b, dtype=torch.uint8, count=length, offset=src_off)
-    try:
-        torch.split_with_sizes_copy(src_t, sizes, dim=0, out=out_views)
-    finally:
-        del src_t
-
-
-def _copy_strided_into(
-    dst: memoryview,
-    dst_off: int,
-    arr_2d: np.ndarray,
-    row_b: int,
-    seg_off: int,
-    length: int,
-) -> None:
-    """Stream bytes ``[seg_off, seg_off + length)`` of a 2-D strided ``uint8`` tensor into ``dst``."""
-    if length <= 0:
-        return
-    dst_u8 = np.frombuffer(dst, dtype=np.uint8, count=length, offset=dst_off)
-    pos = 0
-    row_idx, in_row = divmod(seg_off, row_b)
-    if in_row > 0:
-        head = min(row_b - in_row, length)
-        np.copyto(dst_u8[:head], arr_2d[row_idx, in_row : in_row + head])
-        pos += head
-        row_idx += 1
-    rem = length - pos
-    full_rows = rem // row_b
-    if full_rows > 0:
-        mid = full_rows * row_b
-        np.copyto(dst_u8[pos : pos + mid].reshape(full_rows, row_b), arr_2d[row_idx : row_idx + full_rows])
-        pos += mid
-        row_idx += full_rows
-    tail = length - pos
-    if tail > 0:
-        np.copyto(dst_u8[pos:], arr_2d[row_idx, :tail])
+    def scatter(self, offset: int, window: memoryview) -> None:
+        first, stop, skip, trim = _window_bounds(self.ends, offset, len(window))
+        views = self.rows[first:stop]
+        if skip:
+            views[0] = views[0][skip:]
+        if trim:
+            views[-1] = views[-1][:-trim]
+        if len(views) == 1:
+            with views[0].numpy().data as dst:
+                serial_utils.copy_bytes_into(dst, 0, window, 0, len(window))
+            return
+        sizes = [row.numel() for row in views]
+        # Inline replies are read-only. Stage the slice once for the batched Torch operation.
+        src = torch.frombuffer(bytearray(window) if window.readonly else window, dtype=torch.uint8)
+        try:
+            torch.split_with_sizes_copy(src, sizes, dim=0, out=views)
+        finally:
+            del src
 
 
 class StreamMeta(TypedDict, total=False):
@@ -230,7 +185,65 @@ class StreamMeta(TypedDict, total=False):
     tensor_lists: list[tuple[str, str, list[tuple[int, ...]], int]]
 
 
-_Source = memoryview | tuple[torch.Tensor, np.ndarray, int]
+_Part: TypeAlias = memoryview | torch.Tensor | IndexedRows | _ScatterSpan
+
+
+class _ByteStream:
+    """Map a contiguous wire stream to buffers in payload order, in either direction."""
+
+    def __init__(self) -> None:
+        self.parts: list[_Part] = []
+        self.ends: list[int] = []
+        self.offsets: list[int] = []
+        self.size = 0
+
+    def add(self, part: _Part, length: int, offset: int = 0) -> None:
+        if length:
+            self.size += length
+            self.parts.append(part)
+            self.ends.append(self.size)
+            self.offsets.append(offset)
+
+    def add_destination(self, target: torch.Tensor | _ScatterSpan, length: int) -> None:
+        if isinstance(target, torch.Tensor) and target.ndim == 1:
+            self.add(target.numpy().data, length)
+        else:
+            self.add(target, length)
+
+    def copy(self, window: memoryview, offset: int, length: int, *, gather: bool) -> None:
+        if offset < 0 or length < 0 or offset + length > self.size:
+            raise ValueError(f"Slice [{offset}, {offset + length}) out of bounds for total_bytes={self.size}")
+        if window.nbytes < length:
+            raise ValueError(f"Window length {window.nbytes} is smaller than requested {length}")
+        if not length:
+            return
+        first, stop, skip, trim = _window_bounds(self.ends, offset, length)
+        pos = 0
+        with window.cast("B") as buf:
+            for i in range(first, stop):
+                part = self.parts[i]
+                start = self.offsets[i] + (skip if i == first else 0)
+                end = self.ends[i] - offset - (trim if i == stop - 1 else 0)
+                if isinstance(part, memoryview):
+                    if gather:
+                        serial_utils.copy_bytes_into(buf, pos, part, start, end - pos)
+                    else:
+                        serial_utils.copy_bytes_into(part, start, buf, pos, end - pos)
+                else:
+                    with buf[pos:end] as chunk:
+                        if isinstance(part, IndexedRows):
+                            _copy_rows(part.matrix, start, chunk, gather=True, indices=part.indices)
+                        elif isinstance(part, _ScatterSpan):
+                            part.scatter(start, chunk)
+                        else:
+                            _copy_rows(part, start, chunk, gather=gather)
+                pos = end
+
+    def clear(self) -> None:
+        self.parts.clear()
+        self.ends.clear()
+        self.offsets.clear()
+        self.size = 0
 
 
 class PayloadPlan:
@@ -238,79 +251,39 @@ class PayloadPlan:
 
     def __init__(self) -> None:
         self.layout = StreamMeta(frames=[], strided=[], tensor_lists=[])
-        self.total_bytes = 0
-        self._sources: list[_Source] = []
-        # The stream is contiguous even when its sources have gaps. Store only the
-        # exclusive ends and source locations, without allocating a tuple per range.
-        self._seg_ends: list[int] = []
-        self._src_indices: list[int] = []
-        self._src_offsets: list[int] = []
+        self._stream = _ByteStream()
 
-    def add_source(self, source: _Source) -> int:
-        """Keep a source alive for all segments that reference it."""
-        self._sources.append(source)
-        return len(self._sources) - 1
-
-    def add_segment(self, src_idx: int, length: int, src_offset: int = 0) -> None:
-        """Append a source range to the stream in wire order."""
-        if not length:
-            return
-        self.total_bytes += length
-        self._seg_ends.append(self.total_bytes)
-        self._src_indices.append(src_idx)
-        self._src_offsets.append(src_offset)
+    @property
+    def total_bytes(self) -> int:
+        """Number of bytes in the planned stream."""
+        return self._stream.size
 
     def write_slice(self, dst: memoryview, stream_offset: int, length: int) -> None:
-        """Write stream bytes ``[stream_offset, stream_offset + length)`` into ``dst[:length]``."""
-        if length == 0:
-            return
-        if stream_offset < 0 or stream_offset + length > self.total_bytes:
-            raise ValueError(f"Invalid slice [{stream_offset}, {stream_offset + length}) for total={self.total_bytes}")
-        if dst.nbytes < length:
-            raise ValueError(f"Destination buffer has {dst.nbytes} B, requires {length} B")
-
-        slice_end = stream_offset + length
-        idx = bisect.bisect_right(self._seg_ends, stream_offset)
-        seg_start = self._seg_ends[idx - 1] if idx else 0
-        pos = stream_offset
-        with dst.cast("B") as dst_b:
-            while pos < slice_end:
-                seg_end = self._seg_ends[idx]
-                take = min(seg_end, slice_end) - pos
-                src = self._sources[self._src_indices[idx]]
-                src_off = self._src_offsets[idx] + (pos - seg_start)
-                dst_off = pos - stream_offset
-                if isinstance(src, memoryview):
-                    serial_utils.copy_bytes_into(dst_b, dst_off, src, src_off, take)
-                else:
-                    _tensor, arr_2d, row_b = src
-                    _copy_strided_into(dst_b, dst_off, arr_2d, row_b, src_off, take)
-                pos += take
-                seg_start = seg_end
-                idx += 1
+        """Write stream bytes into a staging window."""
+        # Torch can write through a read-only NumPy view, so reject it before wrapping the window.
+        if length and dst.readonly:
+            raise TypeError("The destination window must be writable")
+        self._stream.copy(dst, stream_offset, length, gather=True)
 
     def close(self) -> None:
-        """Release all held source ``memoryview`` objects immediately."""
-        for src in self._sources:
-            if isinstance(src, memoryview):
-                src.release()
-        self._sources.clear()
-        self._seg_ends.clear()
-        self._src_indices.clear()
-        self._src_offsets.clear()
+        """Drop the plan's references to all source buffers."""
+        self._stream.clear()
 
 
 def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
     """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus zero-copy tensor fast paths."""
     serial_dict: dict[str, Any] = {}
-    strided_entries: list[tuple[str, torch.Tensor, np.ndarray, int]] = []
+    strided_entries: list[tuple[str, torch.Tensor, torch.Tensor | IndexedRows]] = []
     tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor] | JaggedColumn]] = []
 
     for name, value in data.items():
+        if isinstance(value, IndexedRows):
+            strided_entries.append((name, value.tensor, value))
+            continue
         if isinstance(value, torch.Tensor):
             row_2d = _try_row_contiguous_2d_u8(value)
             if row_2d is not None:
-                strided_entries.append((name, value, row_2d[0], row_2d[1]))
+                strided_entries.append((name, value, row_2d))
                 continue
         elif isinstance(value, JaggedColumn):
             tensor_list_entries.append((name, value.dtype, value))
@@ -330,33 +303,30 @@ def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
             mv = raw_mv if (raw_mv.format == "B" and raw_mv.ndim == 1) else raw_mv.cast("B")
             if mv is not raw_mv:
                 raw_mv.release()
-            src_idx = plan.add_source(mv)
             if isinstance(item, memoryview):
                 item.release()
             plan.layout["frames"].append(mv.nbytes)
-            plan.add_segment(src_idx, mv.nbytes)
+            plan._stream.add(mv, mv.nbytes)
 
-        for name, tensor, arr_2d, row_b in strided_entries:
-            nb = arr_2d.shape[0] * row_b
+        for name, tensor, rows_2d in strided_entries:
+            count = len(rows_2d.indices) if isinstance(rows_2d, IndexedRows) else len(tensor)
+            shape = (count, *tensor.shape[1:])
+            nb = math.prod(shape) * tensor.element_size()
             dtype_name = str(tensor.dtype).removeprefix("torch.")
-            plan.layout["strided"].append((name, dtype_name, tuple(tensor.shape), nb))
-            src_idx = plan.add_source((tensor, arr_2d, row_b))
-            plan.add_segment(src_idx, nb)
+            plan.layout["strided"].append((name, dtype_name, shape, nb))
+            plan._stream.add(rows_2d, nb)
 
         for name, dtype, rows in tensor_list_entries:
             start = plan.total_bytes
             if isinstance(rows, JaggedColumn):
                 shapes = rows.shapes
-                # Each plan can release its view independently of other SUs and retries.
-                src_idx = plan.add_source(rows.values[:])
                 for offset, nb in rows.byte_ranges():
-                    plan.add_segment(src_idx, nb, offset)
+                    plan._stream.add(rows.values, nb, offset)
             else:
                 shapes = [tuple(r.shape) for r in rows]
                 for tensor in serial_utils.merge_adjacent_cpu_tensors(rows):
-                    mv = memoryview(tensor.view(torch.uint8).numpy())
-                    src_idx = plan.add_source(mv)
-                    plan.add_segment(src_idx, mv.nbytes)
+                    mv = tensor.view(torch.uint8).numpy().data
+                    plan._stream.add(mv, mv.nbytes)
             dtype_name = str(dtype).removeprefix("torch.")
             plan.layout["tensor_lists"].append((name, dtype_name, shapes, plan.total_bytes - start))
     except BaseException:
@@ -371,9 +341,8 @@ def _build_tensor_list_slabs(
     dtype: torch.dtype,
     shapes: list[tuple[int, ...]],
     raw_len: int,
-    cursor: int,
-    spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]],
-) -> tuple[int, list[tuple[torch.Tensor, list[tuple[int, ...]]]]]:
+    stream: _ByteStream,
+) -> list[tuple[torch.Tensor, list[tuple[int, ...]]]]:
     """Allocate bounded contiguous slabs for a streamed homogeneous CPU tensor list."""
     itemsize = dtype.itemsize
     max_slab_elems = max(1, _TENSOR_LIST_SLAB_BYTES // itemsize)
@@ -383,15 +352,14 @@ def _build_tensor_list_slabs(
     total_bytes = 0
 
     def flush() -> None:
-        nonlocal cursor, slab_shapes, slab_elems
+        nonlocal slab_shapes, slab_elems
         if not slab_shapes:
             return
         slab_t = torch.empty(slab_elems, dtype=dtype)
         slabs.append((slab_t, slab_shapes))
         if slab_elems > 0:
             slab_nb = slab_elems * itemsize
-            spans.append((cursor, slab_nb, slab_t.view(torch.uint8)))
-            cursor += slab_nb
+            stream.add_destination(slab_t.view(torch.uint8), slab_nb)
         slab_shapes = []
         slab_elems = 0
 
@@ -408,7 +376,7 @@ def _build_tensor_list_slabs(
 
     if raw_len != total_bytes:
         raise ValueError(f"Tensor list {name!r} byte mismatch: {raw_len} != {total_bytes}")
-    return cursor, slabs
+    return slabs
 
 
 def _bind_destination_rows(
@@ -491,8 +459,7 @@ class PayloadAssembler:
         self._strided_tensors: dict[str, torch.Tensor] = {}
         self._tensor_list_slabs: dict[str, list[tuple[torch.Tensor, list[tuple[int, ...]]]]] = {}
         self._direct_fields: set[str] = set()
-        self._spans: list[tuple[int, int, torch.Tensor | _ScatterSpan]] = []
-        cursor = 0
+        self._stream = _ByteStream()
 
         for nb in stream_meta["frames"]:
             if nb < 0:
@@ -502,8 +469,7 @@ class PayloadAssembler:
             else:
                 buf = torch.empty(nb, dtype=torch.uint8)
                 self._recv_frames.append(buf)
-                self._spans.append((cursor, nb, buf))
-                cursor += nb
+                self._stream.add_destination(buf, nb)
 
         for name, dtype_name, shape, nb in stream_meta["strided"]:
             dtype = serial_utils.parse_torch_dtype(dtype_name, name)
@@ -513,8 +479,7 @@ class PayloadAssembler:
             tensor = torch.empty(shape, dtype=dtype)
             self._strided_tensors[name] = tensor
             if nb > 0:
-                self._spans.append((cursor, nb, tensor.reshape(-1).view(torch.uint8)))
-                cursor += nb
+                self._stream.add_destination(tensor.reshape(-1).view(torch.uint8), nb)
 
         for field_name, dtype_name, shapes, nb in stream_meta.get("tensor_lists", ()):
             dtype = serial_utils.parse_torch_dtype(dtype_name, field_name)
@@ -522,15 +487,13 @@ class PayloadAssembler:
             target = _bind_destination_rows(field_name, dtype, shapes, nb, dest) if dest else None
             if target is not None:
                 self._direct_fields.add(field_name)
-                if nb:
-                    self._spans.append((cursor, nb, target))
-                    cursor += nb
+                self._stream.add_destination(target, nb)
             else:
-                cursor, slabs = _build_tensor_list_slabs(field_name, dtype, shapes, nb, cursor, self._spans)
-                self._tensor_list_slabs[field_name] = slabs
+                self._tensor_list_slabs[field_name] = _build_tensor_list_slabs(
+                    field_name, dtype, shapes, nb, self._stream
+                )
 
-        self._span_ends = [off + nb for off, nb, _ in self._spans]
-        self.total_bytes = cursor
+        self.total_bytes = self._stream.size
         if expected_total_bytes is not None and self.total_bytes != expected_total_bytes:
             raise ValueError(
                 f"Payload stream total_bytes mismatch: metadata expects {self.total_bytes} B, "
@@ -539,47 +502,15 @@ class PayloadAssembler:
 
     def consume_slice(self, src: memoryview, stream_offset: int, length: int) -> None:
         """Copy received bytes ``[stream_offset, stream_offset + length)`` into pre-allocated receive spans."""
-        if length < 0 or stream_offset < 0 or stream_offset + length > self.total_bytes:
-            raise ValueError(
-                f"Slice [{stream_offset}, {stream_offset + length}) out of bounds for total_bytes={self.total_bytes}"
-            )
-        if src.nbytes < length:
-            raise ValueError(f"Source buffer length {src.nbytes} is smaller than requested {length}")
-        if length == 0:
-            return
-        slice_end = stream_offset + length
-        idx = bisect.bisect_right(self._span_ends, stream_offset)
-        with src.cast("B") as src_b:
-            while idx < len(self._spans):
-                span_start, span_len, target = self._spans[idx]
-                if span_start >= slice_end:
-                    break
-                span_end = span_start + span_len
-                if span_len > 0 and span_end > stream_offset:
-                    ov_start = max(span_start, stream_offset)
-                    ov_end = min(span_end, slice_end)
-                    if isinstance(target, _ScatterSpan):
-                        _copy_into_scatter_u8(
-                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
-                        )
-                    elif target.ndim == 2:
-                        _copy_into_strided_u8(
-                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
-                        )
-                    else:
-                        _copy_into_tensor_u8(
-                            target, ov_start - span_start, src_b, ov_start - stream_offset, ov_end - ov_start
-                        )
-                idx += 1
+        self._stream.copy(src, stream_offset, length, gather=False)
 
     def finish(self) -> dict[str, Any]:
         """Finalize decoded frames, strided tensors, and tensor-list slabs."""
-        self._spans.clear()
-        self._span_ends.clear()
+        self._stream.clear()
         result: dict[str, Any] = {}
         if self._recv_frames:
             decode_bufs: list[bytes | memoryview] = [
-                b"" if buf is None else memoryview(buf.numpy()) for buf in self._recv_frames
+                b"" if buf is None else buf.numpy().data for buf in self._recv_frames
             ]
             self._recv_frames.clear()
             decoded = serial_utils.decode(decode_bufs)

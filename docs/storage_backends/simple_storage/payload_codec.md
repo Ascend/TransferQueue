@@ -10,9 +10,9 @@ It builds directly on `transfer_queue.utils.serial_utils` so SimpleStorage keeps
 flowchart LR
     subgraph Send["Sender: prepare_payload_plan(data) -> PayloadPlan"]
         D["dict[str, Any]"] --> S1["1. General fields & objects<br/>serial_utils.encode() frames"]
-        D --> S2["2. Row-contiguous strided CPU Tensor<br/>2-D (rows, row_bytes) uint8 view"]
+        D --> S2["2. Dense CPU rows<br/>stride or row indices"]
         D --> S3["3. JaggedColumn or CPU list[Tensor]<br/>coalesced adjacent ranges"]
-        S1 --> VS["Virtual flat byte stream [0, total_bytes)<br/>bisect index _seg_ends"]
+        S1 --> VS["Virtual flat byte stream [0, total_bytes)<br/>exclusive byte ends"]
         S2 --> VS
         S3 --> VS
     end
@@ -66,35 +66,39 @@ SimpleStorage encodes the post-merge `stored_shapes` of an UPDATE as one Message
 ## Stream Layout (`stream_meta`)
 
 `StreamMeta` describes three contiguous sections of the payload byte stream `[0, total_bytes)`.
+The receiver assembles fields by section, so a PUT `data_parser` should look up fields by name.
+An UPDATE `merge_fn` should not depend on the order in which different fields are merged.
 
 ```python
 {
     "frames": [frame0_bytes, frame1_bytes, ...],                        # serial_utils frames
-    "strided": [(name, dtype, shape, nbytes), ...],                     # row-contiguous strided CPU tensors
+    "strided": [(name, dtype, shape, nbytes), ...],                     # selected rows of dense CPU tensors
     "tensor_lists": [(name, dtype, [row_shape, ...], nbytes), ...],     # jagged or homogeneous tensor rows
 }
 ```
 
 MessagePack encodes both lists and tuples as arrays. In Python, `StreamMeta` uses tuples for `shape` and `row_shape`. When calling `PayloadAssembler` directly, pass row shapes as a list of tuples, such as `[(2, 3), (4, 3)]`. Inner lists fail the Direct-GET shape comparison and the field falls back to receive slabs.
 
-Both `PayloadPlan.write_slice()` and `PayloadAssembler.consume_slice()` locate overlapping segments/spans via `bisect.bisect_right`, so arbitrary chunk sizes and unaligned window boundaries work transparently without coupling field boundaries to RDMA window sizes.
+`PayloadPlan.write_slice()` and `PayloadAssembler.consume_slice()` share a byte stream indexed by exclusive end offsets. For each window, a binary search finds the first overlapping part. Copies stop at the window boundary, even inside a row or a single element.
 
 ### 1. General Path (`frames`)
 
 Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbitrary Python objects go through `serial_utils.encode(serial_dict)`. Each encoded frame becomes one zero-copy `memoryview` segment in the byte stream. On the receiver, each non-empty frame is pre-allocated as a `uint8` tensor and passed to `serial_utils.decode()` once all chunks arrive.
 
-### 2. Row-Contiguous Strided Tensor Fast Path (`strided`)
+### 2. Dense row selection (`strided`)
 
-`AsyncSimpleStorageManager.put_data()` shards batched tensors across `N` StorageUnits via strided slices (`field[su::N]`), which are non-contiguous along dim 0 (`stride(0) > row_elems`) while each row (`tensor[0]`) remains contiguous.
+PUT and UPDATE group rows by storage unit. All dense fields in a shard share the same row selection.
 
-- **Sender**: `_try_row_contiguous_2d_u8()` reinterprets the slice as a zero-copy 2-D `(rows, row_bytes)` strided `uint8` NumPy view without allocating a full `.contiguous()` copy. `_copy_strided_into()` streams arbitrary `[seg_off, seg_off + length)` byte ranges directly into the staging window.
-- **Receiver**: Pre-allocates the final dense `torch.empty(shape, dtype=dtype)` and receives incoming bytes straight into its underlying `uint8` view.
+- Equally spaced positions use a slice such as `field[su::N]`. The codec streams row-contiguous slices as 2-D byte views.
+- Irregular positions such as `[0, 1, 3]` can use `IndexedRows` for contiguous CPU tensors on MooncakeTE and NIXL. The manager shares a byte view of each column across shards and one index tensor across fields in each shard. A single copy worker builds the plan and packs any inline payload before the signaling loop sends it. For each staging window, `torch.index_select(..., out=...)` gathers complete rows directly into the window. ZMQ and unsupported layouts still materialize the selected tensor.
+
+Both directions use the same row boundaries. The codec copies up to two partial rows as byte slices and handles the complete rows in one operation. Only the selected shape and bytes go over the wire. The storage unit reconstructs a dense tensor in request order, so callbacks see the same rows as before.
 
 ### 3. Homogeneous CPU Tensor List Fast Path (`tensor_lists`)
 
 `PUT` and `UPDATE` share the same row selection and encoding. Both sender representations below produce the same `tensor_lists` layout. The receiver gets the selected rows in request order, including empty rows.
 
-- **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. Each storage unit's request selects offsets and shapes from this column. The codec merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each plan keeps one source view per jagged field. It indexes ranges by stream end, source index and byte offset. Closing a plan releases its views without affecting other storage units or retries. Only the selected bytes enter the staging pool.
+- **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. Each storage unit's request selects offsets and shapes from this column. The codec merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each range holds a reference to the shared values buffer, a stream end and a byte offset. Closing a plan drops its references without affecting other storage units or retries. Only the selected bytes enter the staging pool.
 - **Tensor lists.** Other nested layouts are unbound once per column. For these rows and the CPU tensor lists returned by `GET`, `serial_utils.merge_adjacent_cpu_tensors()` merges adjacent rows sharing the same storage. KV writes keep using ordinary row views.
 - **Receiver (`_bind_destination_rows` / `_build_tensor_list_slabs`)**:
   - **Direct-into-final-field fast path (`destinations` provided, e.g. multi-SU `GET`)**:
@@ -110,7 +114,7 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 
 | Constant | Value | Rationale |
 |----------|-------|-----------|
-| `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into()`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
+| `serial_utils.TORCH_COPY_MIN_BYTES` | `2 MiB` | For contiguous copies (`serial_utils.copy_bytes_into`) and whole rows in a strided receive span, writable buffers use `torch.copy_` at or above this threshold when `allow_torch=True`. Below `64 KiB`, `copy_bytes_into` uses direct `memoryview` slice copy; between `64 KiB` and `2 MiB`, for read-only sources, or inside uncapped Python thread pools (`allow_torch=False`, as in `pack_into()` and `batch_encode_into()`), copies use GIL-releasing `np.copyto`. Multi-view scatter always uses `torch.split_with_sizes_copy`, copying only the current slice into a temporary `bytearray` if the source is read-only. |
 | `_TENSOR_LIST_SLAB_BYTES` | `16 MiB` | Upper bound per contiguous receive slab for `list[Tensor]` fields, balancing copy/allocation batching against memory pinned by partial-row retention. |
 
 ## ZMQ jagged writes
@@ -146,5 +150,5 @@ flowchart TB
    - *Next step*: Restrict future zero-staging RDMA extents (`(data_ptr, nbytes)`) strictly to lifecycle-controlled pre-registered pools (such as persistent GPUDirect RDMA device buffers).
 
 2. **Strided multi-threaded staging (low priority, on-demand)**
-   - *Current state*: `_copy_strided_into()` uses single-threaded `np.copyto`. With 1 SU, slices are contiguous (non-strided); with `>= 8` SUs, 8 concurrent client copy workers already saturate host memory bandwidth in parallel.
+   - *Current state*: The strided send path uses single-threaded `np.copyto`. With 1 SU, slices are contiguous (non-strided); with `>= 8` SUs, 8 concurrent client copy workers already saturate host memory bandwidth in parallel.
    - *Next step*: Only if profiling shows `2–4` SU multi-GB strided `PUT` is CPU-bound, dispatch large strided slices to ATen's built-in row-parallel `torch.Tensor.copy_()` on the 2-D `as_strided` view rather than hand-writing a custom thread partitioner.

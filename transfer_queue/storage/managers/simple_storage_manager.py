@@ -17,7 +17,7 @@ import asyncio
 import os
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import Path
 from typing import Any, Callable, NamedTuple
@@ -45,6 +45,7 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
 )
+from transfer_queue.storage.payload_transfer.codec import IndexedRows
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
@@ -207,6 +208,17 @@ class _ReadMapping(NamedTuple):
     output_positions: list[int]
 
 
+def _regular_rows(rows: Sequence[int]) -> range | None:
+    """Use the same positive-stride row views for reads and writes."""
+    step = rows[1] - rows[0] if len(rows) > 1 else 1
+    if step <= 0:
+        return None
+    for i in range(2, len(rows)):
+        if rows[i] - rows[i - 1] != step:
+            return None
+    return range(rows[0], rows[-1] + 1, step)
+
+
 class _RoutedGetRequest(NamedTuple):
     """Single StorageUnit GET request after hash routing."""
 
@@ -222,11 +234,7 @@ class _RoutedGetRequest(NamedTuple):
             return None
         # For aligned kv_link groups, write only slot 0 per group; OutputColumn.finish() broadcasts the rest.
         rows = tuple(row.output_positions[0] for row in self.rows)
-        # Compress equal-step positions into a range so the codec takes its O(1) 1-D/2-D slice path.
-        step = rows[1] - rows[0] if len(rows) > 1 else 1
-        positions: range | tuple[int, ...] = rows
-        if step > 0 and all(pos == rows[0] + i * step for i, pos in enumerate(rows)):
-            positions = range(rows[0], rows[-1] + 1, step)
+        positions = _regular_rows(rows) or rows
         return {f: DirectTensorDestination(columns[f], positions) for f in fields}
 
 
@@ -477,40 +485,51 @@ class AsyncSimpleStorageManager(StorageManager):
         return f"{tcp} {_describe_unit_state(body)}"
 
     @staticmethod
-    def _select_by_positions(field_data, positions: list[int]):
-        """Select from a prepared column, keeping regularly spaced tensor rows as views."""
-        n = len(positions)
-        if n == 0:
+    def _select_by_positions(
+        fields: dict[str, Any], positions: list[int], *, matrices: dict[str, torch.Tensor] | None = None
+    ) -> dict[str, Any]:
+        """Share one slice or index tensor across the dense fields of a shard."""
+        if not positions:
             raise ValueError("No positions specified for selection.")
-
-        if isinstance(field_data, JaggedColumn):
-            return field_data.select(positions)
-        if isinstance(field_data, torch.Tensor):
-            if n == 1:
-                return field_data[positions[0] : positions[0] + 1]
-            step = positions[1] - positions[0]
-            for i in range(2, n):
-                if positions[i] - positions[i - 1] != step:
-                    step = 0
-                    break
-            if step > 0:
-                return field_data[positions[0] : positions[-1] + 1 : step]
-            # Pack irregular rows into one tensor to avoid fragmenting the payload.
-            return torch.index_select(field_data, 0, torch.tensor(positions, device=field_data.device))
-
-        if isinstance(field_data, NonTensorStack):
-            items = field_data.tolist()
-            return NonTensorStack(*(items[i] for i in positions))
-        if isinstance(field_data, list):
-            return [field_data[positions[0]]] if n == 1 else list(itemgetter(*positions)(field_data))
-        return field_data[positions]
+        shard: dict[str, Any] = {}
+        rows = _regular_rows(positions)
+        indices = None
+        for name, value in fields.items():
+            if isinstance(value, JaggedColumn):
+                shard[name] = value.select(positions)
+            elif isinstance(value, torch.Tensor):
+                if rows is not None:
+                    shard[name] = value[rows.start : rows.stop : rows.step]
+                    continue
+                if indices is None:
+                    indices = torch.tensor(positions, device="cpu")
+                if (
+                    matrices is not None
+                    and serial_utils.is_plain_cpu_tensor(value)
+                    and value.is_contiguous()
+                    and value.numel()
+                ):
+                    if name not in matrices:
+                        matrices[name] = IndexedRows.byte_matrix(value)
+                    shard[name] = IndexedRows(value, indices, matrices[name])
+                else:
+                    shard[name] = torch.index_select(value, 0, indices.to(value.device))
+            elif isinstance(value, NonTensorStack):
+                items = value.tolist()
+                shard[name] = NonTensorStack(*(items[i] for i in positions))
+            elif isinstance(value, list):
+                shard[name] = [value[positions[0]]] if len(positions) == 1 else list(itemgetter(*positions)(value))
+            else:
+                shard[name] = value[positions]
+        return shard
 
     def _iter_write_shards(
         self, fields: dict[str, Any], routing: dict[str, RoutingGroup]
     ) -> Iterator[tuple[str, RoutingGroup, dict[str, Any]]]:
         """Select each unit's rows in the same order as its global indexes."""
+        matrices: dict[str, torch.Tensor] | None = {} if self.payload_transfer.supports_indexed_put else None
         for su_id, group in routing.items():
-            shard = {name: self._select_by_positions(value, group.batch_positions) for name, value in fields.items()}
+            shard = self._select_by_positions(fields, group.batch_positions, matrices=matrices)
             yield su_id, group, shard
 
     async def put_data(

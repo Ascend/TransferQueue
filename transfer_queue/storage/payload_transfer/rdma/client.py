@@ -169,13 +169,22 @@ async def _run_copy_on_lease(
         raise
 
 
-def _pack_inline_sync(plan: PayloadPlan) -> bytes:
-    """Pack a small payload into contiguous ``bytes`` for 1-RTT inline TCP PUT."""
-    buf = bytearray(plan.total_bytes)
-    if plan.total_bytes > 0:
+def _prepare_put(
+    params: dict[str, Any], send: dict[str, Any], inline_threshold: int
+) -> tuple[bytes, PayloadPlan, bytes | None]:
+    """Build the plan and gather small payloads in the same copy worker."""
+    params_bytes = encode_bytes(params)
+    plan = prepare_payload_plan(send)
+    if plan.total_bytes > inline_threshold:
+        return params_bytes, plan, None
+    try:
+        buf = bytearray(plan.total_bytes)
         with memoryview(buf) as mv:
             plan.write_slice(mv, 0, plan.total_bytes)
-    return bytes(buf)
+        return params_bytes, plan, bytes(buf)
+    except BaseException:
+        plan.close()
+        raise
 
 
 @dataclass
@@ -626,11 +635,11 @@ class RdmaClient:
         op_name: str,
         params_bytes: bytes,
         plan: PayloadPlan,
-        wire_bytes: int,
+        inline: bytes,
         deadline: float,
     ) -> PayloadReply:
         """Send a small PUT/UPDATE inline in 1 RTT without acquiring a staging slot."""
-        inline = _pack_inline_sync(plan)
+        wire_bytes = len(inline) + len(params_bytes)
         conn = await self._get_connection(state, peer_key, deadline)
         sent = False
 
@@ -683,19 +692,16 @@ class RdmaClient:
         self._require_pool()
         loop = asyncio.get_running_loop()
         op_name = header.operation.value
-        params_bytes, built_plan = await loop.run_in_executor(
-            self._copy_executor,
-            lambda: (encode_bytes(header.params), prepare_payload_plan(send)),
+        params_bytes, built_plan, inline = await loop.run_in_executor(
+            self._copy_executor, _prepare_put, header.params, send, self._cfg.inline_threshold_bytes
         )
         plan: PayloadPlan | None = built_plan
-        wire_bytes = built_plan.total_bytes + len(params_bytes)
 
         try:
-            if built_plan.total_bytes <= self._cfg.inline_threshold_bytes:
-                return await self._do_inline_put(
-                    state, peer_key, op_name, params_bytes, built_plan, wire_bytes, deadline
-                )
+            if inline is not None:
+                return await self._do_inline_put(state, peer_key, op_name, params_bytes, built_plan, inline, deadline)
 
+            wire_bytes = built_plan.total_bytes + len(params_bytes)
             lease: BufferLease | None = await self._acquire_slot(deadline)
             put_conn: ClientSignalingConnection | None = None
             active_lease_id: int | None = None

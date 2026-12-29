@@ -49,6 +49,7 @@ class RdmaPayloadTransfer(PayloadTransfer):
     """Shared base adapter for client-driven one-sided RDMA ``PayloadTransfer`` backends."""
 
     supports_direct_get: bool = True
+    supports_indexed_put: bool = True
     _backend_name: str = ""
     _diag_tag: str = "rdma_sig"
 
