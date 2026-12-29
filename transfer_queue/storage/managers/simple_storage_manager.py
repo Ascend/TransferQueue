@@ -17,10 +17,10 @@ import asyncio
 import os
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Coroutine, Iterator, Mapping, Sequence
 from operator import itemgetter
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, TypeVar
 
 import cloudpickle
 import msgspec
@@ -75,6 +75,18 @@ TQ_SIMPLE_STORAGE_DUMP_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_DUMP_TIME
 
 
 _SHAREABLE_PARSER_ARG_TYPES = (type(None), bool, int, float, str)
+_T = TypeVar("_T")
+
+
+async def _gather_writes(writes: Sequence[Coroutine[Any, Any, _T]]) -> list[_T]:
+    """Wait for every shard to finish reading the caller's buffers before reporting failure."""
+    tasks = [asyncio.create_task(write) for write in writes]
+    try:
+        return await asyncio.gather(*tasks)
+    except Exception:
+        # A queued shard or its next window may still read the original tensor.
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _encode_callback(fn: Callable) -> bytes:
@@ -571,7 +583,7 @@ class AsyncSimpleStorageManager(StorageManager):
             )
 
         try:
-            await asyncio.gather(*tasks)
+            await _gather_writes(tasks)
         except Exception as e:
             # The offending unit is named in the error itself; the full routing list can run to
             # hundreds of ids, which buries it.
@@ -629,7 +641,7 @@ class AsyncSimpleStorageManager(StorageManager):
             )
 
         try:
-            described = await asyncio.gather(*tasks)
+            described = await _gather_writes(tasks)
         except Exception as e:
             logger.error(
                 f"[{self.storage_manager_id}]: update_data failed. "

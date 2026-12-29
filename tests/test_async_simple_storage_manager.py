@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from threading import Lock
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -339,6 +340,52 @@ def test_irregular_shards_share_byte_views_only_within_a_write(mock_async_storag
         assert a.matrix.data_ptr() == data.data_ptr()
         assert a.indices.tolist() == [0, 1, 3]
         assert b.indices.tolist() == [2, 4, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("op", ["PUT", "UPDATE"])
+@pytest.mark.parametrize("copied", [0, 10], ids=["queued", "between-windows"])
+async def test_failed_write_waits_for_borrowed_rows(mock_async_storage_manager, op, copied):
+    """A caller may reuse the input immediately after a failed write, even if a row spans windows."""
+    manager = mock_async_storage_manager
+    manager.payload_transfer.supports_indexed_put = True
+    manager.notify_data_update = AsyncMock()
+    meta = BatchMeta([0, 2, 1, 4, 3, 5], ["train"] * 6)
+    source = torch.arange(24, dtype=torch.uint8).view(6, 4)
+    data = TensorDict({"x": source}, batch_size=6)
+    expected = source[[2, 4, 5]].numpy().tobytes()
+    received = bytearray(len(expected))
+    paused, resume = asyncio.Event(), asyncio.Event()
+    reader = None
+
+    async def exchange(target, operation, params, *, data, **kwargs):
+        nonlocal reader
+        if target == "storage_0":
+            await paused.wait()
+            # Release the other shard only after this request has failed.
+            asyncio.current_task().add_done_callback(lambda _: resume.set())
+            raise RuntimeError("shard rejected")
+
+        reader = asyncio.current_task()
+        with closing(prepare_payload_plan(data)) as plan, memoryview(received) as dst:
+            if copied:
+                plan.write_slice(dst, 0, copied)
+            paused.set()
+            await resume.wait()
+            plan.write_slice(dst[copied:], copied, len(dst) - copied)
+        return PayloadReply(meta={"stored_shapes": _encode_stored_shapes({})})
+
+    manager._request_payload = exchange
+    with pytest.raises(RuntimeError, match="shard rejected"):
+        if op == "PUT":
+            await manager.put_data(data, meta)
+        else:
+            await manager.update_data(meta, data, torch.add, {"x": {"held": [True] * 6}})
+
+    source.fill_(255)
+    await reader
+    assert received == expected
+    manager.notify_data_update.assert_not_called()
 
 
 @pytest.mark.asyncio
