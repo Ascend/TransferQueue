@@ -67,11 +67,8 @@ from transfer_queue.storage.payload_transfer import (
 )
 from transfer_queue.storage.payload_transfer.zmq import KEY_NOT_FOUND_MARKER as KEY_NOT_FOUND_MARKER
 from transfer_queue.utils import compact_pickle
-from transfer_queue.utils.affinity_utils import (
-    LocalAffinityPlan,
-    apply_numa_affinity,
-)
-from transfer_queue.utils.common import TQ_NUM_THREADS, get_env_bool, set_pytorch_auto_parallel_threads
+from transfer_queue.utils.affinity_utils import LocalAffinityPlan, apply_numa_affinity
+from transfer_queue.utils.common import configure_storage_worker_threads, get_env_bool
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.perf_utils import IntervalPerfMonitor
@@ -1049,8 +1046,7 @@ class SimpleStorageUnit:
         if not apply_numa_affinity(plan):
             if not plan.nic_devices:
                 return None
-            # Keep assigned RDMA NIC + NUMA hint for mbind even if sched_setaffinity is unavailable,
-            # while leaving cpu_set empty so _worker_routine does not clamp PyTorch threads.
+            # Keep the RDMA NIC and NUMA hint, but discard the CPU mask that failed to apply.
             plan = LocalAffinityPlan(numa_node=plan.numa_node, cpu_set=frozenset(), nic_devices=plan.nic_devices)
         logger.info(
             f"[{self.storage_unit_id}]: applied affinity plan "
@@ -1112,15 +1108,7 @@ class SimpleStorageUnit:
         """Worker thread for processing requests."""
         logger.info(f"[{self.storage_unit_id}]: worker thread started...")
         try:
-            affinity_plan = getattr(self, "_affinity_plan", None)
-            target_threads = (
-                min(TQ_NUM_THREADS, len(affinity_plan.cpu_set))
-                if affinity_plan is not None and affinity_plan.cpu_set
-                else TQ_NUM_THREADS
-            )
-            set_pytorch_auto_parallel_threads(
-                target_num_threads=target_threads, info=f"[{self.storage_unit_id}] worker"
-            )
+            configure_storage_worker_threads(getattr(self, "_affinity_plan", None), f"[{self.storage_unit_id}] worker")
             self._worker_loop(self._perf_monitor)
         except BaseException:
             logger.critical(

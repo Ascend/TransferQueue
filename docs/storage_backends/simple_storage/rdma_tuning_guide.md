@@ -15,7 +15,7 @@ These parameters apply across SimpleStorage RDMA `PayloadTransfer` backends (`mo
 | `num_data_storage_units` | `backend.SimpleStorage` | `2` | Total StorageUnits across the cluster (typically start with `2–4` per node to cover NUMA sockets and aggregate cluster bandwidth). Too few under-utilizes multi-node/NUMA bandwidth; too many (e.g. 8/node on 64 nodes = 512 SUs) over-shards batches into tiny per-SU payloads and increases RPC/QP fan-out and pinned window memory. |
 | `affinity.enabled` | `backend.SimpleStorage` | `auto` | Linux StorageUnit NUMA CPU & RDMA NIC affinity. `auto` enables affinity for RDMA backends only (disabled for ZMQ); `true` forces affinity; `false` disables it. Multi-NIC scaling adapts to SUs per host: 1 SU/host uses all active high-speed NICs; `2–4` SUs/host split each NUMA socket's local NICs disjointly. |
 | `TQ_RDMA_DEVICES` | Environment | *(unset)* | Infrastructure-level fallback RDMA HCA whitelist (like `NCCL_IB_HCA`, strips `:port` suffixes such as `mlx5_0:1`), used only when backend YAML `devices` is `null`. Useful for K8s/Ray/Slurm job specs to restrict HCAs per cluster without editing experiment YAMLs. When both are unset, active high-speed HCAs are auto-discovered (`>= 100 Gb/s` fabric filters out `< 50%` slow management NICs). |
-| `TQ_NUM_THREADS` | Environment | `8` | PyTorch intra-op OpenMP thread cap used on StorageUnit workers (and upper bound for client copy workers). |
+| `TQ_NUM_THREADS` | Environment | `4` on StorageUnits, `8` on clients | PyTorch intra-op thread limit. Each StorageUnit worker also respects its CPU affinity. RDMA client copy workers use at most two threads each. |
 | `TQ_SIMPLE_STORAGE_SEND_RECV_TIMEOUT` | Environment | `200` (s) | Default per-attempt payload RPC timeout. |
 | `TQ_SIMPLE_STORAGE_MAX_ATTEMPTS` | Environment | `3` | Maximum retry attempts on transient transport errors in `AsyncSimpleStorageManager`. |
 | `_TORCH_COPY_MIN_BYTES` | `payload_transfer/codec.py` | `2 MiB` | Threshold for switching from `np.copyto` to `torch.copy_` on writable contiguous and strided copies. Multi-view scatter uses a separate [copy strategy](payload_codec.md#copy-strategy-and-constants). |
@@ -127,7 +127,8 @@ Measured by alternating `64 MiB` and `32 MiB` SU staging buffers inside the same
 ### 2.2 Client Copy Threads (`_CLIENT_COPY_TORCH_THREADS`) & Copy Threshold (`_TORCH_COPY_MIN_BYTES`)
 
 **Takeaways**:
-- **Keep `_CLIENT_COPY_TORCH_THREADS = 2` on Client and `TQ_NUM_THREADS = 8` on SU**: Capping each of the 8 client copy workers to `2` PyTorch OpenMP threads cuts per-host OpenMP threads **4×** (`512 → 128` across 8 ranks) while matching or beating `8 × 8` on end-to-end GET. Dropping to `1` thread starves client GET transport (`+38%–43%` slower GET transport).
+- **Keep `_CLIENT_COPY_TORCH_THREADS = 2` on the client.** The sweep below used `TQ_NUM_THREADS=8` on the SUs. Capping each of the 8 client copy workers to `2` PyTorch OpenMP threads cuts per-host OpenMP threads **4×** (`512 → 128` across 8 ranks) while matching or beating `8 × 8` on end-to-end GET. Dropping to `1` thread starves client GET transport (`+38%–43%` slower GET transport).
+- **Start with four PyTorch threads per SU worker.** Smaller thread teams reduce synchronization overhead during repeated per-row merges. For large contiguous copies on dedicated cores, compare with `TQ_NUM_THREADS=8` on the SUs.
 - **Keep shared `_TORCH_COPY_MIN_BYTES = 2 MiB`**: Both SU PUT unpacking and Client GET unpacking rely on multi-threaded `torch.copy_` for multi-MB chunks.
 
 Copy-path instrumentation on regular-tensor `Simple` workloads explains why Client and SU behave asymmetrically:
