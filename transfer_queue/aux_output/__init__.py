@@ -18,16 +18,18 @@ from .client_ops import (
     expand_clear_fields,
     get_with_aux,
     map_exists_fields,
-    normalize_aux_store_config,
     normalize_kv_meta,
     put_with_aux,
     strip_virtual_fields,
     validate_aux_put,
+    validate_aux_store_config,
 )
-from .ref import AUX_SLOT, AUX_TEACHER_SLOT, AuxRef
+from .ref import AUX_HIDDEN_SLOT, AUX_SLOT, AUX_TEACHER_HIDDEN_SLOT, AUX_TEACHER_SLOT, AuxRef
 
 __all__ = [
+    "AUX_HIDDEN_SLOT",
     "AUX_SLOT",
+    "AUX_TEACHER_HIDDEN_SLOT",
     "AUX_TEACHER_SLOT",
     "AuxClientState",
     "AuxRef",
@@ -35,10 +37,10 @@ __all__ = [
     "get_with_aux",
     "load_aux_checkpoint",
     "map_exists_fields",
-    "normalize_aux_store_config",
     "normalize_kv_meta",
     "put_with_aux",
     "save_aux_checkpoint",
     "strip_virtual_fields",
     "validate_aux_put",
+    "validate_aux_store_config",
 ]

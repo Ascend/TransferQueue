@@ -91,7 +91,7 @@ def _initialize_client(conf: DictConfig) -> TransferQueueClient:
         _TQ_CLIENT = TransferQueueClient(
             client_id=f"TransferQueueClient_{os.getpid()}",
             controller_info=conf.controller.zmq_info,
-            aux_object_store=conf.get("aux_object_store"),
+            aux_object_store=conf.aux_object_store,
         )
         backend_name = conf.backend.storage_backend
         _TQ_CLIENT.initialize_storage_manager(manager_type=backend_name, config=conf.backend[backend_name])
@@ -175,7 +175,8 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     controller_cls: Any
     if controller_backend not in ("python", "rust"):
         raise ValueError(f"Unknown controller.backend {controller_backend!r}; expected 'python' or 'rust'")
-    aux_output.normalize_aux_store_config(final_conf.get("aux_object_store"))
+    if final_conf.aux_object_store is not None:
+        aux_output.validate_aux_store_config(final_conf.aux_object_store)
 
     sampler = resolve_sampler(final_conf.controller.sampler)
 
@@ -1619,6 +1620,11 @@ def load_checkpoint(
     )
     if not validate_checkpoint(checkpoint_dir, controller_backend, storage_units=storage_units):
         raise RuntimeError(f"Invalid controller checkpoint: {controller_path}")
+    if meta.get("aux_saved") and client._aux is None:
+        raise RuntimeError(
+            f"Checkpoint {checkpoint_dir} contains external auxiliary references, "
+            "but aux_object_store is not configured."
+        )
     if meta["storage_saved"]:
         client.load_storage_checkpoint(str(checkpoint_dir))
 

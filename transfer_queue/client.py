@@ -17,13 +17,13 @@ import asyncio
 import os
 import threading
 import weakref
-from collections.abc import Mapping
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Callable
 
 import torch
 import zmq
 import zmq.asyncio
+from omegaconf import DictConfig
 from tensordict import TensorDict
 
 from transfer_queue import aux_output
@@ -98,15 +98,13 @@ class AsyncTransferQueueClient:
     cancellation, so a timeout may take longer than its requested duration.
     """
 
-    _aux: aux_output.AuxClientState | None = None
-
     def __init__(
         self,
         client_id: str,
         controller_info: ZMQServerInfo,
         zmq_io_threads: int | None = None,
         zmq_max_sockets: int | None = None,
-        aux_object_store: Mapping[str, Any] | None = None,
+        aux_object_store: DictConfig | None = None,
     ):
         """Create a client with its own ZMQ context and controller socket pool.
 
@@ -127,7 +125,7 @@ class AsyncTransferQueueClient:
             raise TypeError(f"controller_info must be ZMQServerInfo, got {type(controller_info)}")
         self.client_id = client_id
         self._controller: ZMQServerInfo = controller_info
-        self._aux = aux_output.AuxClientState.from_config(aux_object_store, client_id)
+        self._aux = None if aux_object_store is None else aux_output.AuxClientState(aux_object_store, client_id)
         # Check everything that does not need the context first: the finalizer is not armed
         # until __init__ returns, so raising after allocation leaks it and its I/O threads.
         io_threads = TQ_CLIENT_ZMQ_IO_THREADS if zmq_io_threads is None else zmq_io_threads
@@ -421,7 +419,9 @@ class AsyncTransferQueueClient:
         """
 
         self._require_storage_manager()
-        has_aux = self._aux is not None and aux_output.validate_aux_put(data)
+        has_aux = aux_output.validate_aux_put(data)
+        if has_aux and self._aux is None:
+            raise RuntimeError(f"[{self.client_id}]: aux_object_store is not configured.")
 
         for field_name, field_data in data.items():
             if isinstance(field_data, torch.Tensor) and field_data.ndim == 1:
@@ -538,14 +538,15 @@ class AsyncTransferQueueClient:
             if len(parser_args) != metadata.size:
                 raise ValueError(f"parser_args has {len(parser_args)} entries for {metadata.size} samples")
 
-        async def get_regular(meta: BatchMeta) -> TensorDict:
-            if data_parser is None:
-                return await self.storage_manager.get_data(meta)
-            return await self.storage_manager.get_data(meta, data_parser=data_parser, parser_args=parser_args)
-
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_get_data"
         ):
+            # Passed only when set, so custom managers with get_data(self, metadata) keep working.
+            get_regular = (
+                self.storage_manager.get_data
+                if data_parser is None
+                else partial(self.storage_manager.get_data, data_parser=data_parser, parser_args=parser_args)
+            )
             if self._aux is not None:
                 results = await aux_output.get_with_aux(self._aux, metadata, get_regular)
             else:
@@ -635,7 +636,7 @@ class AsyncTransferQueueClient:
     async def _clear_marked_data(self, batches: list[BatchMeta]) -> None:
         """Delete payloads using the controller's complete deletion metadata."""
         for metadata in batches:
-            if self._aux is not None:
+            if self._aux is not None and not isinstance(self.storage_manager, AsyncSimpleStorageManager):
                 metadata = aux_output.strip_virtual_fields(metadata)
             # Only the controller can confirm that a row has no stored fields.
             # SimpleStorage must still remove its rows, even when they have no fields.
@@ -1294,7 +1295,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
         controller_info: ZMQServerInfo,
         zmq_io_threads: int | None = None,
         zmq_max_sockets: int | None = None,
-        aux_object_store: Mapping[str, Any] | None = None,
+        aux_object_store: DictConfig | None = None,
     ):
         """Create a client and start its background event loop.
 
@@ -1547,13 +1548,9 @@ class TransferQueueClient(AsyncTransferQueueClient):
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
-        *,
-        resolve_aux: bool = True,
     ) -> BatchMeta:
         """Blocking counterpart of ``AsyncTransferQueueClient.async_kv_retrieve_meta``."""
-        return self._run_coroutine(
-            self.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create, resolve_aux=resolve_aux)
-        )
+        return self._run_coroutine(self.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create))
 
     def kv_prepare_update(
         self, keys: list[str], partition_id: str, fields: list[str]
