@@ -45,7 +45,6 @@ from transfer_queue.storage.payload_transfer import (
     RequestHeader,
     TransferError,
     TransferTimeout,
-    WriteShard,
 )
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import prepare_payload_plan
@@ -514,7 +513,7 @@ async def test_update_disconnect_after_commit_is_not_retryable(size):
             return await send(conn, msg, deadline=deadline)
 
         with patch.object(server, "_try_send", drop_final), pytest.raises(TransferError) as exc:
-            await cli.request(peer, RequestHeader(Operation.UPDATE), send=WriteShard.full({"x": torch.ones(size)}))
+            await cli.request(peer, RequestHeader(Operation.UPDATE), send={"x": torch.ones(size)})
         assert not exc.value.transient
         reply = await cli.request(peer, RequestHeader(Operation.GET))
         assert reply.payload is not None
@@ -653,12 +652,10 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             monkeypatch.setattr(ok_agent, "initialize_xfer", _fail_first_init)
             for _ in range(2):
                 with pytest.raises(TransferError):
-                    await cli_ok.request(
-                        peer, RequestHeader(Operation.PUT, {"key": "k"}), send=WriteShard.full({"t": t})
-                    )
+                    await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send={"t": t})
                 assert cli_ok.fatal_error is None
                 assert ok_pool.isolated_slots == 0 and srv._server.isolated_buffer_count == 0
-            await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send=WriteShard.full({"t": t}))
+            await cli_ok.request(peer, RequestHeader(Operation.PUT, {"key": "k"}), send={"t": t})
             rep = await cli_ok.request(peer, RequestHeader(Operation.GET, {"key": "k"}))
             assert rep.payload is not None
             torch.testing.assert_close(rep.payload["t"], t)
@@ -669,16 +666,12 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             assert isinstance(stuck_agent, _StubNixlAgent) and stuck_pool is not None
             stuck_agent.xfer_mode = "stuck_proc"
             with pytest.raises(TransferError) as exc_stuck:
-                await cli_stuck.request(
-                    peer, RequestHeader(Operation.PUT, {"key": "stuck"}), send=WriteShard.full({"t": t})
-                )
+                await cli_stuck.request(peer, RequestHeader(Operation.PUT, {"key": "stuck"}), send={"t": t})
             assert exc_stuck.value.transient is False and cli_stuck.fatal_error is not None
             assert stuck_pool.isolated_slots == 1
             assert stuck_agent.released_handles == [] and stuck_agent.deregister_calls == []
             with pytest.raises(TransferError) as exc_again:
-                await cli_stuck.request(
-                    peer, RequestHeader(Operation.PUT, {"key": "stuck2"}), send=WriteShard.full({"t": t})
-                )
+                await cli_stuck.request(peer, RequestHeader(Operation.PUT, {"key": "stuck2"}), send={"t": t})
             assert exc_again.value.transient is False
 
             # 4. Native ERR state -> releases settled handle, isolates slot, enters sticky fatal.
@@ -687,9 +680,7 @@ async def test_client_dma_safety_pre_dma_recovery_and_inflight_fatal_isolation(m
             assert isinstance(err_agent, _StubNixlAgent) and err_pool is not None
             err_agent.xfer_mode = "err"
             with pytest.raises(TransferError) as exc_err:
-                await cli_err.request(
-                    peer, RequestHeader(Operation.PUT, {"key": "err"}), send=WriteShard.full({"t": t})
-                )
+                await cli_err.request(peer, RequestHeader(Operation.PUT, {"key": "err"}), send={"t": t})
             assert exc_err.value.transient is False and cli_err.fatal_error is not None
             assert err_pool.isolated_slots == 1 and len(err_agent.released_handles) == 1
         finally:
@@ -792,9 +783,9 @@ async def test_real_nixl_ucx_streaming_direct_get_and_invalid_backend():
         cli.start_client()
 
         rows = [torch.arange(i * 1024, (i + 1) * 1024, dtype=torch.float32) for i in range(96)]
-        await cli.request(peer, RequestHeader(Operation.PUT, {"key": "rows"}), send=WriteShard.full({"x": rows}))
+        await cli.request(peer, RequestHeader(Operation.PUT, {"key": "rows"}), send={"x": rows})
         ones = [torch.ones(1024, dtype=torch.float32) for _ in range(96)]
-        await cli.request(peer, RequestHeader(Operation.UPDATE, {"key": "rows"}), send=WriteShard.full({"x": ones}))
+        await cli.request(peer, RequestHeader(Operation.UPDATE, {"key": "rows"}), send={"x": ones})
 
         col = OutputColumn((96, 1024), torch.float32)
         col.values.zero_()
@@ -840,7 +831,7 @@ async def test_real_nixl_ucx_window_replacement_metadata_refresh():
             assert srv._server is not None
 
             t1 = torch.arange(64 * 1024, dtype=torch.float32)  # 256 KiB
-            await cli.request(peer, RequestHeader(Operation.PUT, {"key": "k1"}), send=WriteShard.full({"t": t1}))
+            await cli.request(peer, RequestHeader(Operation.PUT, {"key": "k1"}), send={"t": t1})
             old_addr = srv._server.window_address
 
             await _drop_exposed_put_window(peer, t1, confirm_grace_s=0.15)

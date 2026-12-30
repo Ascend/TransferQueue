@@ -16,13 +16,14 @@
 """Select one shard of a PUT or UPDATE without materializing rows the codec can gather."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from operator import itemgetter
 from typing import Any
 
 import torch
 from tensordict import NonTensorStack
 
+from transfer_queue.utils.serial_utils import is_plain_cpu_tensor
 from transfer_queue.utils.tensor_utils import JaggedColumn
 
 
@@ -40,49 +41,48 @@ def regular_rows(rows: Sequence[int]) -> range | None:
 
 
 @dataclass(slots=True)
+class _IndexedRows:
+    """One dense shard. Indices are shared across fields and the byte matrix across shards."""
+
+    tensor: torch.Tensor
+    indices: torch.Tensor
+    matrix: torch.Tensor
+
+
 class WriteBatch:
-    """Source columns shared by the peers of one PUT or UPDATE."""
+    """Keep dense byte views local to one PUT or UPDATE across all its shards."""
 
-    fields: dict[str, Any]
-    matrices: dict[str, torch.Tensor] = field(default_factory=dict, init=False)
+    def __init__(self, fields: dict[str, Any]):
+        self._fields = fields
+        self._matrices: dict[str, torch.Tensor] = {}
 
-
-class WriteShard:
-    """Rows routed to one peer. Positions refer to the original batch, including on retry."""
-
-    def __init__(self, batch: WriteBatch, positions: list[int] | None):
-        self.batch = batch
-        self.positions = positions
-        self.rows = regular_rows(positions) if positions is not None else None
-        self.indices: torch.Tensor | None = None
-        self.fields: dict[str, Any] = batch.fields if positions is None else {}
-
-    @classmethod
-    def full(cls, fields: dict[str, Any]) -> "WriteShard":
-        """Send all fields as supplied by a direct transport caller."""
-        return cls(WriteBatch(fields), None)
-
-    def index_tensor(self) -> torch.Tensor:
-        """Share the same row index across columns."""
-        if self.indices is None:
-            self.indices = torch.tensor(self.positions, device="cpu")
-        return self.indices
-
-    def select(self, value: Any) -> Any:
-        """Select ordinary rows for the multipart encoder or the RDMA fallback."""
-        positions = self.positions
-        if positions is None:
-            return value
-        if isinstance(value, JaggedColumn):
-            return value.select(positions)
-        if isinstance(value, torch.Tensor):
-            rows = self.rows
-            if rows is not None:
-                return value[rows.start : rows.stop : rows.step]
-            return torch.index_select(value, 0, self.index_tensor().to(value.device))
-        if isinstance(value, NonTensorStack):
-            items = value.tolist()
-            return NonTensorStack(*(items[i] for i in positions))
-        if isinstance(value, list):
-            return [value[positions[0]]] if len(positions) == 1 else list(itemgetter(*positions)(value))
-        return value[positions]
+    def select(self, positions: list[int], *, indexed: bool = False) -> dict[str, Any]:
+        """Select the rows routed to one storage unit, in request order."""
+        shard: dict[str, Any] = {}
+        rows = regular_rows(positions)
+        matrices = self._matrices
+        indices = None
+        for name, value in self._fields.items():
+            if isinstance(value, JaggedColumn):
+                shard[name] = value.select(positions)
+            elif isinstance(value, torch.Tensor):
+                if rows is not None:
+                    shard[name] = value[rows.start : rows.stop : rows.step]
+                    continue
+                if indices is None:
+                    indices = torch.tensor(positions, device="cpu")
+                if indexed and is_plain_cpu_tensor(value) and value.is_contiguous() and value.numel():
+                    if name not in matrices:
+                        flat = value.detach().as_strided((value.numel(),), (1,))
+                        matrices[name] = flat.view(torch.uint8).view(len(value), -1)
+                    shard[name] = _IndexedRows(value, indices, matrices[name])
+                else:
+                    shard[name] = torch.index_select(value, 0, indices.to(value.device))
+            elif isinstance(value, NonTensorStack):
+                items = value.tolist()
+                shard[name] = NonTensorStack(*(items[i] for i in positions))
+            elif isinstance(value, list):
+                shard[name] = [value[positions[0]]] if len(positions) == 1 else list(itemgetter(*positions)(value))
+            else:
+                shard[name] = value[positions]
+        return shard

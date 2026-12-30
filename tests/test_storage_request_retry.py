@@ -36,7 +36,6 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
-    WriteShard,
     ZmqPayloadTransfer,
 )
 from transfer_queue.utils import common
@@ -109,7 +108,7 @@ async def test_payload_failure_maps_to_public_exception_types(operation, error, 
             "unit_a",
             operation,
             {"global_indexes": [0]},
-            data=None if operation == Operation.GET else WriteShard.full({"value": [1]}),
+            data=None if operation == Operation.GET else {"value": [1]},
             max_attempts=1,
         )
     assert type(caught.value) is expected
@@ -274,7 +273,7 @@ async def test_transient_put_and_get_failures_recover_without_diagnosis():
     assert transfer.request.await_count == 4
     first, retry = transfer.request.await_args_list[:2]
     assert first.kwargs["send"] is retry.kwargs["send"]
-    torch.testing.assert_close(first.kwargs["send"].fields["input_ids"], data["input_ids"])
+    torch.testing.assert_close(first.kwargs["send"]["input_ids"], data["input_ids"])
     diagnose.assert_not_awaited()
     torch.testing.assert_close(result["input_ids"].unbind()[0], torch.tensor([7, 8]))
 
@@ -359,9 +358,7 @@ async def test_successful_requests_skip_diagnostics_when_not_logged(caplog, wire
     transfer = MagicMock(request=AsyncMock(return_value=PayloadReply(wire_bytes=wire_bytes)))
     manager = _manager(transfer=transfer)
     with caplog.at_level(level, logger=common.logger.name), patch.object(manager, "_describe_storage_unit") as describe:
-        await manager._request_payload(
-            "unit_a", Operation.PUT, {"global_indexes": [0]}, data=WriteShard.full({"value": [1]})
-        )
+        await manager._request_payload("unit_a", Operation.PUT, {"global_indexes": [0]}, data={"value": [1]})
         await manager._request_payload("unit_a", Operation.GET, {"global_indexes": [0], "fields": ["value"]})
 
     describe.assert_not_called()

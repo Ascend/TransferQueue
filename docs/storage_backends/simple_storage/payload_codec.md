@@ -87,11 +87,11 @@ Contiguous tensors, scalars, NumPy arrays, strings, nested containers, and arbit
 
 ### 2. Dense row selection (`strided`)
 
-For PUT and UPDATE, the manager shares one `WriteBatch` across storage units. It passes each unit's batch positions to `prepare_shard` and reuses the resulting `WriteShard` on retries. Direct transport callers with preselected fields use `WriteShard.full(fields)`. The shard and its row indices stay on the sender.
+For PUT and UPDATE, the manager shares one `WriteBatch` across storage units. Each transport's `prepare_shard` returns a dictionary of fields for one unit. Each field carries its own row selection, so a retry reuses the same dictionary. Direct transport callers can pass preselected fields in `send`.
 
 - Equally spaced positions use a slice such as `field[su::N]`. The codec streams row-contiguous slices as 2-D byte views.
 - Irregular positions such as `[0, 1, 3]` use indexed gathers for nonempty, contiguous CPU tensors on MooncakeTE and NIXL. `WriteBatch` shares a byte view of each column across shards and one index tensor across fields in each shard. A single copy worker builds the plan and packs any inline payload before the signaling loop sends it. For each staging window, `torch.index_select(..., out=...)` gathers complete rows directly into the window. Unsupported layouts are selected before dispatch.
-- ZMQ selects the rows before dispatch and reuses them for retries. The multipart encoder and its pickle fallback receive only this shard's data.
+- ZMQ selects the rows before dispatch and passes the selected fields to the multipart encoder.
 
 Both directions use the same row boundaries. The codec copies up to two partial rows as byte slices and handles the complete rows in one operation. Only the selected shape and bytes go over the wire. The storage unit reconstructs a dense tensor in request order, so callbacks see the same rows as before.
 
@@ -99,7 +99,7 @@ Both directions use the same row boundaries. The codec copies up to two partial 
 
 `PUT` and `UPDATE` share the same row selection and encoding. Both sender representations below produce the same `tensor_lists` layout. The receiver gets the selected rows in request order, including empty rows.
 
-- **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. The RDMA codec reads shapes and byte ranges directly from the original column at the shard's positions. It merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each range holds a reference to the shared values buffer, a stream end and a byte offset. Closing a plan drops its references without affecting other storage units or retries. Only the selected bytes enter the staging pool.
+- **Jagged CPU tensors.** For a `torch.jagged` column with contiguous `values` and a variable first dimension per row, the manager prepares one `JaggedColumn` before routing. `JaggedColumn.select` gathers the unit's offsets and shapes once while sharing the original values buffer. It merges adjacent byte ranges and skips gaps using explicit `lengths` when present. Each range holds a reference to the shared values buffer, a stream end and a byte offset. Closing a plan drops its references without affecting other storage units or retries. Only the selected bytes enter the staging pool.
 - **Tensor lists.** Other nested layouts are unbound once per column. For these rows and the CPU tensor lists returned by `GET`, `serial_utils.merge_adjacent_cpu_tensors()` merges adjacent rows sharing the same storage. KV writes keep using ordinary row views.
 - **Receiver (`_bind_destination_rows` / `_build_tensor_list_slabs`)**:
   - **Direct-into-final-field fast path (`destinations` provided, e.g. multi-SU `GET`)**:

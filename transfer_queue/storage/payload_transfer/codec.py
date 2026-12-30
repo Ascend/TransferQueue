@@ -38,7 +38,7 @@ import numpy as np
 import torch
 
 from transfer_queue.storage.payload_transfer.base import DirectTensorDestination, PayloadReply
-from transfer_queue.storage.payload_transfer.write_batch import WriteBatch, WriteShard
+from transfer_queue.storage.payload_transfer.write_batch import _IndexedRows
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.tensor_utils import JaggedColumn
 
@@ -196,15 +196,14 @@ class StreamMeta(TypedDict, total=False):
 class PayloadPlan:
     """Zero-intermediate-copy streaming plan built on ``serial_utils.encode``."""
 
-    def __init__(self, indices: torch.Tensor | None = None) -> None:
-        self._indices = indices
+    def __init__(self) -> None:
         self.layout = StreamMeta(frames=[], strided=[], tensor_lists=[])
-        self._sources: list[memoryview | torch.Tensor] = []
+        self._sources: list[memoryview | torch.Tensor | _IndexedRows] = []
         self._offsets: list[int] = []
         self._ends: list[int] = []
         self.total_bytes = 0
 
-    def _add_source(self, source: memoryview | torch.Tensor, length: int, offset: int = 0) -> None:
+    def _add_source(self, source: memoryview | torch.Tensor | _IndexedRows, length: int, offset: int = 0) -> None:
         if length:
             self.total_bytes += length
             self._sources.append(source)
@@ -230,49 +229,32 @@ class PayloadPlan:
                     serial_utils.copy_bytes_into(buf, pos, source, start, end - pos)
                 else:
                     with buf[pos:end] as chunk:
-                        _gather_rows(source, start, chunk, self._indices)
+                        if isinstance(source, _IndexedRows):
+                            _gather_rows(source.matrix, start, chunk, source.indices)
+                        else:
+                            _gather_rows(source, start, chunk)
                 pos = end
 
     def close(self) -> None:
         """Drop the plan's references to all source buffers."""
-        self._indices = None
         self._sources.clear()
         self._offsets.clear()
         self._ends.clear()
         self.total_bytes = 0
 
 
-def prepare_rdma_shard(batch: WriteBatch, positions: list[int]) -> WriteShard:
-    """Prepare shared byte views before starting concurrent copy workers."""
-    shard = WriteShard(batch, positions)
-    for name, value in batch.fields.items():
-        if isinstance(value, JaggedColumn):
-            shard.fields[name] = value
-        elif shard.rows is None and serial_utils.is_plain_cpu_tensor(value) and value.is_contiguous() and value.numel():
-            if name not in batch.matrices:
-                flat = value.detach().as_strided((value.numel(),), (1,))
-                batch.matrices[name] = flat.view(torch.uint8).view(len(value), -1)
-            shard.index_tensor()
-            shard.fields[name] = value
-        else:
-            shard.fields[name] = shard.select(value)
-    return shard
-
-
-def prepare_payload_plan(fields: dict[str, Any], *, selection: WriteShard | None = None) -> PayloadPlan:
+def prepare_payload_plan(data: dict[str, Any]) -> PayloadPlan:
     """Build a ``PayloadPlan`` using ``serial_utils.encode`` plus zero-copy tensor fast paths."""
     serial_dict: dict[str, Any] = {}
-    strided_entries: list[tuple[str, torch.Tensor, torch.Tensor]] = []
+    strided_entries: list[tuple[str, torch.Tensor, torch.Tensor | _IndexedRows]] = []
     tensor_list_entries: list[tuple[str, torch.dtype, list[torch.Tensor] | JaggedColumn]] = []
 
-    indices = selection.indices if selection is not None else None
-    positions = selection.positions if selection is not None else None
-    matrices = selection.batch.matrices if selection is not None else {}
-
-    for name, value in fields.items():
+    for name, value in data.items():
+        if isinstance(value, _IndexedRows):
+            strided_entries.append((name, value.tensor, value))
+            continue
         if isinstance(value, torch.Tensor):
-            # All matrices in a shard use one row order. Already selected fallbacks go through serial_utils.
-            row_2d = matrices.get(name) if indices is not None else _try_row_contiguous_2d_u8(value)
+            row_2d = _try_row_contiguous_2d_u8(value)
             if row_2d is not None:
                 strided_entries.append((name, value, row_2d))
                 continue
@@ -287,7 +269,7 @@ def prepare_payload_plan(fields: dict[str, Any], *, selection: WriteShard | None
         serial_dict[name] = value
 
     raw_frames = serial_utils.encode(serial_dict) if serial_dict else []
-    plan = PayloadPlan(indices)
+    plan = PayloadPlan()
     try:
         for item in raw_frames:
             raw_mv = memoryview(item)
@@ -300,7 +282,7 @@ def prepare_payload_plan(fields: dict[str, Any], *, selection: WriteShard | None
             plan._add_source(mv, mv.nbytes)
 
         for name, tensor, rows_2d in strided_entries:
-            count = len(indices) if indices is not None else len(tensor)
+            count = len(rows_2d.indices) if isinstance(rows_2d, _IndexedRows) else len(tensor)
             shape = (count, *tensor.shape[1:])
             nb = math.prod(shape) * tensor.element_size()
             dtype_name = str(tensor.dtype).removeprefix("torch.")
@@ -310,8 +292,8 @@ def prepare_payload_plan(fields: dict[str, Any], *, selection: WriteShard | None
         for name, dtype, rows in tensor_list_entries:
             start = plan.total_bytes
             if isinstance(rows, JaggedColumn):
-                shapes = rows.shapes if positions is None else [rows.shapes[i] for i in positions]
-                for offset, nb in rows.byte_ranges(positions):
+                shapes = rows.shapes
+                for offset, nb in rows.byte_ranges():
                     plan._add_source(rows.values, nb, offset)
             else:
                 shapes = [tuple(r.shape) for r in rows]

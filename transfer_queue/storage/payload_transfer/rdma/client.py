@@ -64,7 +64,6 @@ from transfer_queue.storage.payload_transfer.rdma.signaling import (
     WindowReady,
     configure_tcp_socket,
 )
-from transfer_queue.storage.payload_transfer.write_batch import WriteShard
 from transfer_queue.utils.common import CPU_COUNT, TQ_NUM_THREADS, set_pytorch_auto_parallel_threads
 from transfer_queue.utils.logging_utils import get_logger
 from transfer_queue.utils.serial_utils import decode_bytes, encode_bytes
@@ -171,11 +170,11 @@ async def _run_copy_on_lease(
 
 
 def _prepare_put(
-    params: dict[str, Any], send: WriteShard, inline_threshold: int
+    params: dict[str, Any], send: dict[str, Any], inline_threshold: int
 ) -> tuple[bytes, PayloadPlan, bytes | None]:
     """Build the plan and gather small payloads in the same copy worker."""
     params_bytes = encode_bytes(params)
-    plan = prepare_payload_plan(send.fields, selection=send)
+    plan = prepare_payload_plan(send)
     if plan.total_bytes > inline_threshold:
         return params_bytes, plan, None
     try:
@@ -593,7 +592,7 @@ class RdmaClient:
         peer_key: tuple[str, int],
         header: RequestHeader,
         *,
-        send: WriteShard | None = None,
+        send: dict[str, Any] | None = None,
         destinations: Mapping[str, DirectTensorDestination] | None = None,
     ) -> PayloadReply:
         """Execute one ``PUT``, ``UPDATE``, or ``GET`` against ``peer_key``."""
@@ -687,7 +686,7 @@ class RdmaClient:
         state: _LoopClientState,
         peer_key: tuple[str, int],
         header: RequestHeader,
-        send: WriteShard,
+        send: dict[str, Any],
         deadline: float,
     ) -> PayloadReply:
         self._require_pool()

@@ -33,8 +33,9 @@ from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.base import prepare_write_fields
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
-from transfer_queue.storage.payload_transfer import Operation, PayloadReply, WriteBatch, WriteShard, ZmqPayloadTransfer
-from transfer_queue.storage.payload_transfer.codec import PayloadAssembler, prepare_payload_plan, prepare_rdma_shard
+from transfer_queue.storage.payload_transfer import Operation, PayloadReply, WriteBatch, ZmqPayloadTransfer
+from transfer_queue.storage.payload_transfer.codec import PayloadAssembler, prepare_payload_plan
+from transfer_queue.storage.payload_transfer.rdma import RdmaPayloadTransfer
 from transfer_queue.storage.simple_storage import SimpleStorageUnit, StorageUnitData, _encode_stored_shapes
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
@@ -334,13 +335,15 @@ def test_irregular_shards_share_byte_views_only_within_a_write():
         source = torch.arange(start, start + 6)
         fields = {"x": source, "y": source.float()}
         batch = WriteBatch(fields)
-        a, b = prepare_rdma_shard(batch, [0, 1, 3]), prepare_rdma_shard(batch, [2, 4, 5])
-        assert isinstance(a, WriteShard) and isinstance(b, WriteShard)
+        a = RdmaPayloadTransfer.prepare_shard(batch, [0, 1, 3])
+        b = RdmaPayloadTransfer.prepare_shard(batch, [2, 4, 5])
         for name, tensor in fields.items():
-            assert a.batch.matrices[name] is b.batch.matrices[name]
-            assert a.batch.matrices[name].data_ptr() == tensor.data_ptr()
-        assert a.indices.tolist() == [0, 1, 3]
-        assert b.indices.tolist() == [2, 4, 5]
+            assert a[name].matrix is b[name].matrix
+            assert a[name].matrix.data_ptr() == tensor.data_ptr()
+        assert a["x"].indices is a["y"].indices
+        assert b["x"].indices is b["y"].indices
+        assert a["x"].indices.tolist() == [0, 1, 3]
+        assert b["x"].indices.tolist() == [2, 4, 5]
 
 
 @pytest.mark.asyncio
@@ -351,7 +354,7 @@ async def test_failed_write_waits_for_borrowed_rows(mock_async_storage_manager, 
     manager = mock_async_storage_manager
     manager.notify_data_update = AsyncMock()
     meta = BatchMeta([0, 2, 1, 4, 3, 5], ["train"] * 6)
-    manager.payload_transfer.prepare_shard = prepare_rdma_shard
+    manager.payload_transfer.prepare_shard = RdmaPayloadTransfer.prepare_shard
     source = torch.arange(24, dtype=torch.uint8).view(6, 4)
     data = TensorDict({"x": source}, batch_size=6)
     expected = source[[2, 4, 5]].numpy().tobytes()
@@ -368,7 +371,7 @@ async def test_failed_write_waits_for_borrowed_rows(mock_async_storage_manager, 
             raise RuntimeError("shard rejected")
 
         reader = asyncio.current_task()
-        with closing(prepare_payload_plan(data.fields, selection=data)) as plan, memoryview(received) as dst:
+        with closing(prepare_payload_plan(data)) as plan, memoryview(received) as dst:
             if copied:
                 plan.write_slice(dst, 0, copied)
             paused.set()
@@ -395,9 +398,8 @@ async def test_jagged_and_dense_writes_stream_only_selected_rows(mock_async_stor
     """One shard has an empty sequence. The other selects batch positions 0, 1 and 3."""
     manager = mock_async_storage_manager
     manager.notify_data_update = AsyncMock(return_value=True)
-    manager.payload_transfer.prepare_shard = (
-        prepare_rdma_shard if backend == "rdma" else ZmqPayloadTransfer.prepare_shard
-    )
+    if backend == "rdma":
+        manager.payload_transfer.prepare_shard = RdmaPayloadTransfer.prepare_shard
     values = torch.arange(42).reshape(14, 3)[2:]
     seq = torch.nested.nested_tensor_from_jagged(
         values, offsets=torch.tensor([1, 3, 8, 9, 12]), lengths=torch.tensor([2, 3, 0, 2])
@@ -413,14 +415,12 @@ async def test_jagged_and_dense_writes_stream_only_selected_rows(mock_async_stor
 
     async def exchange(target, operation, params, *, data, **kwargs):
         positions = [0, 1, 3] if target == "storage_0" else [2]
-        assert isinstance(data, WriteShard)
         if backend == "zmq":
-            assert data.indices is None  # Retries only need the already selected fields.
             request_type = ZMQRequestType.PUT_DATA if operation == Operation.PUT else ZMQRequestType.UPDATE_DATA
-            message = ZMQMessage.create(request_type=request_type, sender_id="writer", body={"data": data.fields})
+            message = ZMQMessage.create(request_type=request_type, sender_id="writer", body={"data": data})
             received = ZMQMessage.deserialize(message.serialize()).body["data"]
         else:
-            with closing(prepare_payload_plan(data.fields, selection=data)) as plan:
+            with closing(prepare_payload_plan(data)) as plan:
                 assembler = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
                 scratch = memoryview(bytearray(29))
                 for offset in range(0, plan.total_bytes, len(scratch)):
@@ -951,7 +951,7 @@ class TestWriteBatch:
     def test_regular_tensor_slice(self, positions):
         """Positive strides use a view even when the transport can gather indexed rows."""
         source = torch.arange(10).view(5, 2)
-        result = prepare_rdma_shard(WriteBatch({"x": source}), positions).fields["x"]
+        result = RdmaPayloadTransfer.prepare_shard(WriteBatch({"x": source}), positions)["x"]
         torch.testing.assert_close(result, source[positions])
         assert result.data_ptr() == source[positions[0]].data_ptr()
 
@@ -959,24 +959,24 @@ class TestWriteBatch:
     def test_irregular_tensor_fallback(self, positions):
         """Without indexed writes, irregular or reversed positions produce a dense shard."""
         source = torch.arange(8).view(4, 2)
-        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": source}), positions).fields["x"]
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": source}), positions)["x"]
         torch.testing.assert_close(result, source[positions])
         assert result.is_contiguous()
 
     def test_non_tensor_stack(self):
         nts = NonTensorStack("a", "b", "c")
-        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": nts}), [1, 2]).fields["x"]
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": nts}), [1, 2])["x"]
         assert isinstance(result, NonTensorStack)
         assert result.tolist() == ["b", "c"]
 
     def test_list(self):
         data = [{"x": 1}, {"x": 2}, {"x": 3}]
-        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": data}), [0, 2]).fields["x"]
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": data}), [0, 2])["x"]
         assert result == [{"x": 1}, {"x": 3}]
 
     def test_numpy_array(self):
         arr = np.array([10, 20, 30])
-        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": arr}), [0, 2]).fields["x"]
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": arr}), [0, 2])["x"]
         np.testing.assert_array_equal(result, np.array([10, 30]))
 
     def test_empty_positions_raises_error(self):

@@ -43,7 +43,6 @@ from transfer_queue.storage.payload_transfer import (
     RequestHeader,
     StorageRejected,
     TransferError,
-    WriteShard,
     ZmqPayloadTransfer,
 )
 from transfer_queue.storage.payload_transfer import zmq as zmq_transfer
@@ -237,7 +236,7 @@ async def test_payload_roundtrip_dense_nested_and_object_fields(monkeypatch):
             "ragged": [torch.tensor([10, 20]), torch.tensor([30, 40, 50])],
             "text": ["first", "second"],
         }
-        put_reply = await client.request(peer_info, put, send=WriteShard.full(payload))
+        put_reply = await client.request(peer_info, put, send=payload)
         assert put_reply.payload is None
         assert put_reply.wire_bytes > 0
 
@@ -249,7 +248,7 @@ async def test_payload_roundtrip_dense_nested_and_object_fields(monkeypatch):
                 "merge_plan": {"ragged": {"held": [True], "dtype": torch.int64, "is_non_tensor": False}},
             },
         )
-        update_reply = await client.request(peer_info, update, send=WriteShard.full({"ragged": [torch.tensor([60])]}))
+        update_reply = await client.request(peer_info, update, send={"ragged": [torch.tensor([60])]})
         assert update_reply.payload is None
         assert ssm._STORED_SHAPES_DECODER.decode(update_reply.meta["stored_shapes"]) == {"ragged": ("int64", [(4,)])}
 
@@ -271,7 +270,7 @@ async def test_payload_roundtrip_dense_nested_and_object_fields(monkeypatch):
         await client.request(
             peer_info,
             RequestHeader(Operation.PUT, {"global_indexes": [2]}),
-            send=WriteShard.full({"ragged": [torch.tensor([99])]}),
+            send={"ragged": [torch.tensor([99])]},
         )
         torch.testing.assert_close(held_view, torch.tensor([40, 50]))
         assert unit._arrivals_by_op["GET_DATA"] == 1
@@ -288,7 +287,7 @@ async def test_payload_parsers_and_missing_key_preserve_connection_health(monkey
         await client.request(
             peer_info,
             RequestHeader(Operation.PUT, {"global_indexes": [0, 1], "data_parser": scale_put}),
-            send=WriteShard.full({"tokens": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])]}),
+            send={"tokens": [torch.tensor([1, 2, 3]), torch.tensor([4, 5, 6])]},
         )
 
         def slice_get(fields, limits):
@@ -315,7 +314,7 @@ async def test_payload_parsers_and_missing_key_preserve_connection_health(monkey
             await client.request(
                 peer_info,
                 RequestHeader(Operation.PUT, {"global_indexes": [3], "data_parser": broken_parser}),
-                send=WriteShard.full({"tokens": [torch.tensor([1])]}),
+                send={"tokens": [torch.tensor([1])]},
             )
 
         unit.storage_data.clear([1])
@@ -432,7 +431,7 @@ async def test_queued_puts_do_not_serialize_before_socket_lease(monkeypatch):
                     client.request(
                         peer_info,
                         RequestHeader(Operation.PUT, {"global_indexes": [i]}),
-                        send=WriteShard.full({"x": strided_view}),
+                        send={"x": strided_view},
                     )
                 )
                 for i in range(4)
@@ -762,17 +761,15 @@ async def test_zmq_fault_classification_distinguishes_transient_and_deterministi
     header = RequestHeader(Operation.PUT, {"global_indexes": [0]})
     try:
         with pytest.raises(TransferError) as emfile_err:
-            await client.request(peer_info, header, send=WriteShard.full({"text": ["input"]}))
+            await client.request(peer_info, header, send={"text": ["input"]})
         assert emfile_err.value.transient is True
 
         for _ in range(4):
             with pytest.raises(TransferError) as det_err:
-                await client.request(peer_info, header, send=WriteShard.full({"text": ["input"]}))
+                await client.request(peer_info, header, send={"text": ["input"]})
             assert det_err.value.transient is False
 
-        reply = await asyncio.wait_for(
-            client.request(peer_info, header, send=WriteShard.full({"text": ["input"]})), timeout=2
-        )
+        reply = await asyncio.wait_for(client.request(peer_info, header, send={"text": ["input"]}), timeout=2)
         assert reply.payload is None
     finally:
         client.shutdown()
@@ -806,7 +803,7 @@ async def test_update_lost_reply_is_not_replayed_through_payload_adapter(monkeyp
         with pytest.raises(StorageUnitTimeout):
             await manager._update_to_single_storage_unit(
                 [0],
-                WriteShard.full({"value": [torch.tensor([2])]}),
+                {"value": [torch.tensor([2])]},
                 ssm._encode_callback(merge),
                 {"value": {"held": [True], "dtype": torch.int64, "is_non_tensor": False}},
                 peer.id,
@@ -853,20 +850,14 @@ async def test_shutdown_aborts_queued_puts_without_churning_healthy_socket(monke
     client = ZmqPayloadTransfer(owner_id="manager", pool=pool)
     try:
         first_put = asyncio.create_task(
-            client.request(
-                peer_info,
-                RequestHeader(Operation.PUT, {"global_indexes": [0]}),
-                send=WriteShard.full({"text": ["first"]}),
-            )
+            client.request(peer_info, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send={"text": ["first"]})
         )
         await asyncio.wait_for(first_sending.wait(), timeout=2)
 
         queued_puts = [
             asyncio.create_task(
                 client.request(
-                    peer_info,
-                    RequestHeader(Operation.PUT, {"global_indexes": [idx]}),
-                    send=WriteShard.full({"text": ["queued"]}),
+                    peer_info, RequestHeader(Operation.PUT, {"global_indexes": [idx]}), send={"text": ["queued"]}
                 )
             )
             for idx in range(1, 33)
@@ -940,9 +931,7 @@ async def test_request_validates_send_arguments_locally():
     pool = MagicMock()
     client = ZmqPayloadTransfer(owner_id="manager", pool=pool)
     with pytest.raises(ValueError, match="does not accept send"):
-        await client.request(
-            peer_info, RequestHeader(Operation.GET, {"fields": ["x"]}), send=WriteShard.full({"x": [1]})
-        )
+        await client.request(peer_info, RequestHeader(Operation.GET, {"fields": ["x"]}), send={"x": [1]})
     for write_op in (Operation.PUT, Operation.UPDATE):
         with pytest.raises(ValueError, match="requires send"):
             await client.request(peer_info, RequestHeader(write_op, {"global_indexes": [0]}))
@@ -960,9 +949,7 @@ async def test_large_multiframe_get_exceeding_1024_frames_round_trips(monkeypatc
     }
 
     async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
-        await client.request(
-            peer_info, RequestHeader(Operation.PUT, {"global_indexes": indexes}), send=WriteShard.full(payload)
-        )
+        await client.request(peer_info, RequestHeader(Operation.PUT, {"global_indexes": indexes}), send=payload)
         get = RequestHeader(Operation.GET, {"global_indexes": indexes, "fields": list(payload)})
         with patch.object(unit, "_send_multipart_reply", wraps=unit._send_multipart_reply) as send:
             reply = await client.request(peer_info, get)
@@ -979,7 +966,7 @@ async def test_packed_get_returns_writable_rows_independent_of_storage(monkeypat
     put = RequestHeader(Operation.PUT, {"global_indexes": list(range(6))})
     get = RequestHeader(Operation.GET, {"global_indexes": [1, 2, 3, 4], "fields": list(payload)})
     async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
-        await client.request(peer_info, put, send=WriteShard.full(payload))
+        await client.request(peer_info, put, send=payload)
         with patch.object(unit, "_send_multipart_reply", wraps=unit._send_multipart_reply) as send:
             first = await client.request(peer_info, get)
         assert len(send.call_args.args[-1]) == 3
@@ -1003,7 +990,7 @@ async def test_get_returns_caller_owned_writable_numpy_arrays(monkeypatch):
         await client.request(
             peer_info,
             RequestHeader(Operation.PUT, {"global_indexes": [0, 1]}),
-            send=WriteShard.full({"arr": items}),
+            send={"arr": items},
         )
         first = await client.request(
             peer_info,
@@ -1042,9 +1029,7 @@ async def test_zmq_put_preserves_independent_row_storages_for_checkpoint_and_cle
 
     async with _running_zmq_transfer(monkeypatch) as (client, peer_info, unit):
         await client.request(
-            peer_info,
-            RequestHeader(Operation.PUT, {"global_indexes": list(range(num_rows))}),
-            send=WriteShard.full({"ragged": column}),
+            peer_info, RequestHeader(Operation.PUT, {"global_indexes": list(range(num_rows))}), send={"ragged": column}
         )
         unit.storage_data.save_checkpoint(ckpt_path, unit.storage_unit_id)
         # If rows shared one packed storage, plain pickle would duplicate the 1 MiB buffer 64x (~64 MiB).

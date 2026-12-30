@@ -61,14 +61,12 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
     WriteBatch,
-    WriteShard,
 )
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
     PayloadPlan,
     prepare_payload_plan,
-    prepare_rdma_shard,
 )
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
 from transfer_queue.storage.payload_transfer.rdma import config as rdma_config
@@ -386,11 +384,11 @@ def test_codec_copy_error_releases_window(monkeypatch, gather):
     rows = torch.arange(4)
     positions = (0, 1, 3)
     shard = (
-        prepare_rdma_shard(WriteBatch({"x": rows}), list(positions))
+        MooncakeTEPayloadTransfer.prepare_shard(WriteBatch({"x": rows}), list(positions))
         if gather
-        else WriteShard.full({"x": list(rows[:3])})
+        else {"x": list(rows[:3])}
     )
-    with closing(prepare_payload_plan(shard.fields, selection=shard)) as plan:
+    with closing(prepare_payload_plan(shard)) as plan:
         if gather:
             copy = plan.write_slice
             monkeypatch.setattr(torch, "index_select", fail_copy)
@@ -463,7 +461,7 @@ async def test_inline_and_multichunk_put_update_get():
 
         with patch.object(PayloadPlan, "write_slice", check_worker):
             for op in (Operation.PUT, Operation.UPDATE):
-                rep = await cli.request(peer, RequestHeader(op, {"global_indexes": [0]}), send=WriteShard.full(small))
+                rep = await cli.request(peer, RequestHeader(op, {"global_indexes": [0]}), send=small)
                 assert rep.meta == {"op": op.value}
         got_small = await cli.request(
             peer, RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x", "label"]})
@@ -478,7 +476,7 @@ async def test_inline_and_multichunk_put_update_get():
             cli.request(
                 peer,
                 RequestHeader(Operation.PUT, {"tag": "cancel-me"}),
-                send=WriteShard.full({"x": torch.tensor([1, 2], dtype=torch.int64)}),
+                send={"x": torch.tensor([1, 2], dtype=torch.int64)},
             )
         )
         assert await asyncio.to_thread(started_cancel.wait, 2.0)
@@ -491,15 +489,13 @@ async def test_inline_and_multichunk_put_update_get():
         rep_next = await cli.request(
             peer,
             RequestHeader(Operation.PUT, {"tag": "after-cancel"}),
-            send=WriteShard.full({"x": torch.tensor([3, 4], dtype=torch.int64)}),
+            send={"x": torch.tensor([3, 4], dtype=torch.int64)},
         )
         assert rep_next.meta == {"tag": "after-cancel"}
 
         # 3. 192 KiB payload -> 3 SU windows x 4 client slices = 12 RDMA WRITEs targeting the same fixed SU window.
         tensor = torch.arange(48 * 1024, dtype=torch.float32)
-        rep_put = await cli.request(
-            peer, RequestHeader(Operation.PUT, {"global_indexes": [7]}), send=WriteShard.full({"x": tensor})
-        )
+        rep_put = await cli.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [7]}), send={"x": tensor})
         assert rep_put.meta == {"op": "PUT"}
         write_ops = [op for op in fabric.ops if op[0] == "write"]
         assert len(write_ops) >= 12
@@ -510,9 +506,7 @@ async def test_inline_and_multichunk_put_update_get():
         torch.testing.assert_close(got.payload["x"], tensor)
 
         updated = tensor + 1.0
-        rep_upd = await cli.request(
-            peer, RequestHeader(Operation.UPDATE, {"global_indexes": [7]}), send=WriteShard.full({"x": updated})
-        )
+        rep_upd = await cli.request(peer, RequestHeader(Operation.UPDATE, {"global_indexes": [7]}), send={"x": updated})
         assert rep_upd.meta == {"op": "UPDATE"}
         got_upd = await cli.request(peer, RequestHeader(Operation.GET, {"global_indexes": [7], "fields": ["x"]}))
         assert got_upd.payload is not None
@@ -964,7 +958,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
                 await cli_a.request(
                     peer,
                     RequestHeader(Operation.PUT, {"global_indexes": [11]}),
-                    send=WriteShard.full({"x": torch.full((1, 2048), 11.0, dtype=torch.float32)}),
+                    send={"x": torch.full((1, 2048), 11.0, dtype=torch.float32)},
                 )
             assert cli_a.fatal_error is not None
             assert cli_a.buffer_pool is not None and cli_a.buffer_pool.isolated is True
@@ -977,7 +971,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
                     await cli_a.request(
                         peer,
                         RequestHeader(Operation.PUT, {"global_indexes": [100 + seq]}),
-                        send=WriteShard.full({"x": payload_t}),
+                        send={"x": payload_t},
                     )
                 del payload_t
             gc.collect()
@@ -994,7 +988,7 @@ async def test_rdma_failure_isolates_client_and_su_window():
             await cli_b.request(
                 peer,
                 RequestHeader(Operation.PUT, {"global_indexes": [22]}),
-                send=WriteShard.full({"x": torch.full((1, 2048), 22.0, dtype=torch.float32)}),
+                send={"x": torch.full((1, 2048), 22.0, dtype=torch.float32)},
             )
             rep_b = await cli_b.request(peer, RequestHeader(Operation.GET, {"global_indexes": [22], "fields": ["x"]}))
             assert rep_b.payload is not None and torch.all(rep_b.payload["x"] == 22.0)

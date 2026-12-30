@@ -19,8 +19,9 @@ import msgspec
 import pytest
 import torch
 
-from transfer_queue.storage.payload_transfer import WriteBatch, WriteShard
-from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan, prepare_rdma_shard
+from transfer_queue.storage.payload_transfer import WriteBatch
+from transfer_queue.storage.payload_transfer.codec import StreamMeta, prepare_payload_plan
+from transfer_queue.storage.payload_transfer.rdma import RdmaPayloadTransfer
 from transfer_queue.storage.payload_transfer.rdma.signaling import (
     ErrorResp,
     FinalResp,
@@ -64,17 +65,17 @@ def test_signaling_wire_format(msg: SignalingMessage, wire: list) -> None:
 
 
 def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
-    """A closed plan must leave the source usable for retries or another shard."""
+    """A retry keeps the original row order even if the caller reuses the positions list."""
     values = torch.arange(18, dtype=torch.bfloat16).reshape(9, 2)
     seq = torch.nested.nested_tensor_from_jagged(values, torch.tensor([0, 3, 3, 5, 9]))
     column = JaggedColumn.from_nested(seq)
     assert column is not None
     positions = [3, 0, 1, 2, 0]
     ids = torch.arange(4).view(4, 1)
-    shard = prepare_rdma_shard(WriteBatch({"ids": ids, "tokens": column}), positions)
+    shard = RdmaPayloadTransfer.prepare_shard(WriteBatch({"ids": ids, "tokens": column}), positions)
 
     def encode(data, window):
-        plan = prepare_payload_plan(data.fields, selection=data)
+        plan = prepare_payload_plan(data)
         try:
             payload = bytearray(plan.total_bytes)
             # Windows can start inside a nonzero source range or cross a field boundary.
@@ -88,8 +89,9 @@ def test_jagged_write_preserves_tensor_list_wire_format_on_retry():
     rows = seq.unbind()
     # Match the old strided + tensor-list encoding, including repeated rows and an empty one.
     expected_ids = ids[positions].repeat_interleave(2, dim=0)[::2]
-    expected = encode(WriteShard.full({"ids": expected_ids, "tokens": [rows[i] for i in positions]}), 1024)
+    expected = encode({"ids": expected_ids, "tokens": [rows[i] for i in positions]}, 1024)
     assert encode(shard, 7) == expected
+    positions.reverse()
     assert encode(shard, 13) == expected
 
 

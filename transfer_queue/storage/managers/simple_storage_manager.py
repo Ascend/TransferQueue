@@ -44,7 +44,6 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
     WriteBatch,
-    WriteShard,
     regular_rows,
 )
 from transfer_queue.utils import serial_utils
@@ -125,8 +124,8 @@ class StorageUnitTimeout(RuntimeError):
     """
 
 
-def _request_context(params: dict[str, Any], data: WriteShard | None) -> str:
-    fields = list(data.fields) if data is not None else list(params.get("fields", ()))
+def _request_context(params: dict[str, Any], data: dict[str, Any] | None) -> str:
+    fields = list(data) if data is not None else list(params.get("fields", ()))
     return f"samples={len(params['global_indexes'])} fields={fields}"
 
 
@@ -619,7 +618,7 @@ class AsyncSimpleStorageManager(StorageManager):
             )
         return field_schema
 
-    def _describe_payload_request(self, target: str, header: RequestHeader, data: WriteShard | None) -> str:
+    def _describe_payload_request(self, target: str, header: RequestHeader, data: dict[str, Any] | None) -> str:
         direction = "from" if header.operation == Operation.GET else "to"
         return f"{direction} {target} at {self._describe_storage_unit(target)} {_request_context(header.params, data)}"
 
@@ -629,7 +628,7 @@ class AsyncSimpleStorageManager(StorageManager):
         operation: Operation,
         params: dict[str, Any],
         *,
-        data: WriteShard | None = None,
+        data: dict[str, Any] | None = None,
         destinations: dict[str, DirectTensorDestination] | None = None,
         max_attempts: int = 1,
     ) -> PayloadReply:
@@ -706,7 +705,7 @@ class AsyncSimpleStorageManager(StorageManager):
     async def _put_to_single_storage_unit(
         self,
         global_indexes: list[int],
-        storage_data: WriteShard,
+        storage_data: dict[str, Any],
         target_storage_unit: str,
         data_parser: bytes | None = None,
     ):
@@ -722,7 +721,7 @@ class AsyncSimpleStorageManager(StorageManager):
     async def _update_to_single_storage_unit(
         self,
         global_indexes: list[int],
-        storage_data: WriteShard,
+        storage_data: dict[str, Any],
         merge_fn: bytes,
         merge_plan: dict[str, dict[str, Any]],
         target_storage_unit: str,
