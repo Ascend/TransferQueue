@@ -125,7 +125,11 @@ class AsyncTransferQueueClient:
             raise TypeError(f"controller_info must be ZMQServerInfo, got {type(controller_info)}")
         self.client_id = client_id
         self._controller: ZMQServerInfo = controller_info
-        self._aux = None if aux_object_store is None else aux_output.AuxClientState(aux_object_store, client_id)
+        self._aux = (
+            aux_output.AuxClientState(aux_object_store, client_id)
+            if aux_object_store is not None and aux_object_store.enable
+            else None
+        )
         # Check everything that does not need the context first: the finalizer is not armed
         # until __init__ returns, so raising after allocation leaks it and its I/O threads.
         io_threads = TQ_CLIENT_ZMQ_IO_THREADS if zmq_io_threads is None else zmq_io_threads

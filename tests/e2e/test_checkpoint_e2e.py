@@ -46,8 +46,9 @@ _TQ_CONFIG = OmegaConf.create(
     }
 )
 _AUX_OBJECT_STORE = {
-    "object_store": "mooncake",
-    "extra_config": {"hard_pin": True},
+    "enable": True,
+    "object_store": "pkg.CustomStore",
+    "object_store_extra_config": {"bucket": "aux-test"},
     "restore_key_prefix": "new/",
 }
 
@@ -114,8 +115,16 @@ def _assert_tensor_equal(a, b, msg=""):
 class TestCheckpointRoundtrip:
     """Standard data → save → verify files → wipe → load → verify data."""
 
-    @pytest.mark.parametrize("tq_system", [{"aux_object_store": _AUX_OBJECT_STORE}], indirect=True, ids=["aux_output"])
-    def test_aux_output_fields(self, tq_system, checkpoint_dir, monkeypatch):
+    @pytest.mark.parametrize(
+        "tq_system, object_store, object_store_extra_config",
+        [
+            ({"aux_object_store": {"enable": True, "restore_key_prefix": "new/"}}, "mooncake", {}),
+            ({"aux_object_store": _AUX_OBJECT_STORE}, "pkg.CustomStore", {"bucket": "aux-test"}),
+        ],
+        indirect=["tq_system"],
+        ids=["aux_output_default", "aux_output_custom"],
+    )
+    def test_aux_output_fields(self, tq_system, checkpoint_dir, monkeypatch, object_store, object_store_extra_config):
         from transfer_queue.aux_output import client_ops
         from transfer_queue.aux_output.adapter import VllmAuxStoreAdapter
 
@@ -146,7 +155,8 @@ class TestCheckpointRoundtrip:
         adapter = VllmAuxStoreAdapter(
             store, read_fields, lambda store, keys, *_: {key: memoryview(store.get(key)) for key in keys}
         )
-        monkeypatch.setattr(client_ops, "create_aux_store_adapter", lambda *_: adapter)
+        create_adapter = Mock(return_value=adapter)
+        monkeypatch.setattr(client_ops, "create_aux_store_adapter", create_adapter)
 
         refs = {
             tq.AUX_SLOT: tq.AuxRef.from_spans([("v1/aa", 0, 2), ("v2/tail-1", 2, 3)], seq_len=4),
@@ -160,11 +170,13 @@ class TestCheckpointRoundtrip:
 
         # Raw references must be readable before the objects arrive.
         raw = tq.kv_batch_get(keys, "train", resolve_aux=False)
+        create_adapter.assert_not_called()
         for slot, ref in refs.items():
             assert raw[slot][0] == ref
 
         objects.update({"v1/aa": b"routes", "v2/tail-1": b"tail", "teacher/bb": b"teacher"})
         pad = tq.kv_batch_get(["pad"], "train")
+        create_adapter.assert_called_once_with(object_store, object_store_extra_config)
         assert not pad["routed_experts"].values().any()
 
         tq.save_checkpoint(checkpoint_dir)

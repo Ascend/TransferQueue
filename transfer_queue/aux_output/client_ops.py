@@ -60,7 +60,9 @@ class AuxClientState:
         if self._store is None:
             with self._lock:
                 if self._store is None:
-                    self._store = create_aux_store_adapter(self.config.object_store, self.config.extra_config)
+                    self._store = create_aux_store_adapter(
+                        self.config.object_store, self.config.object_store_extra_config
+                    )
         return self._store
 
     def close(self) -> None:

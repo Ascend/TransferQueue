@@ -67,7 +67,7 @@ class VllmAuxStoreAdapter:
         self._store.close()
 
 
-def create_aux_store_adapter(object_store: str, extra_config: DictConfig) -> VllmAuxStoreAdapter:
+def create_aux_store_adapter(object_store: str, object_store_extra_config: DictConfig) -> VllmAuxStoreAdapter:
     """Connect to the configured vLLM AuxObjectStore and wrap its batch readers."""
     from vllm.distributed.aux_output_connector.object_store import (
         _get_batch,
@@ -75,6 +75,5 @@ def create_aux_store_adapter(object_store: str, extra_config: DictConfig) -> Vll
         read_aux_fields_batch,
     )
 
-    store_options = OmegaConf.to_container(extra_config, resolve=True)
-    store = create_aux_object_store(object_store, store_options)
+    store = create_aux_object_store(object_store, OmegaConf.to_container(object_store_extra_config, resolve=True))
     return VllmAuxStoreAdapter(store, read_aux_fields_batch, _get_batch)

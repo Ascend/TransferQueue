@@ -7,13 +7,15 @@ metrics:
   # HTTP port for /metrics endpoint (0 = auto-assign free port)
   port: 0
 
-# External vLLM AuxObjectStore for routing/teacher/hidden-state outputs (null disables it).
-# When enabled, provide a mapping with:
-# aux_object_store:
-#   object_store: mooncake            # "mooncake" or a qualified AuxObjectStore class name
-#   extra_config: {}                  # kwargs forwarded to AuxObjectStore.create(**extra_config)
-#   restore_key_prefix: "aux/@ckpt:"  # run-unique prefix used when restoring checkpoints
-aux_object_store: null
+# External vLLM AuxObjectStore for routing, teacher, or hidden-state outputs.
+aux_object_store:
+  enable: false
+  # "mooncake" or a qualified AuxObjectStore class name.
+  object_store: mooncake
+  # Keyword arguments forwarded to AuxObjectStore.create(**object_store_extra_config).
+  object_store_extra_config: {}
+  # Run-unique prefix for staging checkpoint-restored objects (auto-filled on init when null).
+  restore_key_prefix: null
 
 controller:
   # Select python or rust.

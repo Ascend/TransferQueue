@@ -168,6 +168,9 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     final_conf = OmegaConf.merge(final_conf, default_conf)
     if conf:
         final_conf = OmegaConf.merge(final_conf, conf)
+    aux_store = final_conf.aux_object_store
+    if aux_store is not None and aux_store.enable and not aux_store.restore_key_prefix:
+        aux_store.restore_key_prefix = f"tq-aux-ckpt/{uuid4().hex}/"
     if env_controller_backend := os.environ.get("TQ_CONTROLLER_BACKEND"):
         final_conf.controller.backend = env_controller_backend
 
