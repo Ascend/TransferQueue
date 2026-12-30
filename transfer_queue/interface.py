@@ -1481,11 +1481,12 @@ def save_checkpoint(
 
     Args:
         checkpoint_dir: Directory to save the checkpoint (created if not exists).
-        include_storage: Whether to save the primary storage backend's state.
-                         Set to False if the backend persists data externally.
-                         SimpleStorage always saves its in-memory data.
-                         The AuxOutput plugin archives referenced objects
-                         independently of this flag.
+        include_storage: Whether to save storage backend state. Set to False to
+                         save controller metadata only (e.g. for KV backends where
+                         data persists externally and does not need to be re-saved).
+                         For SimpleStorage (in-memory), this flag is ignored and
+                         storage is always saved — skipping it would cause data loss
+                         on restart.
         metadata: User-defined key-value pairs written into metadata.json.
                   Example: {"time_stamp": 1234567.891234, "step": 10}
 
@@ -1531,7 +1532,7 @@ def save_checkpoint(
             "storage_saved": include_storage,
             "user_metadata": metadata or {},
         }
-        if aux_output.save_aux_checkpoint(client, tmp_dir):
+        if client._aux_client is not None and aux_output.save_aux_checkpoint(client, tmp_dir):
             meta_content["aux_saved"] = True
         with open(tmp_dir / _METADATA_FILE, "w") as f:
             json.dump(meta_content, f, indent=2)
@@ -1622,7 +1623,7 @@ def load_checkpoint(
     )
     if not validate_checkpoint(checkpoint_dir, controller_backend, storage_units=storage_units):
         raise RuntimeError(f"Invalid controller checkpoint: {controller_path}")
-    if meta.get("aux_saved") and client._aux is None:
+    if meta.get("aux_saved") and client._aux_client is None:
         raise RuntimeError(
             f"Checkpoint {checkpoint_dir} contains external auxiliary references, "
             "but aux_object_store is not configured."
@@ -1631,7 +1632,8 @@ def load_checkpoint(
         client.load_storage_checkpoint(str(checkpoint_dir))
 
     client.load_controller_checkpoint(str(controller_path))
-    aux_output.load_aux_checkpoint(client, checkpoint_dir, meta)
+    if meta.get("aux_saved"):
+        aux_output.load_aux_checkpoint(client, checkpoint_dir)
 
     logger.info(f"Checkpoint loaded from {checkpoint_dir}")
 

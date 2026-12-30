@@ -98,6 +98,8 @@ class AsyncTransferQueueClient:
     cancellation, so a timeout may take longer than its requested duration.
     """
 
+    _aux_client: aux_output.AuxStoreClient | None = None
+
     def __init__(
         self,
         client_id: str,
@@ -125,8 +127,8 @@ class AsyncTransferQueueClient:
             raise TypeError(f"controller_info must be ZMQServerInfo, got {type(controller_info)}")
         self.client_id = client_id
         self._controller: ZMQServerInfo = controller_info
-        self._aux = (
-            aux_output.AuxClientState(aux_object_store, client_id)
+        self._aux_client = (
+            aux_output.AuxStoreClient(aux_object_store, client_id)
             if aux_object_store is not None and aux_object_store.enable
             else None
         )
@@ -236,9 +238,9 @@ class AsyncTransferQueueClient:
 
     def get_aux_store(self):
         """Lazily open the configured auxiliary object store for this client."""
-        if self._aux is None:
+        if self._aux_client is None:
             raise RuntimeError(f"[{self.client_id}]: aux_object_store is not configured.")
-        return self._aux.get_store()
+        return self._aux_client.get_store()
 
     async def _request_controller(
         self,
@@ -463,7 +465,7 @@ class AsyncTransferQueueClient:
         if public_rows and not inserted:
             await self._check_public_write(public_rows)
 
-        if self._aux is not None and any(slot in data_fields for slot in aux_output.AUX_SLOTS):
+        if self._aux_client is not None and any(slot in data_fields for slot in aux_output.SLOT_FIELDS):
             return await aux_output.put_with_aux(self, data, metadata, data_parser=data_parser)
 
         with limit_pytorch_auto_parallel_threads(
@@ -549,8 +551,8 @@ class AsyncTransferQueueClient:
                 if data_parser is None
                 else partial(self.storage_manager.get_data, data_parser=data_parser, parser_args=parser_args)
             )
-            if self._aux is not None:
-                results = await aux_output.get_with_aux(self._aux, metadata, get_regular)
+            if self._aux_client is not None:
+                results = await aux_output.get_with_aux(self._aux_client, metadata, get_regular)
             else:
                 results = await get_regular(metadata)
 
@@ -638,7 +640,7 @@ class AsyncTransferQueueClient:
     async def _clear_marked_data(self, batches: list[BatchMeta]) -> None:
         """Delete payloads using the controller's complete deletion metadata."""
         for metadata in batches:
-            if self._aux is not None and not isinstance(self.storage_manager, AsyncSimpleStorageManager):
+            if self._aux_client is not None and not isinstance(self.storage_manager, AsyncSimpleStorageManager):
                 metadata = aux_output.strip_virtual_fields(metadata)
             # Only the controller can confirm that a row has no stored fields.
             # SimpleStorage must still remove its rows, even when they have no fields.
@@ -863,7 +865,7 @@ class AsyncTransferQueueClient:
                 },
             )
             metadata = response_msg.body.get("metadata", BatchMeta.empty())
-            if self._aux is None or not resolve_aux:
+            if self._aux_client is None or not resolve_aux:
                 return metadata
             return aux_output.normalize_kv_meta(metadata)
         except Exception as e:
@@ -891,11 +893,11 @@ class AsyncTransferQueueClient:
         The controller marks the fields as unproduced before storage deletes them, so no
         reader sees a ready field whose value is gone.
         """
-        if self._aux is not None:
+        if self._aux_client is not None:
             fields = aux_output.expand_clear_fields(fields)
         metadata = await self._kv_clear_fields_in_controller(keys, partition_id, fields)
         if metadata.size > 0:
-            if self._aux is not None:
+            if self._aux_client is not None:
                 metadata = aux_output.strip_virtual_fields(metadata)
                 if not metadata.field_names:
                     return
@@ -1005,7 +1007,7 @@ class AsyncTransferQueueClient:
             body={"keys": keys, "partition_id": partition_id},
         )
         ready = response.body["ready"]
-        if self._aux is None or not resolve_aux:
+        if self._aux_client is None or not resolve_aux:
             return ready
         return aux_output.map_exists_fields(ready)
 
@@ -1114,8 +1116,8 @@ class AsyncTransferQueueClient:
         and is not thread-safe. Subclasses must stop and join their socket-owning
         threads before calling this method; see ``TransferQueueClient.close``.
         """
-        if self._aux is not None:
-            self._aux.close()
+        if self._aux_client is not None:
+            self._aux_client.close()
 
         try:
             if hasattr(self, "storage_manager") and self.storage_manager:

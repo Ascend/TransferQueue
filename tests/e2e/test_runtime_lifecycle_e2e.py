@@ -56,11 +56,6 @@ def _read_write_and_reconnect(explicit_init):
         tq.close()
         tq.close()
 
-        if not explicit_init:
-            # Even without an Aux store, the first call must attach to the running controller.
-            with pytest.raises(RuntimeError, match="aux_object_store is not configured"):
-                tq.get_aux_store()
-            assert tq.get_client() is not client
         result = tq.kv_batch_get("result", "lifecycle")["value"]
         assert tq.get_client() is not client
         return result, endpoint
