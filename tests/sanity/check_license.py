@@ -23,7 +23,7 @@ from pathlib import Path
 REQUIRED_COPYRIGHT_PATTERNS = (
     (
         "Huawei Technologies Co., Ltd.",
-        re.compile(r"Copyright \d{4}(?:-\d{4})? Huawei Technologies Co\., Ltd\. All Rights Reserved\."),
+        re.compile(r"Copyright \d{4}(?:-\d{4})? Huawei Technologies Co\., Ltd\.$", re.MULTILINE),
     ),
     (
         "The TransferQueue Team",
