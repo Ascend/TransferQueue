@@ -169,13 +169,32 @@ async def _run_copy_on_lease(
         raise
 
 
-def _pack_inline_sync(plan: PayloadPlan) -> bytes:
-    """Pack a small payload into contiguous ``bytes`` for 1-RTT inline TCP PUT."""
-    buf = bytearray(plan.total_bytes)
-    if plan.total_bytes > 0:
+def _prepare_put(
+    params: dict[str, Any], fields: dict[str, Any], inline_threshold: int
+) -> tuple[bytes, PayloadPlan, bytes | None]:
+    """Encode control params, build the send plan, and pre-pack small inline payloads on a copy worker.
+
+    Args:
+        params: Control-plane ``RequestHeader.params`` (e.g. ``global_indexes``, callback bytes, ``merge_plan``).
+        fields: Per-SU field dictionary returned by ``prepare_shard`` (or preselected fields).
+        inline_threshold: Max payload size in bytes sent inline inside ``PutReq`` rather than via RDMA windows.
+
+    Returns:
+        ``(params_bytes, plan, inline_bytes)`` where ``inline_bytes`` holds the packed payload when
+        ``plan.total_bytes <= inline_threshold``, or ``None`` when ``plan`` will stream through RDMA slots.
+    """
+    params_bytes = encode_bytes(params)
+    plan = prepare_payload_plan(fields)
+    if plan.total_bytes > inline_threshold:
+        return params_bytes, plan, None
+    try:
+        buf = bytearray(plan.total_bytes)
         with memoryview(buf) as mv:
             plan.write_slice(mv, 0, plan.total_bytes)
-    return bytes(buf)
+        return params_bytes, plan, bytes(buf)
+    except BaseException:
+        plan.close()
+        raise
 
 
 @dataclass
@@ -626,11 +645,11 @@ class RdmaClient:
         op_name: str,
         params_bytes: bytes,
         plan: PayloadPlan,
-        wire_bytes: int,
+        inline: bytes,
         deadline: float,
     ) -> PayloadReply:
         """Send a small PUT/UPDATE inline in 1 RTT without acquiring a staging slot."""
-        inline = _pack_inline_sync(plan)
+        wire_bytes = len(inline) + len(params_bytes)
         conn = await self._get_connection(state, peer_key, deadline)
         sent = False
 
@@ -683,19 +702,16 @@ class RdmaClient:
         self._require_pool()
         loop = asyncio.get_running_loop()
         op_name = header.operation.value
-        params_bytes, built_plan = await loop.run_in_executor(
-            self._copy_executor,
-            lambda: (encode_bytes(header.params), prepare_payload_plan(send)),
+        params_bytes, built_plan, inline = await loop.run_in_executor(
+            self._copy_executor, _prepare_put, header.params, send, self._cfg.inline_threshold_bytes
         )
         plan: PayloadPlan | None = built_plan
-        wire_bytes = built_plan.total_bytes + len(params_bytes)
 
         try:
-            if built_plan.total_bytes <= self._cfg.inline_threshold_bytes:
-                return await self._do_inline_put(
-                    state, peer_key, op_name, params_bytes, built_plan, wire_bytes, deadline
-                )
+            if inline is not None:
+                return await self._do_inline_put(state, peer_key, op_name, params_bytes, built_plan, inline, deadline)
 
+            wire_bytes = built_plan.total_bytes + len(params_bytes)
             lease: BufferLease | None = await self._acquire_slot(deadline)
             put_conn: ClientSignalingConnection | None = None
             active_lease_id: int | None = None

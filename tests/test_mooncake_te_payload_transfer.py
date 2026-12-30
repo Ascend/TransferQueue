@@ -21,12 +21,13 @@ import asyncio
 import ctypes
 import gc
 import json
+import mmap
 import os
 import socket
 import threading
 import time
 import weakref
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -59,10 +60,12 @@ from transfer_queue.storage.payload_transfer import (
     RequestHeader,
     TransferError,
     TransferTimeout,
+    WriteBatch,
 )
 from transfer_queue.storage.payload_transfer import buffer_pool as bp
 from transfer_queue.storage.payload_transfer.codec import (
     PayloadAssembler,
+    PayloadPlan,
     prepare_payload_plan,
 )
 from transfer_queue.storage.payload_transfer.mooncake_te import utils as mc_utils
@@ -355,6 +358,8 @@ def test_codec_roundtrip_strided_packed_and_bounds(monkeypatch):
 
         with pytest.raises(ValueError, match="total_bytes mismatch"):
             PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes - 1)
+        with pytest.raises(TypeError, match="writable"):
+            plan.write_slice(memoryview(b"1234"), 0, 4)
         bad_asm = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
         buf = bytearray(plan.total_bytes)
         with memoryview(buf) as mv:
@@ -366,6 +371,35 @@ def test_codec_roundtrip_strided_packed_and_bounds(monkeypatch):
                 bad_asm.consume_slice(mv[:4], 0, 8)
     finally:
         plan.close()
+
+
+@pytest.mark.parametrize("gather", [True, False], ids=["gather", "scatter"])
+def test_codec_copy_error_releases_window(monkeypatch, gather):
+    """The staging arena must close even while the caller holds the copy failure's traceback."""
+
+    def fail_copy(*args, **kwargs):
+        del args, kwargs  # The injected failure must not retain the staging buffer itself.
+        raise RuntimeError("copy failed")
+
+    rows = torch.arange(4)
+    positions = (0, 1, 3)
+    shard = (
+        MooncakeTEPayloadTransfer.prepare_shard(WriteBatch({"x": rows}), list(positions))
+        if gather
+        else {"x": list(rows[:3])}
+    )
+    with closing(prepare_payload_plan(shard)) as plan:
+        if gather:
+            copy = plan.write_slice
+            monkeypatch.setattr(torch, "index_select", fail_copy)
+        else:
+            dest = DirectTensorDestination(OutputColumn((4,), rows.dtype), positions)
+            copy = PayloadAssembler(plan.layout, destinations={"x": dest}).consume_slice
+            monkeypatch.setattr(torch, "split_with_sizes_copy", fail_copy)
+        with mmap.mmap(-1, plan.total_bytes) as arena, memoryview(arena) as window:
+            with pytest.raises(RuntimeError, match="copy failed") as error:
+                copy(window, 0, plan.total_bytes)
+        assert arena.closed and error.value.__traceback__ is not None
 
 
 # =============================================================================
@@ -417,8 +451,18 @@ async def test_inline_and_multichunk_put_update_get():
 
         # 1. Small payload takes the inline 1-RTT path without invoking RDMA.
         small = {"x": torch.tensor([1, 2, 3, 4], dtype=torch.int64), "label": ["ok"]}
-        rep = await cli.request(peer, RequestHeader(Operation.PUT, {"global_indexes": [0]}), send=small)
-        assert rep.meta == {"op": "PUT"}
+        loop_thread = threading.get_ident()
+        write_slice = PayloadPlan.write_slice
+
+        def check_worker(*args, **kwargs):
+            # Gathering inline rows must not block other connections on the signaling loop.
+            assert threading.get_ident() != loop_thread
+            write_slice(*args, **kwargs)
+
+        with patch.object(PayloadPlan, "write_slice", check_worker):
+            for op in (Operation.PUT, Operation.UPDATE):
+                rep = await cli.request(peer, RequestHeader(op, {"global_indexes": [0]}), send=small)
+                assert rep.meta == {"op": op.value}
         got_small = await cli.request(
             peer, RequestHeader(Operation.GET, {"global_indexes": [0], "fields": ["x", "label"]})
         )
@@ -1240,7 +1284,7 @@ def test_codec_direct_destinations_coalescing_and_fallback():
         torch.arange(200, 207, dtype=torch.int64),
         torch.arange(300, 331, dtype=torch.int64),
     ]
-    # >= 2 MiB strided payload exercises the multi-threaded torch.copy_() path in _copy_into_strided_u8.
+    # >= 2 MiB strided payload exercises the multi-threaded torch.copy_() path on receive.
     src_large = [torch.full((64, 4096), float(i + 1), dtype=torch.float32) for i in range(3)]
     src_bad_shape = [torch.arange(6, dtype=torch.float32), torch.arange(6, 12, dtype=torch.float32)]
     src_bad_dtype = [torch.arange(4, dtype=torch.int32), torch.arange(4, 8, dtype=torch.int32)]

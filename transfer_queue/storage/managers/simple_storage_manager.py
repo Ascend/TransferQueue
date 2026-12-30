@@ -17,10 +17,9 @@ import asyncio
 import os
 import time
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
-from operator import itemgetter
+from collections.abc import Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Callable, NamedTuple
+from typing import Any, Callable, NamedTuple, TypeVar
 
 import cloudpickle
 import msgspec
@@ -44,11 +43,12 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
+    WriteBatch,
 )
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
 from transfer_queue.utils.logging_utils import get_logger
-from transfer_queue.utils.tensor_utils import JaggedColumn, _pack_tensor_values
+from transfer_queue.utils.tensor_utils import _pack_tensor_values
 from transfer_queue.utils.zmq_utils import (
     TQ_SOCKET_POOL_SIZE,
     ZMQMessage,
@@ -74,6 +74,18 @@ TQ_SIMPLE_STORAGE_DUMP_TIMEOUT = int(os.environ.get("TQ_SIMPLE_STORAGE_DUMP_TIME
 
 
 _SHAREABLE_PARSER_ARG_TYPES = (type(None), bool, int, float, str)
+_T = TypeVar("_T")
+
+
+async def _gather_writes(writes: Sequence[Coroutine[Any, Any, _T]]) -> list[_T]:
+    """Wait for every shard to finish reading the caller's buffers before reporting failure."""
+    tasks = [asyncio.create_task(write) for write in writes]
+    try:
+        return await asyncio.gather(*tasks)
+    except Exception:
+        # A queued shard or its next window may still read the original tensor.
+        await asyncio.gather(*tasks, return_exceptions=True)
+        raise
 
 
 def _encode_callback(fn: Callable) -> bytes:
@@ -476,43 +488,6 @@ class AsyncSimpleStorageManager(StorageManager):
 
         return f"{tcp} {_describe_unit_state(body)}"
 
-    @staticmethod
-    def _select_by_positions(field_data, positions: list[int]):
-        """Select from a prepared column, keeping regularly spaced tensor rows as views."""
-        n = len(positions)
-        if n == 0:
-            raise ValueError("No positions specified for selection.")
-
-        if isinstance(field_data, JaggedColumn):
-            return field_data.select(positions)
-        if isinstance(field_data, torch.Tensor):
-            if n == 1:
-                return field_data[positions[0] : positions[0] + 1]
-            step = positions[1] - positions[0]
-            for i in range(2, n):
-                if positions[i] - positions[i - 1] != step:
-                    step = 0
-                    break
-            if step > 0:
-                return field_data[positions[0] : positions[-1] + 1 : step]
-            # Pack irregular rows into one tensor to avoid fragmenting the payload.
-            return torch.index_select(field_data, 0, torch.tensor(positions, device=field_data.device))
-
-        if isinstance(field_data, NonTensorStack):
-            items = field_data.tolist()
-            return NonTensorStack(*(items[i] for i in positions))
-        if isinstance(field_data, list):
-            return [field_data[positions[0]]] if n == 1 else list(itemgetter(*positions)(field_data))
-        return field_data[positions]
-
-    def _iter_write_shards(
-        self, fields: dict[str, Any], routing: dict[str, RoutingGroup]
-    ) -> Iterator[tuple[str, RoutingGroup, dict[str, Any]]]:
-        """Select each unit's rows in the same order as its global indexes."""
-        for su_id, group in routing.items():
-            shard = {name: self._select_by_positions(value, group.batch_positions) for name, value in fields.items()}
-            yield su_id, group, shard
-
     async def put_data(
         self, data: TensorDict, metadata: BatchMeta, data_parser: Callable[[Any], Any] | None = None
     ) -> FieldSchema:
@@ -540,19 +515,20 @@ class AsyncSimpleStorageManager(StorageManager):
         field_schema = extract_field_schema(data, prepared_fields=fields)
         routing = self._group_by_hash(metadata.global_indexes)
         parser_bytes = _encode_callback(data_parser) if data_parser is not None else None
+        batch = WriteBatch(fields)
         tasks = []
-        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
+        for su_id, group in routing.items():
             tasks.append(
                 self._put_to_single_storage_unit(
                     group.global_indexes,
-                    storage_data,
+                    self.payload_transfer.prepare_shard(batch, group.batch_positions),
                     target_storage_unit=su_id,
                     data_parser=parser_bytes,
                 )
             )
 
         try:
-            await asyncio.gather(*tasks)
+            await _gather_writes(tasks)
         except Exception as e:
             # The offending unit is named in the error itself; the full routing list can run to
             # hundreds of ids, which buries it.
@@ -594,15 +570,16 @@ class AsyncSimpleStorageManager(StorageManager):
 
         routing = self._group_by_hash(metadata.global_indexes)
         merge_bytes = _encode_callback(merge_fn)
+        batch = WriteBatch(fields)
         tasks = []
-        for su_id, group, storage_data in self._iter_write_shards(fields, routing):
+        for su_id, group in routing.items():
             unit_columns = {
                 f: {**merge_plan[f], "held": [merge_plan[f]["held"][p] for p in group.batch_positions]} for f in fields
             }
             tasks.append(
                 self._update_to_single_storage_unit(
                     group.global_indexes,
-                    storage_data,
+                    self.payload_transfer.prepare_shard(batch, group.batch_positions),
                     merge_bytes,
                     unit_columns,
                     target_storage_unit=su_id,
@@ -610,7 +587,7 @@ class AsyncSimpleStorageManager(StorageManager):
             )
 
         try:
-            described = await asyncio.gather(*tasks)
+            described = await _gather_writes(tasks)
         except Exception as e:
             logger.error(
                 f"[{self.storage_manager_id}]: update_data failed. "

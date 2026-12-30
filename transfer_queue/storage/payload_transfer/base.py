@@ -23,6 +23,7 @@ from dataclasses import dataclass, field
 from typing import Any, TypeAlias
 
 from transfer_queue.storage.payload_transfer.direct_get import DirectTensorDestination as DirectTensorDestination
+from transfer_queue.storage.payload_transfer.write_batch import WriteBatch
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     plan_storage_unit_affinity,
@@ -127,6 +128,11 @@ class PayloadTransfer(ABC):
 
     # ==================== Client-side (called by AsyncSimpleStorageManager) ====================
 
+    @staticmethod
+    def prepare_shard(batch: WriteBatch, positions: list[int]) -> dict[str, Any]:
+        """Select the peer's rows before dispatch so retries reuse the selection."""
+        return batch.select(positions)
+
     @abstractmethod
     async def request(
         self,
@@ -139,8 +145,8 @@ class PayloadTransfer(ABC):
         """Send one storage request to ``peer_info`` and await its ``PayloadReply``.
 
         Write path (``PUT`` / ``UPDATE``):
-            Pass unencoded field values, including selected ``JaggedColumn`` views, in
-            ``send`` (``destinations`` must be ``None``). Returns
+            Pass the field dictionary returned by ``prepare_shard`` or preselected
+            fields in ``send`` (``destinations`` must be ``None``). Returns
             ``PayloadReply(meta=..., payload=None)`` after the StorageUnit commits the write. Once
             returned, the backend no longer reads ``send`` and source buffers may be reused.
 

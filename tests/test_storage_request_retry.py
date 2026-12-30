@@ -36,6 +36,7 @@ from transfer_queue.storage.payload_transfer import (
     StorageRejected,
     TransferError,
     TransferTimeout,
+    ZmqPayloadTransfer,
 )
 from transfer_queue.utils import common
 from transfer_queue.utils.enum_utils import Role
@@ -58,6 +59,7 @@ def _manager(with_unit: bool = True, transfer: MagicMock | None = None) -> Async
         manager.storage_unit_infos["unit_a"] = info
         manager._payload_peers["unit_a"] = PayloadPeerInfo("test", "endpoint")
     if transfer is not None:
+        transfer.prepare_shard = ZmqPayloadTransfer.prepare_shard
         manager.payload_transfer = transfer
     manager.close = lambda: None
     return manager
@@ -269,13 +271,16 @@ async def test_transient_put_and_get_failures_recover_without_diagnosis():
         result = await manager.get_data(metadata)
 
     assert transfer.request.await_count == 4
+    first, retry = transfer.request.await_args_list[:2]
+    assert first.kwargs["send"] is retry.kwargs["send"]
+    torch.testing.assert_close(first.kwargs["send"]["input_ids"], data["input_ids"])
     diagnose.assert_not_awaited()
     torch.testing.assert_close(result["input_ids"].unbind()[0], torch.tensor([7, 8]))
 
 
 @pytest.mark.asyncio
 async def test_update_reports_controller_rejection_after_storage_commit():
-    manager = _manager()
+    manager = _manager(transfer=MagicMock())
     manager._update_to_single_storage_unit = AsyncMock(return_value={"input_ids": ("int64", [(3,)])})
     manager.notify_data_update = AsyncMock(return_value=False)
     values, metadata = _single_sample_batch()

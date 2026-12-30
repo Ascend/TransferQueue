@@ -13,9 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import logging
 from collections import defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from threading import Lock
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -32,8 +33,9 @@ from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.base import prepare_write_fields
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
-from transfer_queue.storage.payload_transfer import Operation, PayloadReply
+from transfer_queue.storage.payload_transfer import Operation, PayloadReply, WriteBatch, ZmqPayloadTransfer
 from transfer_queue.storage.payload_transfer.codec import PayloadAssembler, prepare_payload_plan
+from transfer_queue.storage.payload_transfer.rdma import RdmaPayloadTransfer
 from transfer_queue.storage.simple_storage import SimpleStorageUnit, StorageUnitData, _encode_stored_shapes
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServerInfo
@@ -253,7 +255,7 @@ async def mock_async_storage_manager():
         # Mock the manager without actually connecting
         manager = AsyncSimpleStorageManager.__new__(AsyncSimpleStorageManager)
         manager.storage_manager_id = "test_storage_manager"
-        manager.payload_transfer = Mock(supports_direct_get=False)
+        manager.payload_transfer = Mock(supports_direct_get=False, prepare_shard=ZmqPayloadTransfer.prepare_shard)
         manager.config = config
         manager.controller_info = controller_info
         manager.storage_unit_infos = storage_unit_infos
@@ -327,31 +329,107 @@ async def test_callback_serialization_error_precedes_dispatch(mock_async_storage
     manager.notify_data_update.assert_not_called()
 
 
+def test_irregular_shards_share_byte_views_only_within_a_write():
+    """One index per shard, one borrowed byte view per field, and no cross-request cache."""
+    for start in (0, 100):
+        source = torch.arange(start, start + 6)
+        fields = {"x": source, "y": source.float()}
+        batch = WriteBatch(fields)
+        a = RdmaPayloadTransfer.prepare_shard(batch, [0, 1, 3])
+        b = RdmaPayloadTransfer.prepare_shard(batch, [2, 4, 5])
+        for name, tensor in fields.items():
+            assert a[name].matrix is b[name].matrix
+            assert a[name].matrix.data_ptr() == tensor.data_ptr()
+        assert a["x"].indices is a["y"].indices
+        assert b["x"].indices is b["y"].indices
+        assert a["x"].indices.tolist() == [0, 1, 3]
+        assert b["x"].indices.tolist() == [2, 4, 5]
+
+
 @pytest.mark.asyncio
-async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storage_manager):
-    """One shard has only an empty row. The other has adjacent rows and a hole."""
+@pytest.mark.parametrize("op", ["PUT", "UPDATE"])
+@pytest.mark.parametrize("copied", [0, 10], ids=["queued", "between-windows"])
+async def test_failed_write_waits_for_borrowed_rows(mock_async_storage_manager, op, copied):
+    """A caller may reuse the input immediately after a failed write, even if a row spans windows."""
+    manager = mock_async_storage_manager
+    manager.notify_data_update = AsyncMock()
+    meta = BatchMeta([0, 2, 1, 4, 3, 5], ["train"] * 6)
+    manager.payload_transfer.prepare_shard = RdmaPayloadTransfer.prepare_shard
+    source = torch.arange(24, dtype=torch.uint8).view(6, 4)
+    data = TensorDict({"x": source}, batch_size=6)
+    expected = source[[2, 4, 5]].numpy().tobytes()
+    received = bytearray(len(expected))
+    paused, resume = asyncio.Event(), asyncio.Event()
+    reader = None
+
+    async def exchange(target, operation, params, *, data, **kwargs):
+        nonlocal reader
+        if target == "storage_0":
+            await paused.wait()
+            # Release the other shard only after this request has failed.
+            asyncio.current_task().add_done_callback(lambda _: resume.set())
+            raise RuntimeError("shard rejected")
+
+        reader = asyncio.current_task()
+        with closing(prepare_payload_plan(data)) as plan, memoryview(received) as dst:
+            if copied:
+                plan.write_slice(dst, 0, copied)
+            paused.set()
+            await resume.wait()
+            plan.write_slice(dst[copied:], copied, len(dst) - copied)
+        return PayloadReply(meta={"stored_shapes": _encode_stored_shapes({})})
+
+    manager._request_payload = exchange
+    with pytest.raises(RuntimeError, match="shard rejected"):
+        if op == "PUT":
+            await manager.put_data(data, meta)
+        else:
+            await manager.update_data(meta, data, torch.add, {"x": {"held": [True] * 6}})
+
+    source.fill_(255)
+    await reader
+    assert received == expected
+    manager.notify_data_update.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["rdma", "zmq"])
+async def test_jagged_and_dense_writes_stream_only_selected_rows(mock_async_storage_manager, backend):
+    """One shard has an empty sequence. The other selects batch positions 0, 1 and 3."""
     manager = mock_async_storage_manager
     manager.notify_data_update = AsyncMock(return_value=True)
+    if backend == "rdma":
+        manager.payload_transfer.prepare_shard = RdmaPayloadTransfer.prepare_shard
     values = torch.arange(42).reshape(14, 3)[2:]
     seq = torch.nested.nested_tensor_from_jagged(
         values, offsets=torch.tensor([1, 3, 8, 9, 12]), lengths=torch.tensor([2, 3, 0, 2])
     )
-    data = TensorDict({"seq": seq}, batch_size=4)
+    columns = {
+        "scalar": torch.arange(4),
+        "dense": torch.arange(30, dtype=torch.bfloat16).reshape(5, 2, 3)[1:],
+        "sliced": torch.arange(24).reshape(4, 6)[:, ::2],
+    }
+    data = TensorDict({"seq": seq, **columns}, batch_size=4)
     meta = BatchMeta([2, 0, 1, 4], ["train"] * 4)
     store = StorageUnitData()
 
     async def exchange(target, operation, params, *, data, **kwargs):
-        plan = prepare_payload_plan(data)
-        try:
-            assembler = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
-            scratch = memoryview(bytearray(29))
-            for offset in range(0, plan.total_bytes, len(scratch)):
-                size = min(len(scratch), plan.total_bytes - offset)
-                plan.write_slice(scratch, offset, size)
-                assembler.consume_slice(scratch, offset, size)
-            received = assembler.finish()
-        finally:
-            plan.close()
+        positions = [0, 1, 3] if target == "storage_0" else [2]
+        if backend == "zmq":
+            request_type = ZMQRequestType.PUT_DATA if operation == Operation.PUT else ZMQRequestType.UPDATE_DATA
+            message = ZMQMessage.create(request_type=request_type, sender_id="writer", body={"data": data})
+            received = ZMQMessage.deserialize(message.serialize()).body["data"]
+        else:
+            with closing(prepare_payload_plan(data)) as plan:
+                assembler = PayloadAssembler(plan.layout, expected_total_bytes=plan.total_bytes)
+                scratch = memoryview(bytearray(29))
+                for offset in range(0, plan.total_bytes, len(scratch)):
+                    size = min(len(scratch), plan.total_bytes - offset)
+                    plan.write_slice(scratch, offset, size)
+                    assembler.consume_slice(scratch, offset, size)
+                received = assembler.finish()
+        for name, source in columns.items():
+            torch.testing.assert_close(received[name], source[positions])
         indexes = params["global_indexes"]
         if operation == Operation.PUT:
             store.put_data(received, indexes)
@@ -360,7 +438,8 @@ async def test_jagged_put_and_update_stream_only_selected_rows(mock_async_storag
         return PayloadReply(meta={"stored_shapes": _encode_stored_shapes(shapes)})
 
     manager._request_payload = exchange
-    merge = {"seq": {"dtype": seq.dtype, "is_non_tensor": False, "held": [True, False, True, True]}}
+    merge = {name: {"dtype": field.dtype, "is_non_tensor": False, "held": [False] * 4} for name, field in data.items()}
+    merge["seq"]["held"] = [True, False, True, True]
     with patch.object(seq, "unbind", side_effect=AssertionError("unexpected row materialization")):
         schema = await manager.put_data(data, meta)
         updated = await manager.update_data(meta, data, lambda old, new: torch.cat([old, new]), merge)
@@ -865,73 +944,44 @@ async def test_hash_routing_stable_reversed_order():
     assert _to_idx_map(routing_fwd) == _to_idx_map(routing_rev), "Hash routing should be order-independent"
 
 
-class TestSelectByPositions:
-    """Test _select_by_positions static method for all field types."""
+class TestWriteBatch:
+    """Select rows from the supported write field types."""
 
-    def test_regular_tensor(self):
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2])
-        assert torch.equal(result, torch.tensor([[1.0, 2.0], [5.0, 6.0]]))
+    @pytest.mark.parametrize("positions", [[1], [0, 2], [0, 2, 4]])
+    def test_regular_tensor_slice(self, positions):
+        """Positive strides use a view even when the transport can gather indexed rows."""
+        source = torch.arange(10).view(5, 2)
+        result = RdmaPayloadTransfer.prepare_shard(WriteBatch({"x": source}), positions)["x"]
+        torch.testing.assert_close(result, source[positions])
+        assert result.data_ptr() == source[positions[0]].data_ptr()
+
+    @pytest.mark.parametrize("positions", [[0, 2, 3], [3, 1, 0], [2, 1, 0]])
+    def test_irregular_tensor_fallback(self, positions):
+        """Without indexed writes, irregular or reversed positions produce a dense shard."""
+        source = torch.arange(8).view(4, 2)
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": source}), positions)["x"]
+        torch.testing.assert_close(result, source[positions])
+        assert result.is_contiguous()
 
     def test_non_tensor_stack(self):
         nts = NonTensorStack("a", "b", "c")
-        result = AsyncSimpleStorageManager._select_by_positions(nts, [1, 2])
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": nts}), [1, 2])["x"]
         assert isinstance(result, NonTensorStack)
         assert result.tolist() == ["b", "c"]
 
     def test_list(self):
         data = [{"x": 1}, {"x": 2}, {"x": 3}]
-        result = AsyncSimpleStorageManager._select_by_positions(data, [0, 2])
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": data}), [0, 2])["x"]
         assert result == [{"x": 1}, {"x": 3}]
 
     def test_numpy_array(self):
         arr = np.array([10, 20, 30])
-        result = AsyncSimpleStorageManager._select_by_positions(arr, [0, 2])
+        result = ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": arr}), [0, 2])["x"]
         np.testing.assert_array_equal(result, np.array([10, 30]))
 
-    def test_regular_tensor_single_element(self):
-        """Case 1: Single element selection returns a single-row view."""
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [1])
-        assert result.shape == (1, 2)
-        assert torch.equal(result, torch.tensor([[3.0, 4.0]]))
-
-    def test_regular_tensor_strided_slice(self):
-        """Case 2: Constant stride (step > 1) uses Python slicing for zero-copy view."""
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0], [9.0, 10.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2, 4])
-        # positions form constant stride of 2
-        expected = torch.tensor([[1.0, 2.0], [5.0, 6.0], [9.0, 10.0]])
-        assert torch.equal(result, expected)
-
-    def test_regular_tensor_irregular_indices_fallback(self):
-        """Case 3: Irregular indices fall back to index_select to avoid ZMQ frame fragmentation."""
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
-        # positions [0, 2, 3] have irregular gaps (2, then 1) - not constant stride
-        result = AsyncSimpleStorageManager._select_by_positions(t, [0, 2, 3])
-        expected = torch.tensor([[1.0, 2.0], [5.0, 6.0], [7.0, 8.0]])
-        assert torch.equal(result, expected)
-
-    def test_regular_tensor_irregular_reverse_order(self):
-        """Irregular indices in reverse order also falls back to index_select."""
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]])
-        result = AsyncSimpleStorageManager._select_by_positions(t, [3, 1, 0])
-        expected = torch.tensor([[7.0, 8.0], [3.0, 4.0], [1.0, 2.0]])
-        assert torch.equal(result, expected)
-
     def test_empty_positions_raises_error(self):
-        """Empty positions list should raise ValueError."""
-        t = torch.tensor([1.0, 2.0, 3.0])
         with pytest.raises(ValueError, match="No positions specified"):
-            AsyncSimpleStorageManager._select_by_positions(t, [])
-
-    def test_regular_tensor_negative_stride_rejected(self):
-        """Negative stride (reversed order) should fall back to index_select."""
-        t = torch.tensor([[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]])
-        # positions [2, 1, 0] have step = -1 (negative)
-        result = AsyncSimpleStorageManager._select_by_positions(t, [2, 1, 0])
-        expected = torch.tensor([[5.0, 6.0], [3.0, 4.0], [1.0, 2.0]])
-        assert torch.equal(result, expected)
+            ZmqPayloadTransfer.prepare_shard(WriteBatch({"x": torch.arange(3)}), [])
 
 
 class TestPackFieldValues:

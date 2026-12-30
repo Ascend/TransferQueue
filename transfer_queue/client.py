@@ -376,7 +376,8 @@ class AsyncTransferQueueClient:
                 become lists. Return a dict preserving field names, sample count,
                 and sample order, replacing entries with new values rather than
                 mutating input buffers in place. This can turn references such as
-                URLs into payloads.
+                URLs into payloads. Field order can vary across storage units.
+                Look up fields by name.
 
         Without metadata, start with an empty partition and submit the initial data
         in one batch to avoid overwriting unconsumed rows. Repeat rows with interleave

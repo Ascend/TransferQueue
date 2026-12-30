@@ -37,6 +37,7 @@ from transfer_queue.storage.payload_transfer.errors import TransferError
 from transfer_queue.storage.payload_transfer.rdma.client import RdmaClient, RdmaClientEngine
 from transfer_queue.storage.payload_transfer.rdma.config import RdmaSettings
 from transfer_queue.storage.payload_transfer.rdma.server import RdmaServer, RdmaServerEngine
+from transfer_queue.storage.payload_transfer.write_batch import WriteBatch
 from transfer_queue.utils.affinity_utils import (
     LocalAffinityPlan,
     plan_storage_unit_affinity,
@@ -148,6 +149,11 @@ class RdmaPayloadTransfer(PayloadTransfer):
             if self._client is None:
                 engine = self._build_client_engine()
                 self._client = RdmaClient(self._cfg, engine)
+
+    @staticmethod
+    def prepare_shard(batch: WriteBatch, positions: list[int]) -> dict[str, Any]:
+        """Defer irregular dense gathers until the codec writes the staging window."""
+        return batch.select(positions, indexed=True)
 
     async def request(
         self,
