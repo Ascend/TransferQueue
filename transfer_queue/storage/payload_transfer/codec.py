@@ -93,7 +93,11 @@ def _check_window(window: memoryview, offset: int, length: int, total: int) -> N
 
 
 def _window_bounds(ends: list[int], offset: int, length: int) -> tuple[int, int, int, int]:
-    """Locate a nonempty window's [first, stop) parts and bytes to trim at either end."""
+    """Locate ``[offset, offset + length)`` within strictly increasing exclusive ``ends``.
+
+    Returns ``(first, stop, skip, trim)``: parts ``[first, stop)`` overlap the window,
+    skipping ``skip`` leading bytes of ``first`` and ``trim`` trailing bytes of ``stop - 1``.
+    """
     first = bisect.bisect_right(ends, offset)
     stop = bisect.bisect_left(ends, offset + length, first) + 1
     skip = offset - (ends[first - 1] if first else 0)
@@ -102,7 +106,11 @@ def _window_bounds(ends: list[int], offset: int, length: int) -> tuple[int, int,
 
 
 def _row_bounds(offset: int, length: int, width: int) -> tuple[int, int, int, int, int]:
-    """Split a byte window into a partial first row, whole rows and a partial last row."""
+    """Split a ``length``-byte window at byte ``offset`` of a ``width``-byte row matrix.
+
+    Returns ``(first, skip, head, count, tail)``: ``head`` bytes from ``skip`` in row ``first``
+    (when ``head > 0``), followed by ``count`` complete rows, then ``tail`` leading bytes of the next row.
+    """
     first, skip = divmod(offset, width)
     head = min(width - skip, length) if skip else 0
     count, tail = divmod(length - head, width)
@@ -110,7 +118,11 @@ def _row_bounds(offset: int, length: int, width: int) -> tuple[int, int, int, in
 
 
 def _gather_rows(rows: torch.Tensor, offset: int, window: memoryview, indices: torch.Tensor | None = None) -> None:
-    """Pack dense rows in wire order directly into the staging window."""
+    """Copy ``[offset, offset + len(window))`` in wire row order from 2-D uint8 ``rows`` into ``window``.
+
+    When ``indices`` is None, ``rows`` is already sliced to the shard's rows; otherwise ``rows`` is
+    the full-batch byte matrix and ``indices`` maps wire row positions to batch row indices.
+    """
     width = rows.shape[1]
     first, skip, head, count, tail = _row_bounds(offset, len(window), width)
     if head:
@@ -186,11 +198,11 @@ class _ScatterSpan:
 
 
 class StreamMeta(TypedDict, total=False):
-    """Payload layout shared by planning and decoding. Tuple shapes avoid tracking a list per row."""
+    """Wire layout of the flat payload stream ``[0, total_bytes)``, in section order."""
 
-    frames: list[int]
-    strided: list[tuple[str, str, tuple[int, ...], int]]
-    tensor_lists: list[tuple[str, str, list[tuple[int, ...]], int]]
+    frames: list[int]  # byte length of each serial_utils frame
+    strided: list[tuple[str, str, tuple[int, ...], int]]  # (field, dtype_name, shape, nbytes)
+    tensor_lists: list[tuple[str, str, list[tuple[int, ...]], int]]  # (field, dtype_name, row_shapes, nbytes)
 
 
 class PayloadPlan:
@@ -198,6 +210,10 @@ class PayloadPlan:
 
     def __init__(self) -> None:
         self.layout = StreamMeta(frames=[], strided=[], tensor_lists=[])
+        # Parallel per-segment arrays over [0, total_bytes):
+        # - _sources: 1-D memoryview, 2-D strided uint8 Tensor, or deferred _IndexedRows
+        # - _offsets: starting byte offset inside _sources[i] (non-zero for JaggedColumn ranges)
+        # - _ends: strictly increasing exclusive stream end offsets
         self._sources: list[memoryview | torch.Tensor | _IndexedRows] = []
         self._offsets: list[int] = []
         self._ends: list[int] = []
@@ -428,6 +444,8 @@ class PayloadAssembler:
         self._strided_tensors: dict[str, torch.Tensor] = {}
         self._tensor_list_slabs: dict[str, list[tuple[torch.Tensor, list[tuple[int, ...]]]]] = {}
         self._direct_fields: set[str] = set()
+        # Parallel receive spans over [0, total_bytes); every target slice starts at offset 0:
+        # 1-D writable memoryview, 2-D strided Direct-GET uint8 Tensor, or Direct-GET _ScatterSpan.
         self._targets: list[memoryview | torch.Tensor | _ScatterSpan] = []
         self._ends: list[int] = []
         self.total_bytes = 0

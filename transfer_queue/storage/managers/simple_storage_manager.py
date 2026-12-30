@@ -44,7 +44,6 @@ from transfer_queue.storage.payload_transfer import (
     TransferError,
     TransferTimeout,
     WriteBatch,
-    regular_rows,
 )
 from transfer_queue.utils import serial_utils
 from transfer_queue.utils.common import log_heavy_operation
@@ -235,7 +234,11 @@ class _RoutedGetRequest(NamedTuple):
             return None
         # For aligned kv_link groups, write only slot 0 per group; OutputColumn.finish() broadcasts the rest.
         rows = tuple(row.output_positions[0] for row in self.rows)
-        positions = regular_rows(rows) or rows
+        # Compress equal-step positions into a range so the codec takes its O(1) 1-D/2-D slice path.
+        step = rows[1] - rows[0] if len(rows) > 1 else 1
+        positions: range | tuple[int, ...] = rows
+        if step > 0 and all(pos == rows[0] + i * step for i, pos in enumerate(rows)):
+            positions = range(rows[0], rows[-1] + 1, step)
         return {f: DirectTensorDestination(columns[f], positions) for f in fields}
 
 

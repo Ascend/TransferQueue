@@ -170,11 +170,21 @@ async def _run_copy_on_lease(
 
 
 def _prepare_put(
-    params: dict[str, Any], send: dict[str, Any], inline_threshold: int
+    params: dict[str, Any], fields: dict[str, Any], inline_threshold: int
 ) -> tuple[bytes, PayloadPlan, bytes | None]:
-    """Build the plan and gather small payloads in the same copy worker."""
+    """Encode control params, build the send plan, and pre-pack small inline payloads on a copy worker.
+
+    Args:
+        params: Control-plane ``RequestHeader.params`` (e.g. ``global_indexes``, callback bytes, ``merge_plan``).
+        fields: Per-SU field dictionary returned by ``prepare_shard`` (or preselected fields).
+        inline_threshold: Max payload size in bytes sent inline inside ``PutReq`` rather than via RDMA windows.
+
+    Returns:
+        ``(params_bytes, plan, inline_bytes)`` where ``inline_bytes`` holds the packed payload when
+        ``plan.total_bytes <= inline_threshold``, or ``None`` when ``plan`` will stream through RDMA slots.
+    """
     params_bytes = encode_bytes(params)
-    plan = prepare_payload_plan(send)
+    plan = prepare_payload_plan(fields)
     if plan.total_bytes > inline_threshold:
         return params_bytes, plan, None
     try:

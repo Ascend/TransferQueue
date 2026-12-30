@@ -38,7 +38,7 @@ from .errors import (
 )
 from .mooncake_te import MooncakeTEPayloadTransfer
 from .nixl import NixlPayloadTransfer
-from .write_batch import WriteBatch, regular_rows
+from .write_batch import WriteBatch
 from .zmq import ZmqPayloadTransfer
 
 __all__ = [
@@ -62,5 +62,4 @@ __all__ = [
     "TransferTimeout",
     "WriteBatch",
     "ZmqPayloadTransfer",
-    "regular_rows",
 ]

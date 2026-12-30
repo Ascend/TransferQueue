@@ -13,7 +13,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Select one shard of a PUT or UPDATE without materializing rows the codec can gather."""
+"""Per-SU row selection for SimpleStorage PUT and UPDATE requests.
+
+Evenly spaced row positions become zero-copy slice views. Irregular dense CPU
+columns can either be gathered up front (ZMQ) or deferred via ``_IndexedRows``
+until an RDMA copy worker writes into a staging window.
+"""
 
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -27,8 +32,8 @@ from transfer_queue.utils.serial_utils import is_plain_cpu_tensor
 from transfer_queue.utils.tensor_utils import JaggedColumn
 
 
-def regular_rows(rows: Sequence[int]) -> range | None:
-    """Return the positive-stride range shared by reads and writes, if one exists."""
+def _regular_rows(rows: Sequence[int]) -> range | None:
+    """Return a positive-stride ``range`` when ``rows`` is evenly spaced, else ``None``."""
     if not rows:
         raise ValueError("No positions specified for selection.")
     step = rows[1] - rows[0] if len(rows) > 1 else 1
@@ -42,7 +47,12 @@ def regular_rows(rows: Sequence[int]) -> range | None:
 
 @dataclass(slots=True)
 class _IndexedRows:
-    """One dense shard. Indices are shared across fields and the byte matrix across shards."""
+    """Deferred gather descriptor for one irregular dense CPU column routed to one SU.
+
+    ``tensor`` provides the original dtype and trailing row shape, ``indices`` is the
+    1-D int64 row index tensor shared across fields in this SU shard, and ``matrix``
+    is the ``(batch_rows, row_bytes)`` uint8 view shared across all SU shards.
+    """
 
     tensor: torch.Tensor
     indices: torch.Tensor
@@ -50,7 +60,11 @@ class _IndexedRows:
 
 
 class WriteBatch:
-    """Keep dense byte views local to one PUT or UPDATE across all its shards."""
+    """Prepared columns for one PUT or UPDATE call, sliced per target SU via ``select()``.
+
+    Caches ``(batch_rows, row_bytes)`` uint8 views in ``_matrices`` so irregular RDMA
+    shards reuse one byte view per dense column across SUs.
+    """
 
     def __init__(self, fields: dict[str, Any]):
         self._fields = fields
@@ -59,7 +73,7 @@ class WriteBatch:
     def select(self, positions: list[int], *, indexed: bool = False) -> dict[str, Any]:
         """Select the rows routed to one storage unit, in request order."""
         shard: dict[str, Any] = {}
-        rows = regular_rows(positions)
+        rows = _regular_rows(positions)
         matrices = self._matrices
         indices = None
         for name, value in self._fields.items():
