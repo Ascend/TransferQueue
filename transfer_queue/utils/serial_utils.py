@@ -1,4 +1,4 @@
-# Copyright 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
+# Copyright 2025 Huawei Technologies Co., Ltd.
 # Copyright 2025 The TransferQueue Team
 # Copyright 2025 The vLLM project
 #

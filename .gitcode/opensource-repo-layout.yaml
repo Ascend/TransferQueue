@@ -1,0 +1,4 @@
+project: Ascend/TransferQueue
+directories:
+  - path: "./transfer_queue/"
+    type: source

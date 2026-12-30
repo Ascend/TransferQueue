@@ -4,45 +4,47 @@
 
 It builds directly on `transfer_queue.utils.serial_utils` so SimpleStorage keeps one canonical serialization format while avoiding intermediate full-payload copies on hot CPU tensor paths.
 
-## End-to-End Data Flow
+## End-to-End Data Flow and Host Copy Count
 
-Each transfer pairs a `PayloadPlan` on the sender with a `PayloadAssembler` on the receiver, with roles reversed between writes (`Client → SU`) and reads (`SU → Client`):
+Each transfer pairs a `PayloadPlan` on the sender with a `PayloadAssembler` on the receiver. Because RDMA operates on pre-registered staging pools (`RegisteredBufferPool`) rather than registering user tensors per RPC, **2 host copies (`source → sender slot` and `receiver slot → destination`) + 1 RDMA DMA** is the minimum for any windowed transfer; solid arrows show the **2-copy fast paths**, and dashed arrows show where fallback layouts add a **3rd host copy**.
+
+**1. `PUT` / `UPDATE` (`Client → StorageUnit`)**
 
 ```mermaid
-flowchart TB
-    subgraph PUT["PUT / UPDATE (Client sends → StorageUnit receives)"]
-        direction LR
-        C_Plan["Client · PayloadPlan<br/>frames / strided / _IndexedRows / JaggedColumn"]
-        C_Slot1["Client RDMA Slot<br/>(32 MiB default)"]
-        SU_Win1["SU Staging Window<br/>(32 MiB default)"]
-        SU_Asm["SU · PayloadAssembler<br/>frames / dense tensor / 16 MiB slabs → finish()"]
+flowchart LR
+    In["Client TensorDict"]
+    Tmp["Temp CPU Tensor<br/>(eager index_select / .contiguous / .cpu)"]
+    CSlot["Client RDMA Slot<br/>(32 MiB)"]
+    SWin["SU Staging Window<br/>(32 MiB)"]
+    Out["SU StorageUnitData<br/>dense Tensor or 16 MiB slab views"]
 
-        C_Plan -->|"write_slice()"| C_Slot1 ==>|"RDMA WRITE"| SU_Win1 -->|"consume_slice()"| SU_Asm
-    end
+    In -->|"Fast path (2 copies total)<br/>Copy 1: write_slice()<br/>frames / strided / _IndexedRows / JaggedColumn"| CSlot
+    In -.->|"Fallback (3 copies total)<br/>Extra copy: materialize"| Tmp
+    Tmp -.->|"Copy 2: write_slice()"| CSlot
+    CSlot ==>|"RDMA WRITE"| SWin
+    SWin -->|"Final copy: consume_slice()<br/>finish() zero-copy views"| Out
+```
 
-    subgraph GET["GET (StorageUnit sends → Client receives)"]
-        direction LR
-        SU_Plan["SU · PayloadPlan<br/>frames / merged list[Tensor] runs"]
-        SU_Win2["SU Staging Window<br/>(32 MiB default)"]
-        C_Slot2["Client RDMA Slot<br/>(32 MiB default)"]
-        C_Asm["Client · PayloadAssembler(destinations=...)<br/>OutputColumn (Direct-GET) or slabs → finish_get()"]
+**2. `GET` (`StorageUnit → Client`)**
 
-        SU_Plan -->|"write_slice()"| SU_Win2 ==>|"RDMA READ (client-initiated)"| C_Slot2 -->|"consume_slice()"| C_Asm
-    end
+```mermaid
+flowchart LR
+    SIn["SU StorageUnitData<br/>stored row tensors"]
+    SWin["SU Staging Window<br/>(32 MiB)"]
+    CSlot["Client RDMA Slot<br/>(32 MiB)"]
+    Direct["OutputColumn.buffer"]
+    Slabs["Temp 16 MiB Slabs"]
+    Out["Client TensorDict"]
+
+    SIn -->|"Copy 1: write_slice()<br/>frames / merged list[Tensor]"| SWin
+    SWin ==>|"RDMA READ"| CSlot
+    CSlot -->|"Direct-GET fast path (2 copies total)<br/>Copy 2: consume_slice()"| Direct
+    Direct -->|"finish() zero-copy wrap"| Out
+    CSlot -.->|"Slab fallback (3 copies total)<br/>Copy 2: consume_slice()"| Slabs
+    Slabs -.->|"Extra Copy 3: stack / as_nested_tensor<br/>data_parser / multi-dim ragged / kv_link / drift"| Out
 ```
 
 Payloads up to `inline_threshold` (`64 KiB` by default) ride inside the TCP signaling message and skip the RDMA slot/window while using the same `PayloadPlan` and `PayloadAssembler` endpoints.
-
-### End-to-End Host Copy Count
-
-Because RDMA operates on pre-registered staging pools (`RegisteredBufferPool`) rather than registering user tensors per RPC, **2 host copies (`source → sender slot` and `receiver slot → destination`) + 1 RDMA DMA** is the minimum for any windowed transfer. All hot tensor paths hit this 2-copy floor; only fallback layouts add a 3rd host copy:
-
-| Operation & Path | Sender Host Copies | Network | Receiver Host Copies | Total Host Copies |
-|---|---:|---|---:|---:|
-| **`PUT` / `UPDATE` fast paths** (contiguous `frames`, `strided` slice, `_IndexedRows`, `JaggedColumn`) | **1** (`TensorDict` → Client Slot) | 1 RDMA `WRITE` | **1** (SU Window → SU dense tensor or `16 MiB` slab; `StorageUnitData` stores zero-copy row views) | **2** |
-| **`PUT` / `UPDATE` fallback layouts** (irregular non-contiguous CPU views e.g. `x[:, ::2]`, non-jagged `NestedTensor`, GPU tensors) | **2** (eager `index_select` / `.contiguous()` / `.cpu()`, then → Client Slot) | 1 RDMA `WRITE` | **1** (SU Window → SU tensor or `16 MiB` slab) | **3** |
-| **`GET` Direct-GET fast path** (scalars, uniform dense, or leading-dim ragged bound to `OutputColumn`) | **1** (`StorageUnitData` rows → SU Window) | 1 RDMA `READ` | **1** (Client Slot → preallocated `OutputColumn.buffer`, wrapped zero-copy by `finish()`) | **2** |
-| **`GET` slab fallback** (`data_parser`, multi-dim ragged `(C, H_i, W_i)`, irregular/ragged `kv_link`, `(1,)` schema ambiguity, or SU schema drift) | **1** (`StorageUnitData` rows → SU Window) | 1 RDMA `READ` | **2** (Client Slot → `16 MiB` slabs, then `torch.stack` / `as_nested_tensor` repack into final `TensorDict` column) | **3** |
 
 ### Upstream Inputs to `codec.py`
 
