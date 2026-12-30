@@ -15,7 +15,7 @@
 
 import os
 
-from .aux_output import AUX_HIDDEN_SLOT, AUX_SLOT, AUX_TEACHER_HIDDEN_SLOT, AUX_TEACHER_SLOT, AuxRef
+from .aux_output import AuxRef
 from .client import TransferQueueClient
 from .controller import PUBLIC_PARTITION
 from .dataloader import StreamingDataLoader, StreamingDataset
@@ -102,10 +102,6 @@ __all__ = (
         "async_kv_clear_unlinked_public",
         "async_kv_update",
         "KVBatchMeta",
-        "AUX_SLOT",
-        "AUX_TEACHER_SLOT",
-        "AUX_HIDDEN_SLOT",
-        "AUX_TEACHER_HIDDEN_SLOT",
         "AuxRef",
         "PUBLIC_PARTITION",
     ]

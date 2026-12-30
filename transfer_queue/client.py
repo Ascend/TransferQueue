@@ -465,7 +465,7 @@ class AsyncTransferQueueClient:
         if public_rows and not inserted:
             await self._check_public_write(public_rows)
 
-        if self._aux_client is not None and any(slot in data_fields for slot in aux_output.SLOT_FIELDS):
+        if self._aux_client is not None and any(slot in data_fields for slot in self._aux_client.slots):
             return await aux_output.put_with_aux(self, data, metadata, data_parser=data_parser)
 
         with limit_pytorch_auto_parallel_threads(
@@ -641,7 +641,7 @@ class AsyncTransferQueueClient:
         """Delete payloads using the controller's complete deletion metadata."""
         for metadata in batches:
             if self._aux_client is not None and not isinstance(self.storage_manager, AsyncSimpleStorageManager):
-                metadata = aux_output.strip_virtual_fields(metadata)
+                metadata = self._aux_client.strip_virtual_fields(metadata)
             # Only the controller can confirm that a row has no stored fields.
             # SimpleStorage must still remove its rows, even when they have no fields.
             if not metadata.field_names and isinstance(self.storage_manager, KVStorageManager):
@@ -867,7 +867,7 @@ class AsyncTransferQueueClient:
             metadata = response_msg.body.get("metadata", BatchMeta.empty())
             if self._aux_client is None or not resolve_aux:
                 return metadata
-            return aux_output.normalize_kv_meta(metadata)
+            return self._aux_client.normalize_kv_meta(metadata)
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}] Failed in async_kv_retrieve_meta: {e}") from e
 
@@ -894,11 +894,11 @@ class AsyncTransferQueueClient:
         reader sees a ready field whose value is gone.
         """
         if self._aux_client is not None:
-            fields = aux_output.expand_clear_fields(fields)
+            fields = self._aux_client.expand_clear_fields(fields)
         metadata = await self._kv_clear_fields_in_controller(keys, partition_id, fields)
         if metadata.size > 0:
             if self._aux_client is not None:
-                metadata = aux_output.strip_virtual_fields(metadata)
+                metadata = self._aux_client.strip_virtual_fields(metadata)
                 if not metadata.field_names:
                     return
             await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
@@ -1009,7 +1009,7 @@ class AsyncTransferQueueClient:
         ready = response.body["ready"]
         if self._aux_client is None or not resolve_aux:
             return ready
-        return aux_output.map_exists_fields(ready)
+        return self._aux_client.map_exists_fields(ready)
 
     async def async_kv_link(
         self,

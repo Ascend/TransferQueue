@@ -40,22 +40,6 @@ if TYPE_CHECKING:
 
 logger = get_logger(__name__)
 
-AUX_SLOT = "__aux__"
-AUX_TEACHER_SLOT = "__aux_teacher__"
-AUX_HIDDEN_SLOT = "__aux_hidden__"
-AUX_TEACHER_HIDDEN_SLOT = "__aux_teacher_hidden__"
-
-# slot -> {tq_field_name: (vllm_field_name, target_dtype or None to preserve stored dtype)}
-_SLOT_SPECS: dict[str, dict[str, tuple[str, torch.dtype | None]]] = {
-    AUX_SLOT: {"routed_experts": ("routed_experts", torch.int16)},
-    AUX_TEACHER_SLOT: {
-        "teacher_ids": ("topk_token_ids", torch.int32),
-        "teacher_logprobs": ("topk_logprobs", torch.float32),
-    },
-    AUX_HIDDEN_SLOT: {"hidden_states": ("hidden_states", None)},
-    AUX_TEACHER_HIDDEN_SLOT: {"teacher_hidden_states": ("hidden_states", None)},
-}
-SLOT_FIELDS: dict[str, tuple[str, ...]] = {slot: tuple(fields) for slot, fields in _SLOT_SPECS.items()}
 _VIRTUAL_FIELD_SCHEMA: dict[str, Any] = {
     "dtype": None,
     "shape": None,
@@ -70,6 +54,7 @@ _OBJECTS_PER_BATCH = 64
 
 class AuxSegment(NamedTuple):
     """Contiguous auxiliary object-store blocks sharing one directory prefix."""
+
     dir_prefix: str
     names: tuple[str, ...]
     lengths: tuple[int, ...]
@@ -78,6 +63,7 @@ class AuxSegment(NamedTuple):
 @dataclass(frozen=True, slots=True)
 class AuxRef:
     """Compact object-store reference for a sample's auxiliary-output spans."""
+
     seq_len: int
     start: int
     segments: tuple[AuxSegment, ...]
@@ -127,6 +113,7 @@ class AuxRef:
         return (first_segment.dir_prefix + first_segment.names[0], self.start, self.start + 1)
 
     def remap_directories(self, directory_map: Mapping[str, str]) -> AuxRef:
+        """Return a new reference with segment prefixes mapped to the restored object directories."""
         return AuxRef(
             seq_len=self.seq_len,
             start=self.start,
@@ -174,6 +161,9 @@ class AuxStoreClient:
     def __init__(self, config: DictConfig, client_id: str) -> None:
         self.config = config
         self.client_id = client_id
+        slots = OmegaConf.to_container(config.slots, resolve=True)
+        assert isinstance(slots, dict)
+        self.slots: dict[str, dict[str, str]] = slots
         self._store: Any = None
         self._lock = threading.Lock()
         self._field_schemas: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}
@@ -206,9 +196,9 @@ class AuxStoreClient:
         from vllm.distributed.aux_output_connector.object_store import read_aux_fields_batch
 
         store = self.get_store()
-        slot_specs = _SLOT_SPECS[slot]
-        selected_fields = [(name, *slot_specs[name]) for name in field_names]
-        vllm_fields = [vllm_name for _, vllm_name, _ in selected_fields]
+        slot_fields = self.slots[slot]
+        selected_fields = [(name, slot_fields[name]) for name in field_names]
+        vllm_fields = [vllm_name for _, vllm_name in selected_fields]
         spans_by_row = [reference.to_spans() for reference in references]
         non_empty_spans = [spans for spans in spans_by_row if spans]
 
@@ -217,7 +207,7 @@ class AuxStoreClient:
             # A padding-only first batch still needs the trailing dimensions of each field.
             probed = read_aux_fields_batch(store, non_empty_spans or [[references[0].probe_span()]], vllm_fields)
             first_row = probed[0][0]
-            for name, vllm_name, _ in selected_fields:
+            for name, vllm_name in selected_fields:
                 tensor = first_row[vllm_name]
                 self._field_schemas[name] = (tuple(tensor.shape[1:]), tensor.dtype)
             if non_empty_spans:
@@ -227,22 +217,12 @@ class AuxStoreClient:
         offsets = torch.tensor([0, *sequence_lengths], dtype=torch.int64, device="cpu").cumsum(0)
         total_tokens = int(offsets[-1].item())
 
-        can_read_directly = not fetched_rows
-        for name, _, target_dtype in selected_fields:
-            _, stored_dtype = self._field_schemas[name]
-            if target_dtype not in (None, stored_dtype) and (stored_dtype, target_dtype) != (torch.uint16, torch.int16):
-                can_read_directly = False
-                break
-        if non_empty_spans and not can_read_directly and not fetched_rows:
-            fetched_rows = [
-                row_fields for row_fields, _, _ in read_aux_fields_batch(store, non_empty_spans, vllm_fields)
-            ]
-
         buffers: dict[str, torch.Tensor] = {}
-        direct_targets: list[dict[str, torch.Tensor]] = [{} for _ in non_empty_spans] if can_read_directly else []
-        for name, vllm_name, target_dtype in selected_fields:
+        direct_targets: list[dict[str, torch.Tensor]] = [] if fetched_rows else [{} for _ in non_empty_spans]
+        for name, vllm_name in selected_fields:
             tail_shape, stored_dtype = self._field_schemas[name]
-            tq_dtype = target_dtype or stored_dtype
+            # PyTorch jagged NestedTensor does not implement uint16 kernels.
+            tq_dtype = torch.int16 if stored_dtype == torch.uint16 else stored_dtype
             buffer = torch.empty((total_tokens, *tail_shape), dtype=tq_dtype, device="cpu")
             buffers[name] = buffer
             targets = []
@@ -257,7 +237,7 @@ class AuxStoreClient:
                     sample[end:].zero_()
                 targets.append(sample[start:end])
 
-            if can_read_directly:
+            if direct_targets:
                 for target_row, target in zip(direct_targets, targets, strict=True):
                     target_row[vllm_name] = target if stored_dtype == tq_dtype else target.view(stored_dtype)
             else:
@@ -283,45 +263,53 @@ class AuxStoreClient:
                 self._store = None
         self._field_schemas.clear()
 
+    def resolved_field_schema(self, slots: Iterable[str]) -> dict[str, dict[str, Any]]:
+        """Return the field schema exposed by the requested auxiliary slots."""
+        return {name: dict(_VIRTUAL_FIELD_SCHEMA) for slot in slots for name in self.slots[slot]}
 
-def strip_virtual_fields(metadata: BatchMeta) -> BatchMeta:
-    """Remove virtual auxiliary slots before clearing physical storage backends."""
-    physical_fields = [field_name for field_name in metadata.field_names if field_name not in SLOT_FIELDS]
-    return metadata.select_fields(physical_fields) if len(physical_fields) != len(metadata.field_names) else metadata
+    def strip_virtual_fields(self, metadata: BatchMeta) -> BatchMeta:
+        """Remove virtual auxiliary slots before clearing physical storage backends."""
+        physical_fields = [field_name for field_name in metadata.field_names if field_name not in self.slots]
+        if len(physical_fields) == len(metadata.field_names):
+            return metadata
+        return metadata.select_fields(physical_fields)
 
+    def expand_clear_fields(self, fields: list[str]) -> list[str]:
+        """Include backing virtual slots when all resolved fields of a slot are cleared."""
+        field_set = set(fields)
+        extra_slots = [
+            slot
+            for slot, slot_fields in self.slots.items()
+            if slot not in field_set and field_set.issuperset(slot_fields)
+        ]
+        return [*fields, *extra_slots]
 
-def expand_clear_fields(fields: list[str]) -> list[str]:
-    """Include backing virtual slots when all resolved fields of a slot are cleared."""
-    field_set = set(fields)
-    extra_slots = [slot for slot, names in SLOT_FIELDS.items() if slot not in field_set and field_set.issuperset(names)]
-    return [*fields, *extra_slots]
+    def map_exists_fields(self, ready: dict[str, list[str]]) -> dict[str, list[str]]:
+        """Expand stored virtual slot names into their resolved TransferQueue field names."""
+        return {
+            key: sorted(
+                {
+                    resolved_name
+                    for name in stored_fields
+                    for resolved_name in (self.slots[name] if name in self.slots else (name,))
+                }
+            )
+            for key, stored_fields in ready.items()
+        }
 
+    def normalize_kv_meta(self, metadata: BatchMeta) -> BatchMeta:
+        """Replace virtual slot schemas in ``metadata`` with resolved TransferQueue field schemas."""
+        if metadata.size == 0:
+            return metadata
 
-def map_exists_fields(ready: dict[str, list[str]]) -> dict[str, list[str]]:
-    """Expand stored virtual slot names into their resolved TransferQueue field names."""
-    return {
-        key: sorted({tq_name for name in stored_fields for tq_name in SLOT_FIELDS.get(name, (name,))})
-        for key, stored_fields in ready.items()
-    }
-
-
-def _resolved_field_schema(slots: Iterable[str]) -> dict[str, dict[str, Any]]:
-    return {name: dict(_VIRTUAL_FIELD_SCHEMA) for slot in slots for name in SLOT_FIELDS[slot]}
-
-
-def normalize_kv_meta(metadata: BatchMeta) -> BatchMeta:
-    """Replace virtual slot schemas in ``metadata`` with resolved TransferQueue field schemas."""
-    if metadata.size == 0:
+        slots = [slot for slot in self.slots if slot in metadata.field_schema]
+        if slots:
+            # A read must preserve readiness and links, unlike apply_field_schema on a write.
+            for slot in slots:
+                del metadata.field_schema[slot]
+            metadata.field_schema.update(self.resolved_field_schema(slots))
+            metadata._field_names = sorted(metadata.field_schema)
         return metadata
-
-    slots = [slot for slot in SLOT_FIELDS if slot in metadata.field_schema]
-    if slots:
-        # A read must preserve readiness and links, unlike apply_field_schema on a write.
-        for slot in slots:
-            del metadata.field_schema[slot]
-        metadata.field_schema.update(_resolved_field_schema(slots))
-        metadata._field_names = sorted(metadata.field_schema)
-    return metadata
 
 
 async def put_with_aux(
@@ -332,8 +320,10 @@ async def put_with_aux(
     data_parser: Callable[[Any], Any] | None = None,
 ) -> BatchMeta:
     """Write physical columns first, then publish auxiliary references and sample tags."""
+    aux_client = client._aux_client
+    assert aux_client is not None
     data_fields = data.keys()
-    slot_schema = {slot: dict(_VIRTUAL_FIELD_SCHEMA) for slot in SLOT_FIELDS if slot in data_fields}
+    slot_schema = {slot: dict(_VIRTUAL_FIELD_SCHEMA) for slot in aux_client.slots if slot in data_fields}
 
     # Encode all references before the first storage write.
     reference_metadata_by_index: dict[int, dict[str, Any]] = {index: {} for index in metadata.global_indexes}
@@ -369,7 +359,7 @@ async def put_with_aux(
         metadata.field_schema.pop(slot, None)
     if regular_data is not None:
         metadata = metadata.add_fields(regular_data)
-    return metadata.apply_field_schema(_resolved_field_schema(slot_schema), set_all_ready=True)
+    return metadata.apply_field_schema(aux_client.resolved_field_schema(slot_schema), set_all_ready=True)
 
 
 async def get_with_aux(
@@ -383,8 +373,8 @@ async def get_with_aux(
     aux_fields: set[str] = set()
     has_backend_meta = bool(metadata._custom_backend_meta)
 
-    for slot, field_names in SLOT_FIELDS.items():
-        selected_names = [name for name in field_names if name in metadata.field_schema]
+    for slot, field_specs in aux_client.slots.items():
+        selected_names = [name for name in field_specs if name in metadata.field_schema]
         raw_references_requested = slot in metadata.field_schema
         if not selected_names and not raw_references_requested:
             continue
@@ -426,6 +416,8 @@ async def _collect_aux_references(
     client: AsyncTransferQueueClient,
 ) -> tuple[list[str], dict[tuple[str, str], list[tuple[int, AuxRef]]]]:
     """Collect distinct object keys in first-seen order and live references grouped by (partition, slot)."""
+    aux_client = client._aux_client
+    assert aux_client is not None
     object_keys: dict[str, None] = {}
     rows_by_slot: dict[tuple[str, str], list[tuple[int, AuxRef]]] = {}
     partitions = await client.async_kv_list()
@@ -436,7 +428,7 @@ async def _collect_aux_references(
         # KV metadata only includes fields shared by every key in the batch.
         keys_by_slots: dict[tuple[str, ...], list[str]] = {}
         for key, fields in ready.items():
-            slots = tuple(slot for slot in SLOT_FIELDS if slot in fields)
+            slots = tuple(slot for slot in aux_client.slots if slot in fields)
             if slots:
                 keys_by_slots.setdefault(slots, []).append(key)
 

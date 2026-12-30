@@ -30,6 +30,10 @@ import transfer_queue as tq
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.utils.serial_utils import decode, encode
 
+ROUTES_SLOT = "__routes__"
+TOPK_SLOT = "__topk__"
+HIDDEN_SLOT = "__hidden__"
+
 
 @pytest.fixture(scope="module")
 def ray_cluster():
@@ -58,10 +62,10 @@ def test_aux_ref_segments_and_msgpack():
         global_indexes=[0],
         partition_ids=["train"],
         field_schema={},
-        _custom_backend_meta=[{tq.AUX_SLOT: reference.to_meta()}],
+        _custom_backend_meta=[{ROUTES_SLOT: reference.to_meta()}],
     )
     restored = decode(encode({"metadata": metadata}))["metadata"]
-    assert tq.AuxRef.from_meta(restored._custom_backend_meta[0][tq.AUX_SLOT]) == reference
+    assert tq.AuxRef.from_meta(restored._custom_backend_meta[0][ROUTES_SLOT]) == reference
 
 
 def test_aux_output_kv_and_checkpoint_roundtrip(ray_cluster, tmp_path, monkeypatch):
@@ -131,15 +135,20 @@ def test_aux_output_kv_and_checkpoint_roundtrip(ray_cluster, tmp_path, monkeypat
                     "object_store": "pkg.CustomStore",
                     "object_store_extra_config": {"bucket": "aux-test"},
                     "restore_key_prefix": "new/",
+                    "slots": {
+                        ROUTES_SLOT: {"routed_experts": "routed_experts"},
+                        TOPK_SLOT: {"teacher_ids": "topk_token_ids", "teacher_logprobs": "topk_logprobs"},
+                        HIDDEN_SLOT: {"hidden_states": "hidden_states"},
+                    },
                 }
             },
         )
     )
     try:
         references = {
-            tq.AUX_SLOT: tq.AuxRef.from_spans([("v1/aa", 0, 2), ("v2/tail-1", 2, 3)], seq_len=4),
-            tq.AUX_TEACHER_SLOT: tq.AuxRef.from_spans([("teacher/bb", 1, 3)], seq_len=4),
-            tq.AUX_HIDDEN_SLOT: tq.AuxRef.from_spans([("hidden/cc", 0, 4)], seq_len=4),
+            ROUTES_SLOT: tq.AuxRef.from_spans([("v1/aa", 0, 2), ("v2/tail-1", 2, 3)], seq_len=4),
+            TOPK_SLOT: tq.AuxRef.from_spans([("teacher/bb", 1, 3)], seq_len=4),
+            HIDDEN_SLOT: tq.AuxRef.from_spans([("hidden/cc", 0, 4)], seq_len=4),
         }
         keys = ["sample", "pad"]
         fields = TensorDict({"score": torch.ones(2, 1)}, batch_size=[2])

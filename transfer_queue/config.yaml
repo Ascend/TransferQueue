@@ -7,15 +7,18 @@ metrics:
   # HTTP port for /metrics endpoint (0 = auto-assign free port)
   port: 0
 
-# External vLLM AuxObjectStore for routing, teacher, or hidden-state outputs.
+# External vLLM AuxObjectStore for auxiliary outputs.
 aux_object_store:
   enable: false
   # "mooncake" or a qualified AuxObjectStore class name.
   object_store: mooncake
   # Keyword arguments forwarded to AuxObjectStore.create(**object_store_extra_config).
   object_store_extra_config: {}
-  # Run-unique prefix for staging checkpoint-restored objects (auto-filled on init when null).
+  # The higher-level framework injects both fields.
+  # If restore_key_prefix is unset, TransferQueue generates a unique prefix for restored objects during init.
+  # Each slot maps TQ fields to object-store arrays as {slot: {tq_field: source_field}}.
   restore_key_prefix: null
+  slots: {}
 
 controller:
   # Select python or rust.
