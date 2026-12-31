@@ -87,6 +87,8 @@ class PartitionIndexManager:
 
         # Global index counter for allocating new indexes
         self.global_index_counter = 0
+        # One reference for the row (including reservations) and one per outstanding storage clear.
+        self._refs = np.zeros(0, dtype=np.uint16)
 
         # Track all active indexes
         self.allocated_indexes = set()
@@ -150,22 +152,36 @@ class PartitionIndexManager:
             loads[unit] += 1
             indexes.append(idx)
 
+        if self.global_index_counter > self._refs.size:
+            self._refs.resize(max(self.global_index_counter, self._refs.size * 2), refcheck=False)
+        self._refs[indexes] = 1
         self.allocated_indexes.update(indexes)
         # Record partition-index relationship
         self.partition_to_indexes[partition_id].update(indexes)
 
         return indexes
 
-    def _reuse(self, partition_id, indexes) -> None:
-        loads = self.unit_loads.get(partition_id)
-        for idx in indexes:
+    def retain(self, batches: dict[str, np.ndarray]) -> None:
+        """Retain each unique marked index until this storage operation finishes."""
+        for indexes in batches.values():
+            if np.any(self._refs[indexes] == np.iinfo(np.uint16).max):
+                raise OverflowError("Too many overlapping clears for one index")
+        for indexes in batches.values():
+            self._refs[indexes] += 1
+
+    def release(self, indexes: np.ndarray) -> None:
+        """Only the last release can put an index back in its unit's FIFO."""
+        remaining = self._refs[indexes]
+        if np.any(remaining == 0):
+            raise RuntimeError("Releasing an index with no outstanding references")
+        remaining -= 1
+        self._refs[indexes] = remaining
+        for idx in indexes[remaining == 0].tolist():
             self.reusable_by_unit[idx % self.num_storage_units].append(idx)
-            if loads is not None:
-                loads[idx % self.num_storage_units] -= 1
 
     def release_partition(self, partition_id) -> list[int]:
         """
-        Release all global_indexes of the specified partition, adding them to reusable pool.
+        Drop the partition's ownership of its global indexes. In-flight clears still hold their references.
 
         Args:
             partition_id: Partition ID
@@ -173,23 +189,15 @@ class PartitionIndexManager:
         Returns:
             list: List of released global_indexes
         """
-        if partition_id in self.partition_to_indexes:
-            indexes = self.partition_to_indexes.pop(partition_id)
-
-            # Add released indexes to reusable pool
-            self._reuse(partition_id, indexes)
-            self.unit_loads.pop(partition_id, None)
-
-            # Remove these indexes from allocated_indexes
-            for idx in indexes:
-                self.allocated_indexes.discard(idx)
-
-            return list(indexes)
-        return []
+        indexes = list(self.partition_to_indexes.pop(partition_id, ()))
+        self.unit_loads.pop(partition_id, None)
+        self.allocated_indexes.difference_update(indexes)
+        self.release(np.asarray(indexes, dtype=np.intp))
+        return indexes
 
     def release_indexes(self, partition_id: str, indexes_to_release: list[int]):
         """
-        Release specific global_indexes for a partition, adding them to reusable pool.
+        Drop the ownership of specific indexes, deferring reuse until all clears finish.
 
         Args:
             partition_id: Partition ID
@@ -204,7 +212,10 @@ class PartitionIndexManager:
             raise ValueError("Some indexes to release do not belong to the specified partition.")
 
         partition_indexes.difference_update(indexes_to_release)
-        self._reuse(partition_id, indexes_to_release)
+        loads = self.unit_loads[partition_id]
+        for idx in indexes_to_release:
+            loads[idx % self.num_storage_units] -= 1
+        self.release(np.asarray(indexes_to_release, dtype=np.intp))
         self.allocated_indexes.difference_update(indexes_to_release)
 
         # If partition has no more indexes, remove it from the mapping
@@ -1147,6 +1158,14 @@ class PartitionMetaView:
         return f"PartitionMetaView(partition_id={self._partition_id!r})"
 
 
+@dataclass
+class _PendingClear:
+    # Capture exactly what storage was asked to delete. Another clear can remove the rows first.
+    indexes: dict[str, np.ndarray]
+    partition_id: str | None = None
+    fields_only: bool = False
+
+
 @ray.remote(num_cpus=1)
 class TransferQueueController:
     """
@@ -1186,6 +1205,8 @@ class TransferQueueController:
 
         # Partition-GlobalIndex management
         self.index_manager = PartitionIndexManager()  # partition_id -> global_indexes
+        self._next_clear_id = 0
+        self._pending_clears: dict[int, _PendingClear] = {}
 
         # Connected storage managers tracking
         self._connected_storage_managers: set[str] = set()
@@ -1905,38 +1926,21 @@ class TransferQueueController:
         combined.sort(key=itemgetter(0))
 
         for partition_id, group in groupby(combined, key=itemgetter(0)):
-            partition = self._get_partition(partition_id)
-            if not partition:
-                logger.info(
-                    f"[{self.controller_id}]: Trying to clear data in a non-existent partition {partition_id}. "
-                    f"Skipping operation for this partition."
-                )
-                continue
+            self._clear_rows(partition_id, [idx for _, idx in group], clear_consumption)
 
-            global_indexes_to_clear = [idx for _, idx in group]
-            existing_global_indexes = partition.global_indexes
-            non_existent_global_indexes = set(global_indexes_to_clear) - existing_global_indexes
-            if non_existent_global_indexes:
-                logger.info(
-                    f"[{self.controller_id}]: Some global_indexes to be cleared do not exist in "
-                    f"partition {partition_id}: {non_existent_global_indexes}. They will be ignored."
-                )
-
-            global_indexes_to_clear = list(set(global_indexes_to_clear) & existing_global_indexes)
-            if not global_indexes_to_clear:
-                logger.info(
-                    f"[{self.controller_id}]: No existing global indexes to clear in partition {partition_id}. "
-                    f"Skipping operation for this partition."
-                )
-                continue
-
-            # Clear data from partition
-            partition.clear_data(global_indexes_to_clear, clear_consumption)
-            if partition_id == PUBLIC_PARTITION:
-                self._unlink_released_public(global_indexes_to_clear)
-
-            # Release the specific indexes from index manager
-            self.index_manager.release_indexes(partition_id, global_indexes_to_clear)
+    def _clear_rows(self, partition_id: str, indexes: list[int], clear_consumption: bool = True) -> int:
+        """Remove the owner reference only for rows that still belong to this partition."""
+        partition = self._get_partition(partition_id)
+        if partition is None:
+            return 0
+        existing = list(partition.global_indexes.intersection(indexes))
+        if not existing:
+            return 0
+        partition.clear_data(existing, clear_consumption)
+        if partition_id == PUBLIC_PARTITION:
+            self._unlink_released_public(existing)
+        self.index_manager.release_indexes(partition_id, existing)
+        return len(existing)
 
     def kv_retrieve_meta(
         self,
@@ -2083,9 +2087,16 @@ class TransferQueueController:
         partition = self._get_partition(partition_id)
         if partition is None:
             return BatchMeta.empty()
-        global_indexes = [idx for idx in partition.kv_retrieve_indexes(keys) if idx is not None]
         fields = [f for f in fields if f in partition.field_metadata]
-        if not global_indexes or not fields:
+        if not fields:
+            return BatchMeta.empty()
+        present = [partition.field_metadata[f].global_indexes for f in fields]
+        global_indexes = [
+            idx
+            for idx in dict.fromkeys(partition.kv_retrieve_indexes(keys))
+            if idx is not None and any(idx in rows for rows in present)
+        ]
+        if not global_indexes:
             return BatchMeta.empty()
         if partition_id == PUBLIC_PARTITION:
             self._check_public_not_linked(global_indexes, fields)
@@ -2577,8 +2588,7 @@ class TransferQueueController:
             ZMQRequestType.GET_PARTITION_META: self._handle_get_partition_meta_request,
             ZMQRequestType.SET_CUSTOM_META: self._handle_set_custom_meta_request,
             ZMQRequestType.MARK_CLEARING: self._handle_mark_clearing_request,
-            ZMQRequestType.CLEAR_META: self._handle_clear_meta_request,
-            ZMQRequestType.CLEAR_PARTITION: self._handle_clear_partition_request,
+            ZMQRequestType.FINISH_CLEAR: self._handle_finish_clear_request,
             ZMQRequestType.GET_CONSUMPTION: self._handle_get_consumption_request,
             ZMQRequestType.RESET_CONSUMPTION: self._handle_reset_consumption_request,
             ZMQRequestType.GET_PRODUCTION: self._handle_get_production_request,
@@ -2591,7 +2601,6 @@ class TransferQueueController:
             ZMQRequestType.KV_PREPARE_UPDATE: self._handle_kv_prepare_update_request,
             ZMQRequestType.VALIDATE_DUMP_SCHEMA: self._handle_validate_dump_schema_request,
             ZMQRequestType.KV_MARK_CLEARING: self._handle_kv_mark_clearing_request,
-            ZMQRequestType.KV_CLEAR_FIELDS: self._handle_kv_clear_fields_request,
             ZMQRequestType.KV_LINK: self._handle_kv_link_request,
             ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING: self._handle_mark_unlinked_public_clearing_request,
             ZMQRequestType.LINK: self._handle_link_request,
@@ -2685,44 +2694,54 @@ class TransferQueueController:
             {"message": "Successfully set custom_meta"},
         )
 
+    def _begin_clear(
+        self, batches: list[BatchMeta], *, partition_id: str | None = None, fields_only: bool = False
+    ) -> dict[str, Any]:
+        """Reserve marked rows and give the client one completion ID for the whole request."""
+        batches = [batch for batch in batches if batch.size]
+        if not batches and partition_id is None:
+            return {"metadata": [], "clear_id": None}
+
+        indexes = {batch.partition_ids[0]: np.asarray(batch.global_indexes, dtype=np.intp) for batch in batches}
+        self.index_manager.retain(indexes)
+        self._next_clear_id += 1
+        self._pending_clears[self._next_clear_id] = _PendingClear(indexes, partition_id, fields_only)
+        return {"metadata": batches, "clear_id": self._next_clear_id}
+
     def _handle_mark_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body
-        if "partition_id" in params:
-            partition_id = params["partition_id"]
-            partition = self._get_partition(partition_id)
-            if partition is None:
-                batches = []
-            else:
-                indexes = sorted(partition.global_indexes | partition.pre_allocated_global_indexes)
-                batches = self.mark_clearing(indexes, [partition_id] * len(indexes)) if indexes else [BatchMeta.empty()]
-        else:
+        partition_id = params.get("partition_id")
+        if partition_id is None:
             batches = self.mark_clearing(params["global_indexes"], params["partition_ids"])
-        return self._make_response(
-            request_msg,
-            ZMQRequestType.MARK_CLEARING_RESPONSE,
-            {"metadata": batches},
-        )
+        elif (partition := self._get_partition(partition_id)) is not None:
+            # Even an empty partition still owns its sampler cache.
+            indexes = sorted(partition.global_indexes | partition.pre_allocated_global_indexes)
+            batches = self.mark_clearing(indexes, [partition_id] * len(indexes))
+        else:
+            batches, partition_id = [], None
+        body = self._begin_clear(batches, partition_id=partition_id)
+        return self._make_response(request_msg, ZMQRequestType.MARK_CLEARING_RESPONSE, body)
 
-    def _handle_clear_meta_request(self, request_msg: ZMQMessage) -> ZMQMessage:
-        params = request_msg.body
-        global_indexes = params["global_indexes"]
-        self.clear_meta(global_indexes, params["partition_ids"])
-        if self._metrics is not None:
-            self._metrics.record_samples("CLEAR_META", len(global_indexes))
-        return self._make_response(
-            request_msg,
-            ZMQRequestType.CLEAR_META_RESPONSE,
-            {"message": f"Clear samples operation completed by controller {self.controller_id}"},
-        )
-
-    def _handle_clear_partition_request(self, request_msg: ZMQMessage) -> ZMQMessage:
-        partition_id = request_msg.body["partition_id"]
-        self.clear_partition(partition_id)
-        return self._make_response(
-            request_msg,
-            ZMQRequestType.CLEAR_PARTITION_RESPONSE,
-            {"message": f"Clear partition operation completed by controller {self.controller_id}"},
-        )
+    def _handle_finish_clear_request(self, request_msg: ZMQMessage) -> ZMQMessage:
+        pending = self._pending_clears.pop(request_msg.body["clear_id"], None)
+        cleared = 0
+        if pending is not None:
+            try:
+                if pending.partition_id is not None:
+                    partition = self._get_partition(pending.partition_id)
+                    if partition is not None:
+                        cleared = partition.total_samples_num
+                        self.clear_partition(pending.partition_id)
+                elif not pending.fields_only:
+                    for name, indexes in pending.indexes.items():
+                        cleared += self._clear_rows(name, indexes.tolist())
+            finally:
+                # Drop the operation's references even if another request already removed the rows.
+                for indexes in pending.indexes.values():
+                    self.index_manager.release(indexes)
+        if cleared and self._metrics is not None:
+            self._metrics.record_samples("FINISH_CLEAR", cleared)
+        return self._make_response(request_msg, ZMQRequestType.FINISH_CLEAR_RESPONSE, {"cleared_samples": cleared})
 
     def _handle_get_consumption_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body
@@ -2837,27 +2856,26 @@ class TransferQueueController:
 
     def _handle_mark_unlinked_public_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         metadata, keys = self.mark_unlinked_public_clearing(request_msg.body.get("stale_keys"))
-        return self._make_response(
-            request_msg, ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE, {"metadata": metadata, "keys": keys}
-        )
+        body = self._begin_clear([metadata])
+        body["keys"] = keys
+        return self._make_response(request_msg, ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE, body)
 
     def _handle_kv_mark_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body
         partition_id = params["partition_id"]
-        partition = self._get_partition(partition_id)
-        batches = []
-        if partition is not None:
-            indexes = [idx for idx in partition.kv_retrieve_indexes(params["keys"]) if idx is not None]
-            if indexes:
-                batches = self.mark_clearing(indexes, [partition_id] * len(indexes))
-        return self._make_response(request_msg, ZMQRequestType.KV_MARK_CLEARING_RESPONSE, {"metadata": batches})
-
-    def _handle_kv_clear_fields_request(self, request_msg: ZMQMessage) -> ZMQMessage:
-        params = request_msg.body
-        metadata = self.kv_clear_fields(
-            keys=params["keys"], partition_id=params["partition_id"], fields=params["fields"]
-        )
-        return self._make_response(request_msg, ZMQRequestType.KV_CLEAR_FIELDS_RESPONSE, {"metadata": metadata})
+        fields = params.get("fields")
+        if fields is not None:
+            batches = [self.kv_clear_fields(params["keys"], partition_id, fields)]
+        else:
+            partition = self._get_partition(partition_id)
+            indexes = (
+                []
+                if partition is None
+                else [idx for idx in partition.kv_retrieve_indexes(params["keys"]) if idx is not None]
+            )
+            batches = self.mark_clearing(indexes, [partition_id] * len(indexes))
+        body = self._begin_clear(batches, fields_only=fields is not None)
+        return self._make_response(request_msg, ZMQRequestType.KV_MARK_CLEARING_RESPONSE, body)
 
     def _handle_kv_list_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         requested_partition_id = request_msg.body["partition_id"]
@@ -2968,6 +2986,10 @@ class TransferQueueController:
             self.index_manager.global_index_counter = im["global_index_counter"]
             self.index_manager.allocated_indexes = im["allocated_indexes"]
             self.index_manager.set_num_storage_units(self.index_manager.num_storage_units, im["reusable_indexes"])
+            # A restored controller starts with row ownership only. RPCs belong to the old state.
+            self.index_manager._refs = np.zeros(im["global_index_counter"], dtype=np.uint16)
+            self.index_manager._refs[np.fromiter(im["allocated_indexes"], dtype=np.intp)] = 1
+            self._pending_clears.clear()
 
             self.sampler.load_checkpoint(state["sampler"])
 

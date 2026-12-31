@@ -357,14 +357,21 @@ impl ControllerState {
         let Some(partition) = self.partitions.get(name) else {
             return Ok(BatchMeta::default());
         };
-        let rows = partition.rows_for_keys(&keys);
+        let mut rows = partition.rows_for_keys(&keys);
         fields.retain(|name| {
             partition
                 .fields
                 .get(*name)
                 .is_some_and(|field| field.schema.is_some())
         });
-        if rows.is_empty() || fields.is_empty() {
+        rows.retain(|&row| {
+            fields
+                .iter()
+                .any(|name| partition.fields[*name].present.get(row))
+        });
+        rows.sort_unstable();
+        rows.dedup();
+        if rows.is_empty() {
             return Ok(BatchMeta::default());
         }
         if name == PUBLIC_PARTITION {
@@ -550,7 +557,7 @@ mod tests {
                 ],
             })
             .unwrap();
-        let Body::MetadataList(batches) = clear_body else {
+        let Body::MetadataList(batches, _) = clear_body else {
             panic!("expected deletion metadata");
         };
         assert_eq!(batches.len(), 1);
@@ -636,7 +643,7 @@ mod tests {
             let fields = vec![(key.into(), tensor_schema("int64", &[1]))];
             notify(&mut state, "train", index, fields, key != "b");
         }
-        let ("KV_MARK_CLEARING_RESPONSE", Body::MetadataList(batches)) =
+        let ("KV_MARK_CLEARING_RESPONSE", Body::MetadataList(batches, _)) =
             state.execute(&request).unwrap()
         else {
             panic!("expected deletion metadata");

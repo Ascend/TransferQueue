@@ -286,7 +286,7 @@ fn write_shape(buf: &mut Vec<u8>, shape: Option<&[u64]>) -> Result<()> {
 pub(crate) enum Body {
     Fields(Map),
     Metadata(BatchMeta, Map),
-    MetadataList(Vec<BatchMeta>),
+    MetadataList(Vec<BatchMeta>, Map),
 }
 
 pub(crate) fn encode_metadata_list(frame: &mut Vec<u8>, batches: &[BatchMeta]) -> Result<()> {
@@ -341,28 +341,27 @@ impl Reply {
         msgpack::write_f64(&mut frame, timestamp)?;
 
         msgpack::write_str(&mut frame, "body")?;
-        match self.body {
+        let fields = match self.body {
             Body::Fields(fields) => {
                 msgpack::write_map_len(&mut frame, u32::try_from(fields.len())?)?;
-                for (key, value) in fields {
-                    rmpv::encode::write_value(&mut frame, &key)?;
-                    rmpv::encode::write_value(&mut frame, &value)?;
-                }
+                fields
             }
             Body::Metadata(batch, extra) => {
                 msgpack::write_map_len(&mut frame, u32::try_from(extra.len() + 1)?)?;
                 msgpack::write_str(&mut frame, "metadata")?;
                 batch.encode_into(&mut frame)?;
-                for (key, value) in extra {
-                    rmpv::encode::write_value(&mut frame, &key)?;
-                    rmpv::encode::write_value(&mut frame, &value)?;
-                }
+                extra
             }
-            Body::MetadataList(batches) => {
-                msgpack::write_map_len(&mut frame, 1)?;
+            Body::MetadataList(batches, extra) => {
+                msgpack::write_map_len(&mut frame, u32::try_from(extra.len() + 1)?)?;
                 msgpack::write_str(&mut frame, "metadata")?;
                 encode_metadata_list(&mut frame, &batches)?;
+                extra
             }
+        };
+        for (key, value) in fields {
+            rmpv::encode::write_value(&mut frame, &key)?;
+            rmpv::encode::write_value(&mut frame, &value)?;
         }
         Ok(frame)
     }

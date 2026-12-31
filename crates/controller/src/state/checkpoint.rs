@@ -366,10 +366,14 @@ impl ControllerState {
 
     pub(crate) fn install_checkpoint(&mut self, mut restored: Self) {
         let units = restored.allocator.reusable.len();
+        // Only the restored owners survive. Never recycle an old RPC's completion ID.
+        restored.next_clear_id = self.next_clear_id;
+        restored.allocator.refs = vec![0; restored.allocator.next as usize];
         for partition in restored.partitions.values_mut() {
             partition.loads = vec![0; units];
             for &index in &partition.indexes {
                 partition.loads[(index % units as u64) as usize] += 1;
+                restored.allocator.refs[index as usize] = 1;
             }
             partition.linked_by.clear();
             for (&index, links) in &partition.links {

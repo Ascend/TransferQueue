@@ -15,6 +15,7 @@
 
 import asyncio
 import time
+import weakref
 from threading import Thread
 from unittest.mock import AsyncMock, MagicMock, call, patch
 
@@ -100,14 +101,14 @@ class MockController:
                         response_body = self._mock_batch_meta(request_msg.body)
                         response_type = ZMQRequestType.GET_META_RESPONSE
                     elif request_msg.request_type == ZMQRequestType.MARK_CLEARING:
-                        response_body = {"metadata": [self._mock_batch_meta(request_msg.body)["metadata"]]}
+                        response_body = {
+                            "metadata": [self._mock_batch_meta(request_msg.body)["metadata"]],
+                            "clear_id": 1,
+                        }
                         response_type = ZMQRequestType.MARK_CLEARING_RESPONSE
-                    elif request_msg.request_type == ZMQRequestType.CLEAR_META:
-                        response_body = {"message": "clear meta ok"}
-                        response_type = ZMQRequestType.CLEAR_META_RESPONSE
-                    elif request_msg.request_type == ZMQRequestType.CLEAR_PARTITION:
-                        response_body = {"message": "clear partition ok"}
-                        response_type = ZMQRequestType.CLEAR_PARTITION_RESPONSE
+                    elif request_msg.request_type == ZMQRequestType.FINISH_CLEAR:
+                        response_body = {"cleared_samples": 1}
+                        response_type = ZMQRequestType.FINISH_CLEAR_RESPONSE
                     elif request_msg.request_type == ZMQRequestType.GET_PARTITION_META:
                         # Mock partition metadata response
                         response_body = self._mock_batch_meta(request_msg.body)
@@ -156,7 +157,7 @@ class MockController:
                         response_type = ZMQRequestType.KV_LIST_RESPONSE
                     else:
                         response_body = {"error": f"Unknown request type: {request_msg.request_type}"}
-                        response_type = ZMQRequestType.CLEAR_META_RESPONSE
+                        response_type = ZMQRequestType.REQUEST_ERROR
 
                     # Send response
                     response_msg = ZMQMessage.create(
@@ -842,6 +843,129 @@ async def test_sync_and_async_methods_mixed_usage(client_setup):
 # =====================================================
 
 
+@pytest.fixture(params=["python", "rust"])
+def clear_client(request, monkeypatch):
+    """Run the real control and storage RPCs in process with one reusable index pool."""
+    from transfer_queue import controller, rust_controller
+    from transfer_queue.storage import simple_storage
+
+    actor = controller.TransferQueueController
+    if request.param == "rust":
+        pytest.importorskip("transfer_queue._controller_engine")
+        actor = rust_controller.RustControllerActor
+    monkeypatch.setenv("TQ_PRE_ALLOC_SAMPLE_NUM", "1")
+    for module in (controller, rust_controller, simple_storage):
+        monkeypatch.setattr(module, "get_node_ip_address", lambda: "127.0.0.1")
+
+    ctrl = actor.__ray_metadata__.modified_class()
+    unit = simple_storage.SimpleStorageUnit.__ray_metadata__.modified_class(
+        {"affinity": {"enabled": False}, "num_data_storage_units": 1}
+    )
+    client = AsyncTransferQueueClient("TQ_CLIENT_clear", ctrl.get_zmq_server_info(), zmq_io_threads=1)
+    try:
+        client.initialize_storage_manager(
+            "SimpleStorage",
+            {"zmq_info": {unit.storage_unit_id: unit.get_zmq_server_info()}, "num_data_storage_units": 1},
+        )
+        yield client
+    finally:
+        client.close()
+        unit.shutdown()
+        ctrl.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_clear_unlinked_public_releases_batch_before_return(clear_client, monkeypatch):
+    """The shielded task should return only keys, without holding the batch for another loop turn."""
+    client = clear_client
+    await client.async_kv_retrieve_meta("old", interface.PUBLIC_PARTITION, create=True)
+    clear_data = client.storage_manager.clear_data
+    status_ref = None
+
+    async def observe(metadata):
+        nonlocal status_ref
+        status_ref = weakref.ref(metadata.production_status)
+        await clear_data(metadata)
+
+    monkeypatch.setattr(client.storage_manager, "clear_data", observe)
+    assert await client.async_clear_unlinked_public(["old"]) == ["old"]
+    assert status_ref is not None and status_ref() is None
+    assert await client.async_clear_unlinked_public(["old"]) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("slow", ["keys", "fields", "samples", "partition", "unlinked_public"])
+async def test_clear_holds_indexes_until_all_storage_calls_finish(clear_client, slow):
+    """A delayed delete in one partition must never erase a different partition's new payload."""
+    client = clear_client
+    part = interface.PUBLIC_PARTITION if slow == "unlinked_public" else "train"
+
+    async def put(key, partition, value):
+        meta = await client.async_kv_retrieve_meta(key, partition, create=True)
+        return await client.async_put(TensorDict({"x": torch.tensor([[value]])}, batch_size=1), metadata=meta)
+
+    old = await put("old", part, 11)
+    entered, resume = asyncio.Event(), asyncio.Event()
+    clear_data = client.storage_manager.clear_data
+
+    async def delay_first(metadata, fields=None):
+        if not entered.is_set():
+            entered.set()
+            await resume.wait()
+        await clear_data(metadata, fields=fields)
+
+    client.storage_manager.clear_data = delay_first
+    if slow == "fields":
+        operation = client.async_kv_clear_fields(["old", "old"], part, ["x"])
+    elif slow == "samples":
+        operation = client.async_clear_samples(old)
+    elif slow == "partition":
+        operation = client.async_clear_partition(part)
+    elif slow == "unlinked_public":
+        operation = client.async_clear_unlinked_public(["old"])
+    else:
+        operation = client.async_kv_clear_keys("old", part)
+    task = asyncio.create_task(operation)
+    try:
+        await asyncio.wait_for(entered.wait(), 5)
+        if slow in ("fields", "samples"):
+            await client.async_clear_partition(part)
+        else:
+            await client.async_kv_clear_keys("old", part)
+        new = await put("new", "other", 22)
+        assert new.global_indexes != old.global_indexes
+    finally:
+        resume.set()
+        await task
+
+    assert (await client.async_get_data(new))["x"].unbind()[0].item() == 22
+    reused = await put("reused", "other", 33)
+    assert reused.global_indexes == old.global_indexes
+
+
+@pytest.mark.asyncio
+async def test_clear_completion_is_consumed_once_after_restore(clear_client, tmp_path):
+    """A repeated completion must not touch a row that reused the old index."""
+    client = clear_client
+    old = await client.async_kv_retrieve_meta("old", "train", create=True)
+    checkpoint = str(tmp_path / "controller")
+    await client.async_save_controller_checkpoint(checkpoint)
+    await client.async_load_controller_checkpoint(checkpoint)
+    marked = await client._request_controller(
+        ZMQRequestType.KV_MARK_CLEARING,
+        ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
+        {"keys": ["old"], "partition_id": "train"},
+    )
+    finish = (ZMQRequestType.FINISH_CLEAR, ZMQRequestType.FINISH_CLEAR_RESPONSE, {"clear_id": marked.body["clear_id"]})
+    assert (await client._request_controller(*finish)).body["cleared_samples"] == 1
+    new = await client.async_kv_retrieve_meta("new", "train", create=True)
+    assert new.global_indexes == old.global_indexes
+    assert (await client._request_controller(*finish)).body["cleared_samples"] == 0
+    assert await client.async_kv_exists(["new"], "train") == {"new": []}
+    other = await client.async_kv_retrieve_meta("other", "train", create=True)
+    assert other.global_indexes != new.global_indexes
+
+
 class TestClientKVInterface:
     """Tests for client KV interface methods."""
 
@@ -883,6 +1007,7 @@ class TestClientKVInterface:
 
         client = AsyncTransferQueueClient.__new__(AsyncTransferQueueClient)
         client._request_controller = request_controller
+        client._controller = MagicMock()
         client.storage_manager = AsyncMock()
         monkeypatch.setattr(interface, "_maybe_create_tq_client", lambda: client)
         entered, release = asyncio.Event(), asyncio.Event()
@@ -902,9 +1027,9 @@ class TestClientKVInterface:
 
         assert controller._metrics.measure.call_args_list == [
             call(op_type="KV_MARK_CLEARING"),
-            call(op_type="CLEAR_META"),
+            call(op_type="FINISH_CLEAR"),
         ]
-        controller._metrics.record_samples.assert_called_once_with("CLEAR_META", 2)
+        controller._metrics.record_samples.assert_called_once_with("FINISH_CLEAR", 2)
         [metadata] = client.storage_manager.clear_data.await_args.args
         assert metadata.global_indexes == [a, b]
         assert set(metadata.field_names) == {"tokens", "score"}
