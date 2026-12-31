@@ -687,6 +687,22 @@ mod tests {
         );
         kv_link(&mut state, "train", &["s0"], &["pub_used"], &["prompt"]).unwrap();
 
+        assert!(
+            state
+                .kv_mark_clearing(&vec![
+                    ("partition_id".into(), PUBLIC_PARTITION.into()),
+                    ("keys".into(), strs(&["pub_staged", "pub_used"])),
+                ])
+                .is_err()
+        );
+        assert_eq!(
+            state
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_staged", "pub_used"], false)
+                .unwrap()
+                .status,
+            [1, 1]
+        );
+
         // Unfinalized public rewrite hides consumer readiness; finalizing with jagged shape propagates it.
         let jagged_prompt = vec![(
             "prompt".into(),

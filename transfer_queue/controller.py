@@ -2577,6 +2577,7 @@ class TransferQueueController:
             ZMQRequestType.KV_EXISTS: self._handle_kv_exists_request,
             ZMQRequestType.KV_PREPARE_UPDATE: self._handle_kv_prepare_update_request,
             ZMQRequestType.VALIDATE_DUMP_SCHEMA: self._handle_validate_dump_schema_request,
+            ZMQRequestType.KV_MARK_CLEARING: self._handle_kv_mark_clearing_request,
             ZMQRequestType.KV_CLEAR_FIELDS: self._handle_kv_clear_fields_request,
             ZMQRequestType.KV_LINK: self._handle_kv_link_request,
             ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING: self._handle_mark_unlinked_public_clearing_request,
@@ -2825,6 +2826,17 @@ class TransferQueueController:
         return self._make_response(
             request_msg, ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE, {"metadata": metadata, "keys": keys}
         )
+
+    def _handle_kv_mark_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
+        params = request_msg.body
+        partition_id = params["partition_id"]
+        partition = self._get_partition(partition_id)
+        batches = []
+        if partition is not None:
+            indexes = [idx for idx in partition.kv_retrieve_indexes(params["keys"]) if idx is not None]
+            if indexes:
+                batches = self.mark_clearing(indexes, [partition_id] * len(indexes))
+        return self._make_response(request_msg, ZMQRequestType.KV_MARK_CLEARING_RESPONSE, {"metadata": batches})
 
     def _handle_kv_clear_fields_request(self, request_msg: ZMQMessage) -> ZMQMessage:
         params = request_msg.body

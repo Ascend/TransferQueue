@@ -13,17 +13,19 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import time
 from threading import Thread
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
 import pytest
 import torch
 import zmq
 from tensordict import NonTensorStack, TensorDict
 
-from transfer_queue import TransferQueueClient
+from transfer_queue import TransferQueueClient, interface
 from transfer_queue.client import AsyncTransferQueueClient
+from transfer_queue.controller import TransferQueueController
 from transfer_queue.metadata import BatchMeta, extract_field_schema
 from transfer_queue.utils.enum_utils import Role
 from transfer_queue.utils.zmq_utils import (
@@ -842,6 +844,69 @@ async def test_sync_and_async_methods_mixed_usage(client_setup):
 
 class TestClientKVInterface:
     """Tests for client KV interface methods."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("keys, error", [([], ValueError), (["a", 1], TypeError), (42, TypeError)])
+    async def test_async_kv_clear_validates_keys_before_marking(self, monkeypatch, keys, error):
+        client = AsyncTransferQueueClient.__new__(AsyncTransferQueueClient)
+        monkeypatch.setattr(interface, "_maybe_create_tq_client", lambda: client)
+        with pytest.raises(error):
+            await interface.async_kv_clear(keys, "train")
+
+    @pytest.mark.asyncio
+    async def test_async_kv_clear_marks_existing_keys_in_one_request(self, monkeypatch):
+        controller_cls = TransferQueueController.__ray_metadata__.modified_class
+        for method in ("_init_zmq_socket", "_start_process_handshake", "_start_process_request"):
+            monkeypatch.setattr(controller_cls, method, lambda self: None)
+        controller = controller_cls()
+        controller._metrics = MagicMock()
+        keys = ["a", "b", "keep"]
+        a, b, keep = controller.kv_retrieve_meta(keys, "train", create=True).global_indexes
+        schema = {"dtype": "torch.int64", "shape": (1,)}
+        controller.update_production_status("train", [a, keep], {"tokens": schema})
+        controller.update_production_status("train", [b], {"score": schema}, {b: {"score": "location"}}, ready=False)
+
+        async def request_controller(request_type, response_type, body):
+            request = ZMQMessage.create(request_type, "client", body)
+            reply = controller._handle_request(request, controller._metrics)
+            assert reply.request_type == response_type
+            return reply
+
+        client = AsyncTransferQueueClient.__new__(AsyncTransferQueueClient)
+        client._request_controller = request_controller
+        client.storage_manager = AsyncMock()
+        monkeypatch.setattr(interface, "_maybe_create_tq_client", lambda: client)
+        entered, release = asyncio.Event(), asyncio.Event()
+
+        async def clear_data(metadata):
+            entered.set()
+            await release.wait()
+
+        client.storage_manager.clear_data.side_effect = clear_data
+        task = asyncio.create_task(interface.async_kv_clear(["b", "missing", "a", "b"], "train"))
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert controller.kv_exists(keys, "train") == {"a": [], "b": [], "keep": ["tokens"]}
+        task.cancel()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert controller._metrics.measure.call_args_list == [
+            call(op_type="KV_MARK_CLEARING"),
+            call(op_type="CLEAR_META"),
+        ]
+        controller._metrics.record_samples.assert_called_once_with("CLEAR_META", 2)
+        [metadata] = client.storage_manager.clear_data.await_args.args
+        assert metadata.global_indexes == [a, b]
+        assert set(metadata.field_names) == {"tokens", "score"}
+        assert metadata._custom_backend_meta == [{}, {"score": "location"}]
+        assert controller.kv_exists(keys, "train") == {"keep": ["tokens"]}
+
+        await interface.async_kv_clear("a", "train")
+        await interface.async_kv_clear("a", "missing")
+        client.storage_manager.clear_data.assert_awaited_once()
+        controller._metrics.record_samples.assert_called_once()
+        assert controller.list_partitions() == ["train"]
 
     @pytest.mark.asyncio
     async def test_async_kv_retrieve_meta_single(self, client_setup):
