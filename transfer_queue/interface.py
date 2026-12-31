@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter, defaultdict
+from collections.abc import Collection
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -46,7 +47,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
-from transfer_queue import data_dump
+from transfer_queue import aux_output, data_dump
 from transfer_queue.client import TransferQueueClient
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.kv_lock import _close_lock_managers, _lock_settings, _start_lock_managers
@@ -72,6 +73,7 @@ class _StorageResources:
 
 
 _TQ_CLIENT: TransferQueueClient | None = None
+_AUX_CLIENT: aux_output.AuxStoreClient | None = None
 _TQ_STORAGE: _StorageResources | None = None
 _TQ_CONTROLLER: Any = None
 # True only in the process whose init() created the controller. Other processes
@@ -86,13 +88,14 @@ _CONTROLLER_SHUTDOWN_TIMEOUT_S = 5
 
 def _initialize_client(conf: DictConfig) -> TransferQueueClient:
     """Create the local client once, using the controller's resolved configuration."""
-    global _TQ_CLIENT
+    global _TQ_CLIENT, _AUX_CLIENT
     if _TQ_CLIENT is None:
         _TQ_CLIENT = TransferQueueClient(
             client_id=f"TransferQueueClient_{os.getpid()}", controller_info=conf.controller.zmq_info
         )
         backend_name = conf.backend.storage_backend
         _TQ_CLIENT.initialize_storage_manager(manager_type=backend_name, config=conf.backend[backend_name])
+        _AUX_CLIENT = aux_output.AuxStoreClient(conf.aux_object_store) if conf.aux_object_store.enable else None
     return _TQ_CLIENT
 
 
@@ -166,6 +169,10 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     final_conf = OmegaConf.merge(final_conf, default_conf)
     if conf:
         final_conf = OmegaConf.merge(final_conf, conf)
+    if final_conf.aux_object_store.enable:
+        aux_output.validate_aux_slots(final_conf.aux_object_store.slots)
+        if not final_conf.aux_object_store.restore_key_prefix:
+            final_conf.aux_object_store.restore_key_prefix = f"tq-aux-ckpt/{uuid4().hex}/"
     if env_controller_backend := os.environ.get("TQ_CONTROLLER_BACKEND"):
         final_conf.controller.backend = env_controller_backend
 
@@ -256,6 +263,7 @@ def close():
         This function should be called when the TransferQueue system is no longer needed.
     """
     global _TQ_CLIENT
+    global _AUX_CLIENT
     global _TQ_STORAGE
     global _TQ_CONTROLLER
     global _TQ_IS_OWNER
@@ -313,6 +321,10 @@ def close():
         _TQ_STORAGE = None
     except Exception:
         pass
+
+    if _AUX_CLIENT is not None:
+        _AUX_CLIENT.close()
+        _AUX_CLIENT = None
 
     if _TQ_CLIENT:
         _TQ_CLIENT.close()
@@ -1437,6 +1449,26 @@ def get_client():
     return _TQ_CLIENT
 
 
+def get_aux_store():
+    """Return the local client's auxiliary store, attaching to an existing TQ runtime if needed."""
+    _maybe_create_tq_client()
+    if _AUX_CLIENT is None:
+        raise RuntimeError("aux_object_store is not configured.")
+    return _AUX_CLIENT.get_store()
+
+
+def resolve_aux_fields(
+    data: TensorDict,
+    *,
+    fields: Collection[str] | None = None,
+) -> TensorDict:
+    """Replace auxiliary reference columns in ``data`` with CPU jagged NestedTensors in place."""
+    _maybe_create_tq_client()
+    if _AUX_CLIENT is None:
+        return data
+    return _AUX_CLIENT.resolve_fields(data, fields=fields)
+
+
 # ==================== Checkpoint API ====================
 
 _METADATA_FILE = "metadata.json"
@@ -1506,10 +1538,13 @@ def save_checkpoint(
                 logger.warning("Storage backend does not support checkpoint; storage data will not be saved.")
                 include_storage = False
 
-        meta_content = {
+        meta_content: dict[str, Any] = {
             "storage_saved": include_storage,
             "user_metadata": metadata or {},
         }
+        if include_storage and _AUX_CLIENT is not None:
+            if aux_output.save_aux_checkpoint(client, _AUX_CLIENT, tmp_dir):
+                meta_content["aux_saved"] = True
         with open(tmp_dir / _METADATA_FILE, "w") as f:
             json.dump(meta_content, f, indent=2)
 
@@ -1599,10 +1634,22 @@ def load_checkpoint(
     )
     if not validate_checkpoint(checkpoint_dir, controller_backend, storage_units=storage_units):
         raise RuntimeError(f"Invalid controller checkpoint: {controller_path}")
+    aux_client = _AUX_CLIENT
+    aux_manifest = checkpoint_dir / aux_output.AUX_MANIFEST_FILE
+    has_aux = aux_manifest.is_file()
+    if meta.get("aux_saved") and not has_aux:
+        raise FileNotFoundError(f"Missing auxiliary checkpoint manifest: {aux_manifest}")
+    if has_aux and aux_client is None:
+        raise RuntimeError(
+            f"Checkpoint {checkpoint_dir} contains external auxiliary references, "
+            "but aux_object_store is not configured."
+        )
     if meta["storage_saved"]:
         client.load_storage_checkpoint(str(checkpoint_dir))
 
     client.load_controller_checkpoint(str(controller_path))
+    if has_aux and aux_client is not None:
+        aux_output.load_aux_checkpoint(client, aux_client, checkpoint_dir)
 
     logger.info(f"Checkpoint loaded from {checkpoint_dir}")
 
