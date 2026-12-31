@@ -17,14 +17,16 @@ import asyncio
 import os
 import threading
 import weakref
-from functools import wraps
+from functools import partial, wraps
 from typing import Any, Callable
 
 import torch
 import zmq
 import zmq.asyncio
+from omegaconf import DictConfig
 from tensordict import TensorDict
 
+from transfer_queue import aux_output
 from transfer_queue.controller import PUBLIC_PARTITION
 from transfer_queue.metadata import BatchMeta
 from transfer_queue.storage import StorageManagerFactory
@@ -96,12 +98,15 @@ class AsyncTransferQueueClient:
     cancellation, so a timeout may take longer than its requested duration.
     """
 
+    _aux_client: aux_output.AuxStoreClient | None = None
+
     def __init__(
         self,
         client_id: str,
         controller_info: ZMQServerInfo,
         zmq_io_threads: int | None = None,
         zmq_max_sockets: int | None = None,
+        aux_object_store: DictConfig | None = None,
     ):
         """Create a client with its own ZMQ context and controller socket pool.
 
@@ -122,6 +127,11 @@ class AsyncTransferQueueClient:
             raise TypeError(f"controller_info must be ZMQServerInfo, got {type(controller_info)}")
         self.client_id = client_id
         self._controller: ZMQServerInfo = controller_info
+        self._aux_client = (
+            aux_output.AuxStoreClient(aux_object_store, client_id)
+            if aux_object_store is not None and aux_object_store.enable
+            else None
+        )
         # Check everything that does not need the context first: the finalizer is not armed
         # until __init__ returns, so raising after allocation leaks it and its I/O threads.
         io_threads = TQ_CLIENT_ZMQ_IO_THREADS if zmq_io_threads is None else zmq_io_threads
@@ -225,6 +235,12 @@ class AsyncTransferQueueClient:
             config=config,
             zmq_context=self.zmq_context,
         )
+
+    def get_aux_store(self):
+        """Lazily open the configured auxiliary object store for this client."""
+        if self._aux_client is None:
+            raise RuntimeError(f"[{self.client_id}]: aux_object_store is not configured.")
+        return self._aux_client.get_store()
 
     async def _request_controller(
         self,
@@ -434,7 +450,8 @@ class AsyncTransferQueueClient:
         if _validate_tags and not inserted:
             self.validate_tags(metadata.custom_meta)
         # A read-modify-write would otherwise turn every link into a private copy without notice.
-        linked = sorted({name for links in metadata._links for name in links if name in data.keys()})
+        data_fields = data.keys()
+        linked = sorted({name for links in metadata._links for name in links if name in data_fields})
         if linked:
             raise ValueError(
                 f"fields {linked} are linked by kv_link on some samples; leave them out of the put, "
@@ -447,6 +464,9 @@ class AsyncTransferQueueClient:
         ]
         if public_rows and not inserted:
             await self._check_public_write(public_rows)
+
+        if self._aux_client is not None and any(slot in data_fields for slot in self._aux_client.slots):
+            return await aux_output.put_with_aux(self, data, metadata, data_parser=data_parser)
 
         with limit_pytorch_auto_parallel_threads(
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_put"
@@ -526,12 +546,15 @@ class AsyncTransferQueueClient:
             target_num_threads=TQ_NUM_THREADS, info=f"[{self.client_id}] async_get_data"
         ):
             # Passed only when set, so custom managers with get_data(self, metadata) keep working.
-            if data_parser is None:
-                results = await self.storage_manager.get_data(metadata)
+            get_regular = (
+                self.storage_manager.get_data
+                if data_parser is None
+                else partial(self.storage_manager.get_data, data_parser=data_parser, parser_args=parser_args)
+            )
+            if self._aux_client is not None:
+                results = await aux_output.get_with_aux(self._aux_client, metadata, get_regular)
             else:
-                results = await self.storage_manager.get_data(
-                    metadata, data_parser=data_parser, parser_args=parser_args
-                )
+                results = await get_regular(metadata)
 
         logger.debug(f"[{self.client_id}]: get_data with {metadata.size} samples successfully.")
 
@@ -617,6 +640,8 @@ class AsyncTransferQueueClient:
     async def _clear_marked_data(self, batches: list[BatchMeta]) -> None:
         """Delete payloads using the controller's complete deletion metadata."""
         for metadata in batches:
+            if self._aux_client is not None and not isinstance(self.storage_manager, AsyncSimpleStorageManager):
+                metadata = self._aux_client.strip_virtual_fields(metadata)
             # Only the controller can confirm that a row has no stored fields.
             # SimpleStorage must still remove its rows, even when they have no fields.
             if not metadata.field_names and isinstance(self.storage_manager, KVStorageManager):
@@ -804,6 +829,8 @@ class AsyncTransferQueueClient:
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
+        *,
+        resolve_aux: bool = True,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -837,7 +864,10 @@ class AsyncTransferQueueClient:
                     "create": create,
                 },
             )
-            return response_msg.body.get("metadata", BatchMeta.empty())
+            metadata = response_msg.body.get("metadata", BatchMeta.empty())
+            if self._aux_client is None or not resolve_aux:
+                return metadata
+            return self._aux_client.normalize_kv_meta(metadata)
         except Exception as e:
             raise RuntimeError(f"[{self.client_id}] Failed in async_kv_retrieve_meta: {e}") from e
 
@@ -863,8 +893,14 @@ class AsyncTransferQueueClient:
         The controller marks the fields as unproduced before storage deletes them, so no
         reader sees a ready field whose value is gone.
         """
+        if self._aux_client is not None:
+            fields = self._aux_client.expand_clear_fields(fields)
         metadata = await self._kv_clear_fields_in_controller(keys, partition_id, fields)
         if metadata.size > 0:
+            if self._aux_client is not None:
+                metadata = self._aux_client.strip_virtual_fields(metadata)
+                if not metadata.field_names:
+                    return
             await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
 
     async def _kv_clear_fields_in_controller(self, keys: list[str], partition_id: str, fields: list[str]) -> BatchMeta:
@@ -961,6 +997,8 @@ class AsyncTransferQueueClient:
         self,
         keys: list[str],
         partition_id: str,
+        *,
+        resolve_aux: bool = True,
     ) -> dict[str, list[str]]:
         """Map existing keys to their ready fields; see ``transfer_queue.kv_exists``."""
         response = await self._request_controller(
@@ -968,7 +1006,10 @@ class AsyncTransferQueueClient:
             response_type=ZMQRequestType.KV_EXISTS_RESPONSE,
             body={"keys": keys, "partition_id": partition_id},
         )
-        return response.body["ready"]
+        ready = response.body["ready"]
+        if self._aux_client is None or not resolve_aux:
+            return ready
+        return self._aux_client.map_exists_fields(ready)
 
     async def async_kv_link(
         self,
@@ -1075,6 +1116,9 @@ class AsyncTransferQueueClient:
         and is not thread-safe. Subclasses must stop and join their socket-owning
         threads before calling this method; see ``TransferQueueClient.close``.
         """
+        if self._aux_client is not None:
+            self._aux_client.close()
+
         try:
             if hasattr(self, "storage_manager") and self.storage_manager:
                 if hasattr(self.storage_manager, "close"):
@@ -1176,7 +1220,7 @@ class AsyncTransferQueueClient:
             return 0
         tags = [row["tag"] for row in rows.values()]
         self.validate_tags(tags)
-        metadata = await self.async_kv_retrieve_meta(list(rows), partition_id, create=True)
+        metadata = await self.async_kv_retrieve_meta(list(rows), partition_id, create=True, resolve_aux=False)
         target_indexes = dict(zip(rows, metadata.global_indexes, strict=True))
         for shard in shards:
             for record in shard["records"]:
@@ -1255,6 +1299,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
         controller_info: ZMQServerInfo,
         zmq_io_threads: int | None = None,
         zmq_max_sockets: int | None = None,
+        aux_object_store: DictConfig | None = None,
     ):
         """Create a client and start its background event loop.
 
@@ -1270,6 +1315,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
             controller_info,
             zmq_io_threads,
             zmq_max_sockets,
+            aux_object_store=aux_object_store,
         )
 
         # create new event loop in a separate thread

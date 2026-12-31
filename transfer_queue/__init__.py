@@ -15,6 +15,7 @@
 
 import os
 
+from .aux_output import AuxRef
 from .client import TransferQueueClient
 from .controller import PUBLIC_PARTITION
 from .dataloader import StreamingDataLoader, StreamingDataset
@@ -33,6 +34,7 @@ from .interface import (
     async_kv_update,
     close,
     dump_data_by_key,
+    get_aux_store,
     get_client,
     get_metrics_endpoint,
     init,
@@ -100,6 +102,7 @@ __all__ = (
         "async_kv_clear_unlinked_public",
         "async_kv_update",
         "KVBatchMeta",
+        "AuxRef",
         "PUBLIC_PARTITION",
     ]
     + [
@@ -130,6 +133,7 @@ __all__ = (
     + [
         # Low-Level Native Interface
         "get_client",
+        "get_aux_store",
         "BatchMeta",
         "TransferQueueClient",
         "StorageKeyNotFoundError",

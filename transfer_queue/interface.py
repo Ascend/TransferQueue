@@ -46,7 +46,7 @@ from omegaconf import DictConfig, OmegaConf
 from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
-from transfer_queue import data_dump
+from transfer_queue import aux_output, data_dump
 from transfer_queue.client import TransferQueueClient
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.kv_lock import _close_lock_managers, _lock_settings, _start_lock_managers
@@ -89,7 +89,9 @@ def _initialize_client(conf: DictConfig) -> TransferQueueClient:
     global _TQ_CLIENT
     if _TQ_CLIENT is None:
         _TQ_CLIENT = TransferQueueClient(
-            client_id=f"TransferQueueClient_{os.getpid()}", controller_info=conf.controller.zmq_info
+            client_id=f"TransferQueueClient_{os.getpid()}",
+            controller_info=conf.controller.zmq_info,
+            aux_object_store=conf.aux_object_store,
         )
         backend_name = conf.backend.storage_backend
         _TQ_CLIENT.initialize_storage_manager(manager_type=backend_name, config=conf.backend[backend_name])
@@ -166,6 +168,9 @@ def init(conf: DictConfig | None = None) -> DictConfig | None:
     final_conf = OmegaConf.merge(final_conf, default_conf)
     if conf:
         final_conf = OmegaConf.merge(final_conf, conf)
+    aux_store = final_conf.aux_object_store
+    if aux_store is not None and aux_store.enable and not aux_store.restore_key_prefix:
+        aux_store.restore_key_prefix = f"tq-aux-ckpt/{uuid4().hex}/"
     if env_controller_backend := os.environ.get("TQ_CONTROLLER_BACKEND"):
         final_conf.controller.backend = env_controller_backend
 
@@ -544,6 +549,8 @@ def kv_batch_get(
     select_fields: list[str] | str | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
+    *,
+    resolve_aux: bool = True,
 ) -> TensorDict:
     """Get data from TransferQueue using user-specified keys.
 
@@ -621,6 +628,7 @@ def kv_batch_get(
             select_fields=select_fields,
             data_parser=data_parser,
             parser_args=parser_args,
+            resolve_aux=resolve_aux,
         )
     )
 
@@ -678,7 +686,7 @@ def kv_describe(keys: list[str] | str, partition_id: str) -> dict[str, dict[str,
     return tq_client._run_coroutine(async_kv_describe(keys=keys, partition_id=partition_id))
 
 
-def kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
+def kv_exists(keys: list[str] | str, partition_id: str, *, resolve_aux: bool = True) -> dict[str, list[str]]:
     """Report which keys exist and the fields each has ready, without logging the missing ones.
 
     ``kv_describe`` raises and ``kv_batch_get`` warns for a missing key or partition; this
@@ -700,7 +708,7 @@ def kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
         >>> missing = [key for key in ("prompt_0", "prompt_1") if key not in ready]
     """
     tq_client = _maybe_create_tq_client()
-    return tq_client._run_coroutine(async_kv_exists(keys=keys, partition_id=partition_id))
+    return tq_client._run_coroutine(async_kv_exists(keys=keys, partition_id=partition_id, resolve_aux=resolve_aux))
 
 
 def kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str | None = None) -> None:
@@ -715,6 +723,7 @@ def kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str |
         fields: If given, clear only these fields and keep the keys. A cleared field
             reads as never written: it is not ready and can be put again. Tags and
             consumption status are kept. Missing keys and fields are ignored.
+            To clear a shared auxiliary reference, include all its fields together.
 
     Example:
         >>> import transfer_queue as tq
@@ -1148,6 +1157,8 @@ async def async_kv_batch_get(
     select_fields: list[str] | str | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
+    *,
+    resolve_aux: bool = True,
 ) -> TensorDict:
     """Asynchronously get data from TransferQueue using user-specified keys.
 
@@ -1186,7 +1197,9 @@ async def async_kv_batch_get(
     """
     tq_client = _maybe_create_tq_client()
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, create=False, resolve_aux=resolve_aux
+    )
 
     if batch_meta.size == 0:
         raise ValueError("keys or partition were not found!")
@@ -1289,11 +1302,13 @@ async def async_kv_describe(keys: list[str] | str, partition_id: str) -> dict[st
     }
 
 
-async def async_kv_exists(keys: list[str] | str, partition_id: str) -> dict[str, list[str]]:
+async def async_kv_exists(
+    keys: list[str] | str, partition_id: str, *, resolve_aux: bool = True
+) -> dict[str, list[str]]:
     """Asynchronously report which keys exist and their ready fields. See ``kv_exists``."""
     keys = [keys] if isinstance(keys, str) else keys
     tq_client = _maybe_create_tq_client()
-    return await tq_client.async_kv_exists(list(dict.fromkeys(keys)), partition_id)
+    return await tq_client.async_kv_exists(list(dict.fromkeys(keys)), partition_id, resolve_aux=resolve_aux)
 
 
 async def async_kv_clear(keys: list[str] | str, partition_id: str, fields: list[str] | str | None = None) -> None:
@@ -1328,7 +1343,9 @@ async def async_kv_clear(keys: list[str] | str, partition_id: str, fields: list[
         )
         return
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, create=False, resolve_aux=False
+    )
 
     if batch_meta.size > 0:
         await tq_client.async_clear_samples(batch_meta)
@@ -1437,6 +1454,11 @@ def get_client():
     return _TQ_CLIENT
 
 
+def get_aux_store():
+    """Return the local client's auxiliary store, attaching to an existing TQ runtime if needed."""
+    return _maybe_create_tq_client().get_aux_store()
+
+
 # ==================== Checkpoint API ====================
 
 _METADATA_FILE = "metadata.json"
@@ -1506,10 +1528,12 @@ def save_checkpoint(
                 logger.warning("Storage backend does not support checkpoint; storage data will not be saved.")
                 include_storage = False
 
-        meta_content = {
+        meta_content: dict[str, Any] = {
             "storage_saved": include_storage,
             "user_metadata": metadata or {},
         }
+        if client._aux_client is not None and aux_output.save_aux_checkpoint(client, tmp_dir):
+            meta_content["aux_saved"] = True
         with open(tmp_dir / _METADATA_FILE, "w") as f:
             json.dump(meta_content, f, indent=2)
 
@@ -1599,10 +1623,17 @@ def load_checkpoint(
     )
     if not validate_checkpoint(checkpoint_dir, controller_backend, storage_units=storage_units):
         raise RuntimeError(f"Invalid controller checkpoint: {controller_path}")
+    if meta.get("aux_saved") and client._aux_client is None:
+        raise RuntimeError(
+            f"Checkpoint {checkpoint_dir} contains external auxiliary references, "
+            "but aux_object_store is not configured."
+        )
     if meta["storage_saved"]:
         client.load_storage_checkpoint(str(checkpoint_dir))
 
     client.load_controller_checkpoint(str(controller_path))
+    if meta.get("aux_saved"):
+        aux_output.load_aux_checkpoint(client, checkpoint_dir)
 
     logger.info(f"Checkpoint loaded from {checkpoint_dir}")
 
