@@ -239,7 +239,7 @@ def test_async_storage_wait_allows_other_coroutines(e2e_client, backend_name, mo
         e2e_client.clear_partition(partition)
 
 
-@pytest.mark.parametrize("clear", ["partition", "samples", "fields", "unlinked_public"])
+@pytest.mark.parametrize("clear", ["partition", "samples", "keys", "fields", "unlinked_public"])
 def test_cancelled_clear_finishes_before_keys_are_reused(e2e_client, backend_name, monkeypatch, clear):
     from transfer_queue.controller import PUBLIC_PARTITION
 
@@ -281,6 +281,8 @@ def test_cancelled_clear_finishes_before_keys_are_reused(e2e_client, backend_nam
                 operation = client.async_clear_partition(partition)
             elif clear == "samples":
                 operation = client.async_clear_samples(metadata)
+            elif clear == "keys":
+                operation = client.async_kv_clear_keys([key], partition)
             elif clear == "fields":
                 operation = client.async_kv_clear_fields([key], partition, ["tokens"])
             else:
