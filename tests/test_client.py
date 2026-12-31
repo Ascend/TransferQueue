@@ -983,6 +983,8 @@ async def test_late_clear_preserves_recreated_partition(clear_client, first_to_f
 async def test_clear_completion_is_consumed_once_after_restore(clear_client, tmp_path):
     """A repeated completion must not touch a row that reused the old index."""
     client = clear_client
+    await client.async_kv_retrieve_meta("warmup", "warmup", create=True)
+    await client.async_clear_partition("warmup")
     old = await client.async_kv_retrieve_meta("old", "train", create=True)
     checkpoint = str(tmp_path / "controller")
     await client.async_save_controller_checkpoint(checkpoint)
@@ -1000,6 +1002,8 @@ async def test_clear_completion_is_consumed_once_after_restore(clear_client, tmp
     assert await client.async_kv_exists(["new"], "train") == {"new": []}
     other = await client.async_kv_retrieve_meta("other", "train", create=True)
     assert other.global_indexes != new.global_indexes
+    await client.async_clear_partition("train")
+    assert await client.async_get_partition_list() == []
 
 
 class TestClientKVInterface:

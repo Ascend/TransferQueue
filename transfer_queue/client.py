@@ -578,7 +578,12 @@ class AsyncTransferQueueClient:
 
     @_finish_before_cancelling
     async def _clear(
-        self, request_type: ZMQRequestType, response_type: ZMQRequestType, body: dict[str, Any]
+        self,
+        request_type: ZMQRequestType,
+        response_type: ZMQRequestType,
+        body: dict[str, Any],
+        *,
+        clear_fields: bool = False,
     ) -> list[str]:
         """Keep the marked indexes reserved until storage has finished deleting their payloads."""
         self._require_storage_manager()
@@ -593,7 +598,7 @@ class AsyncTransferQueueClient:
             return keys
 
         for metadata in response.body["metadata"]:
-            if body.get("fields") is not None:
+            if clear_fields:
                 await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
             elif metadata.field_names or not isinstance(self.storage_manager, KVStorageManager):
                 # SimpleStorage must remove the row even if it has no fields.
@@ -827,6 +832,7 @@ class AsyncTransferQueueClient:
             ZMQRequestType.KV_MARK_CLEARING,
             ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
             {"keys": keys, "partition_id": partition_id, "fields": fields},
+            clear_fields=True,
         )
 
     async def async_kv_retrieve_keys(

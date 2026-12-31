@@ -934,8 +934,6 @@ class DataPartitionStatus:
         snapshot = cls.__new__(cls)
 
         for name, value in self.__dict__.items():
-            if name == "created_after_clear_id":
-                continue  # Clear IDs are local to the running controller.
             if isinstance(value, Tensor):
                 new_val = value.clone().detach()
             else:
@@ -1775,6 +1773,8 @@ class TransferQueueController:
 
         This prevents consumers from reading data that is about to be deleted from
         storage, closing the window between storage clear and controller clear.
+        Direct actor calls do not retain index references; client clears use the
+        ZMQ ``MARK_*`` + ``FINISH_CLEAR`` protocol so overlapping clears stay reserved.
 
         Args:
             global_indexes: global indexes to mark as pending deletion
@@ -2705,13 +2705,17 @@ class TransferQueueController:
     ) -> dict[str, Any]:
         """Reserve marked rows and give the client one completion ID for the whole request."""
         batches = [batch for batch in batches if batch.size]
-        if not batches and partition_id is None:
+        # An empty but existing partition still owns its sampler cache.
+        clear_partition = partition_id is not None and partition_id in self.partitions
+        if not batches and not clear_partition:
             return {"metadata": [], "clear_id": None}
 
         indexes = {batch.partition_ids[0]: np.asarray(batch.global_indexes, dtype=np.intp) for batch in batches}
         self.index_manager.retain(indexes)
         self._next_clear_id += 1
-        self._pending_clears[self._next_clear_id] = _PendingClear(indexes, partition_id, fields_only)
+        self._pending_clears[self._next_clear_id] = _PendingClear(
+            indexes, partition_id if clear_partition else None, fields_only
+        )
         return {"metadata": batches, "clear_id": self._next_clear_id}
 
     def _handle_mark_clearing_request(self, request_msg: ZMQMessage) -> ZMQMessage:
@@ -2720,11 +2724,10 @@ class TransferQueueController:
         if partition_id is None:
             batches = self.mark_clearing(params["global_indexes"], params["partition_ids"])
         elif (partition := self._get_partition(partition_id)) is not None:
-            # Even an empty partition still owns its sampler cache.
             indexes = sorted(partition.global_indexes | partition.pre_allocated_global_indexes)
             batches = self.mark_clearing(indexes, [partition_id] * len(indexes))
         else:
-            batches, partition_id = [], None
+            batches = []
         body = self._begin_clear(batches, partition_id=partition_id)
         return self._make_response(request_msg, ZMQRequestType.MARK_CLEARING_RESPONSE, body)
 
@@ -2872,6 +2875,7 @@ class TransferQueueController:
         partition_id = params["partition_id"]
         fields = params.get("fields")
         if fields is not None:
+            # Field-only clears keep the row owner; drop field metadata now and hold row refs until FINISH_CLEAR.
             batches = [self.kv_clear_fields(params["keys"], partition_id, fields)]
         else:
             partition = self._get_partition(partition_id)
@@ -2994,6 +2998,8 @@ class TransferQueueController:
             self.index_manager.allocated_indexes = im["allocated_indexes"]
             self.index_manager.set_num_storage_units(self.index_manager.num_storage_units, im["reusable_indexes"])
             # A restored controller starts with row ownership only. RPCs belong to the old state.
+            for partition in self.partitions.values():
+                partition.created_after_clear_id = self._next_clear_id
             self.index_manager._refs = np.zeros(im["global_index_counter"], dtype=np.uint16)
             self.index_manager._refs[np.fromiter(im["allocated_indexes"], dtype=np.intp)] = 1
             self._pending_clears.clear()

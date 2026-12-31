@@ -163,6 +163,8 @@ class RustControllerActor:
 
         This prevents consumers from reading data that is about to be deleted from
         storage, closing the window between storage clear and controller clear.
+        Direct actor calls do not retain index references; client clears use the
+        ZMQ ``MARK_*`` + ``FINISH_CLEAR`` protocol so overlapping clears stay reserved.
 
         Args:
             global_indexes: Global indexes to mark as pending deletion.

@@ -370,6 +370,7 @@ impl ControllerState {
         restored.next_clear_id = self.next_clear_id;
         restored.allocator.refs = vec![0; restored.allocator.next as usize];
         for partition in restored.partitions.values_mut() {
+            partition.created_after_clear_id = restored.next_clear_id;
             partition.loads = vec![0; units];
             for &index in &partition.indexes {
                 partition.loads[(index % units as u64) as usize] += 1;

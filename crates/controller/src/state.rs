@@ -1258,6 +1258,7 @@ impl ControllerState {
                 ))
             }
             "KV_MARK_CLEARING" => {
+                // Field-only clears keep the row owner; drop field metadata now and hold row refs until FINISH_CLEAR.
                 let (batches, target) = if field(body, "fields").is_some_and(|v| !v.is_nil()) {
                     (vec![self.kv_clear_fields(body)?], ClearTarget::Fields)
                 } else {
@@ -1404,7 +1405,10 @@ impl ControllerState {
         mut extra: Map,
     ) -> StateResult<Body> {
         // An empty but existing partition still owns its sampler cache.
-        let clear_partition = matches!(target, ClearTarget::Partition(_)) && !batches.is_empty();
+        let clear_partition = matches!(
+            &target,
+            ClearTarget::Partition(name) if self.partitions.contains_key(name)
+        );
         batches.retain(|batch| !batch.indexes.is_empty());
         let id = if batches.is_empty() && !clear_partition {
             Value::Nil
