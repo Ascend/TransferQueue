@@ -569,6 +569,17 @@ impl PartitionState {
         fields: &[&str],
         mode: &str,
     ) -> BatchMeta {
+        self.snapshot_with_backend_fields(partition_id, rows, fields, fields, mode)
+    }
+
+    fn snapshot_with_backend_fields(
+        &self,
+        partition_id: &str,
+        rows: &[LocalRow],
+        fields: &[&str],
+        backend_fields: &[&str],
+        mode: &str,
+    ) -> BatchMeta {
         let indexes: Vec<_> = rows.iter().map(|row| self.indexes[*row]).collect();
         let mut schema = Vec::with_capacity(fields.len());
         let mut selected_fields = Vec::with_capacity(fields.len());
@@ -609,7 +620,7 @@ impl PartitionState {
                     let Some(values) = self.backend_meta.get(index) else {
                         return Vec::new();
                     };
-                    fields
+                    backend_fields
                         .iter()
                         .filter_map(|&name| {
                             values.get(name).map(|raw| (name.to_owned(), raw.clone()))
@@ -1168,7 +1179,12 @@ impl ControllerState {
             "KV_RETRIEVE_META" => {
                 let name = text(body, "partition_id")?;
                 let keys = strings(body, "keys")?;
-                let metadata = self.kv_retrieve_meta(name, &keys, flag(body, "create", false)?)?;
+                let create = flag(body, "create", false)?;
+                let selection = field(body, "select_fields")
+                    .filter(|value| !value.is_nil())
+                    .map(|_| strings(body, "select_fields"))
+                    .transpose()?;
+                let metadata = self.kv_retrieve_meta(name, &keys, create, selection.as_deref())?;
                 Ok((
                     "KV_RETRIEVE_META_RESPONSE",
                     Body::Metadata(metadata, Vec::new()),
@@ -2177,7 +2193,9 @@ mod tests {
             ))
             .unwrap();
 
-        let p2_meta = state.kv_retrieve_meta("p2", &["k0", "k1"], true).unwrap();
+        let p2_meta = state
+            .kv_retrieve_meta("p2", &["k0", "k1"], true, None)
+            .unwrap();
         assert_eq!(p2_meta.indexes[0], slot);
         assert!(p2_meta.custom_meta.is_empty());
         assert!(

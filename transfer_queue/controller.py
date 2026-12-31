@@ -1636,6 +1636,7 @@ class TransferQueueController:
         batch_global_indexes: list[int],
         data_fields: list[str],
         mode: str = "fetch",
+        select_fields: list[str] | None = None,
     ) -> BatchMeta:
         """
         Generate BatchMeta for specific samples in a partition.
@@ -1650,6 +1651,7 @@ class TransferQueueController:
             batch_global_indexes: List of sample indices to include in the batch
             data_fields: List of field names to include
             mode: Operation mode - 'fetch', 'insert', or 'force_fetch'
+            select_fields: Optional projection of the common ready fields for a KV read.
 
         Returns:
             BatchMeta object containing sample metadata
@@ -1666,6 +1668,9 @@ class TransferQueueController:
 
         batch_size = len(batch_global_indexes)
 
+        available = set(data_fields)
+        if select_fields is not None:
+            data_fields = list(dict.fromkeys(f for f in select_fields if f in available))
         field_schema = partition.get_field_schema(data_fields, batch_global_indexes)
 
         # In insert mode, create placeholder schema for unregistered fields so that
@@ -1706,18 +1711,22 @@ class TransferQueueController:
         if partition.custom_meta:
             custom_meta_list = [partition.custom_meta.get(idx, {}) for idx in batch_global_indexes]
 
-        wanted = set(data_fields)
         backend_meta_by_index = partition.field_custom_backend_meta
         custom_backend_meta_list = None
         if backend_meta_by_index:
+            # BatchMeta.select_fields also keeps reserved backend metadata.
+            backend_fields = available
+            if select_fields is not None:
+                backend_fields = set(data_fields).union(f for f in available if f.startswith("_"))
             custom_backend_meta_list = [
-                {name: value for name, value in backend_meta_by_index[idx].items() if name in wanted}
+                {name: value for name, value in backend_meta_by_index[idx].items() if name in backend_fields}
                 if idx in backend_meta_by_index
                 else {}
                 for idx in batch_global_indexes
             ]
         links_list = None
         if partition.links:
+            wanted = set(data_fields)
             links_list = [
                 {name: source for name, source in partition.links.get(global_index, {}).items() if name in wanted}
                 for global_index in batch_global_indexes
@@ -1934,15 +1943,17 @@ class TransferQueueController:
         keys: list[str],
         partition_id: str,
         create: bool = False,
+        select_fields: list[str] | None = None,
     ) -> BatchMeta:
         """
         Retrieve BatchMeta from the controller using a list of keys.
-        For non-existing keys, we simply emit them in returned BatchMeta.
+        Missing keys are omitted unless create is set.
 
         Args:
             keys: List of keys to retrieve from the controller
             partition_id: Partition id to retrieve from the controller
             create: Whether to register new keys if not found.
+            select_fields: Optional subset of fields ready for every returned key.
 
         Returns:
             metadata: BatchMeta of the requested keys
@@ -1990,7 +2001,9 @@ class TransferQueueController:
         verified_global_indexes = [idx for idx in global_indexes if idx is not None]
 
         data_fields = _fields_ready_in_all(partition, verified_global_indexes)
-        return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode="force_fetch")
+        # An empty projection of a ready batch is still ready, unlike a batch with no common fields.
+        mode = "fetch" if data_fields else "force_fetch"
+        return self.generate_batch_meta(partition_id, verified_global_indexes, data_fields, mode, select_fields)
 
     def kv_exists(self, keys: list[str], partition_id: str) -> dict[str, list[str]]:
         """Map each existing key to its ready fields, linked ones included, without logging the missing.
@@ -2767,6 +2780,7 @@ class TransferQueueController:
             keys=params["keys"],
             partition_id=params["partition_id"],
             create=params["create"],
+            select_fields=params.get("select_fields"),
         )
         return self._make_response(
             request_msg,

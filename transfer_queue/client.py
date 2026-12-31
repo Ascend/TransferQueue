@@ -816,6 +816,7 @@ class AsyncTransferQueueClient:
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
+        select_fields: list[str] | str | None = None,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -823,6 +824,8 @@ class AsyncTransferQueueClient:
             keys: One key or a nonempty list of string keys.
             partition_id: Partition containing the keys.
             create: Whether to register missing keys.
+            select_fields: Keep only these fields among those ready for every key.
+                None keeps all common fields. Selection does not change batch readiness.
 
         Raises:
             TypeError: If keys is neither a string nor a list of strings.
@@ -830,15 +833,16 @@ class AsyncTransferQueueClient:
         """
         keys = _normalize_kv_keys(keys)
 
+        body: dict[str, Any] = {"keys": keys, "partition_id": partition_id, "create": create}
+        if isinstance(select_fields, str):
+            select_fields = [select_fields]
+        if select_fields is not None:
+            body["select_fields"] = select_fields
         try:
             response_msg = await self._request_controller(
                 request_type=ZMQRequestType.KV_RETRIEVE_META,
                 response_type=ZMQRequestType.KV_RETRIEVE_META_RESPONSE,
-                body={
-                    "keys": keys,
-                    "partition_id": partition_id,
-                    "create": create,
-                },
+                body=body,
             )
             return response_msg.body.get("metadata", BatchMeta.empty())
         except Exception as e:
@@ -1528,9 +1532,14 @@ class TransferQueueClient(AsyncTransferQueueClient):
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
+        select_fields: list[str] | str | None = None,
     ) -> BatchMeta:
         """Blocking counterpart of ``AsyncTransferQueueClient.async_kv_retrieve_meta``."""
-        return self._run_coroutine(self.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=create))
+        return self._run_coroutine(
+            self.async_kv_retrieve_meta(
+                keys=keys, partition_id=partition_id, create=create, select_fields=select_fields
+            )
+        )
 
     def kv_prepare_update(
         self, keys: list[str], partition_id: str, fields: list[str]

@@ -1186,7 +1186,9 @@ async def async_kv_batch_get(
     """
     tq_client = _maybe_create_tq_client()
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, select_fields=select_fields
+    )
 
     if batch_meta.size == 0:
         raise ValueError("keys or partition were not found!")
@@ -1198,13 +1200,6 @@ async def async_kv_batch_get(
         raise ValueError(
             f"{len(missing)} of {len(requested)} keys were not found in partition {partition_id!r}: {missing[:20]}"
         )
-
-    if select_fields is not None:
-        if isinstance(select_fields, str):
-            fields_to_fetch = [select_fields]
-        else:
-            fields_to_fetch = select_fields
-        batch_meta = batch_meta.select_fields(fields_to_fetch)
 
     if not batch_meta.is_ready:
         raise ValueError("Some fields are not ready in all the requested keys!")

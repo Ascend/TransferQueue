@@ -28,8 +28,10 @@ import torch
 import zmq
 from tensordict import NonTensorStack, TensorDict
 
-from transfer_queue.controller import TransferQueueController
+from transfer_queue.client import AsyncTransferQueueClient
+from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.metadata import BatchMeta
+from transfer_queue.rust_controller import RustControllerActor
 from transfer_queue.storage import AsyncSimpleStorageManager
 from transfer_queue.storage.managers.base import prepare_write_fields
 from transfer_queue.storage.managers.simple_storage_manager import _parser_arg_identity
@@ -42,12 +44,13 @@ from transfer_queue.utils.zmq_utils import ZMQMessage, ZMQRequestType, ZMQServer
 
 
 @contextmanager
-def local_storage_manager(monkeypatch, num_units):
+def local_storage_manager(monkeypatch, num_units, controller_cls=TransferQueueController):
     """Run the real manager and its ZMQ peers on loopback."""
     monkeypatch.setattr("transfer_queue.controller.get_node_ip_address", lambda: "127.0.0.1")
+    monkeypatch.setattr("transfer_queue.rust_controller.get_node_ip_address", lambda: "127.0.0.1")
     monkeypatch.setattr("transfer_queue.storage.simple_storage.get_node_ip_address", lambda: "127.0.0.1")
     with ExitStack() as cleanup:
-        controller = TransferQueueController.__ray_metadata__.modified_class()
+        controller = controller_cls.__ray_metadata__.modified_class()
         cleanup.callback(controller.shutdown)
         units = []
         for _ in range(num_units):
@@ -58,6 +61,54 @@ def local_storage_manager(monkeypatch, num_units):
         manager = AsyncSimpleStorageManager(controller.get_zmq_server_info(), {"zmq_info": infos})
         cleanup.callback(manager.close)
         yield controller, manager, units
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("controller_cls", [TransferQueueController, RustControllerActor], ids=["python", "rust"])
+async def test_kv_projection_matches_select_fields_on_the_wire(monkeypatch, controller_cls):
+    """Check the controller reply itself, before the public GET can filter anything."""
+    if controller_cls is RustControllerActor:
+        pytest.importorskip("transfer_queue._controller_engine")
+    with (
+        local_storage_manager(monkeypatch, 1, controller_cls) as (controller, manager, _),
+        closing(AsyncTransferQueueClient("TQ_CLIENT_projection", controller.get_zmq_server_info())) as client,
+    ):
+        meta = await client.async_kv_retrieve_meta(["a", "b", "c"], "train", create=True)
+        a, b, c = meta.global_indexes
+        meta.update_custom_meta([{"key": k} for k in ("a", "b", "c")])
+        await client.async_set_custom_meta(meta)
+        scalar = {"dtype": torch.int64, "shape": (), "is_nested": False, "is_non_tensor": False}
+        tokens = dict(scalar, shape=None, is_nested=True, per_sample_shapes=[(2,), (3,)])
+        await manager.notify_data_update(
+            "train",
+            [a, b],
+            {"tokens": tokens, "score": scalar, "_info": scalar},
+            custom_backend_meta={a: {"tokens": 1, "score": 2, "_info": 3}},
+        )
+        await manager.notify_data_update("train", [a, b, c], {"pending": scalar}, ready=False)
+        public = await client.async_kv_retrieve_meta("shared", PUBLIC_PARTITION, create=True)
+        await manager.notify_data_update(PUBLIC_PARTITION, public.global_indexes, {"prompt": scalar})
+        with patch.object(client, "storage_manager", manager, create=True):
+            await client.async_kv_link(["a", "b"], "train", ["shared", "shared"], ["prompt"])
+
+        keys = ["b", "a", "b"]
+        full = await client.async_kv_retrieve_meta(keys, "train")
+        assert set(full.field_names) == {"score", "tokens", "_info", "prompt"}
+        assert all("prompt" in row for row in full._links)
+        for fields in (["score"], ["tokens", "score", "tokens"], ["prompt", "unknown"], ["pending"], []):
+            expected = full.select_fields(fields)
+            with patch.object(BatchMeta, "select_fields", side_effect=AssertionError("client-side projection")):
+                actual = await client.async_kv_retrieve_meta(keys, "train", select_fields=fields)
+            assert actual.global_indexes == [b, a, b]
+            assert actual.is_ready
+            assert actual.field_schema == expected.field_schema
+            assert actual.custom_meta == expected.custom_meta
+            assert actual._custom_backend_meta == expected._custom_backend_meta
+            assert actual._links == expected._links
+        # No common ready field before selection is distinct from selecting no matching fields.
+        unready = await client.async_kv_retrieve_meta(["a", "c"], "train", select_fields=["score"])
+        assert not unready.is_ready
+        assert not unready.field_names
 
 
 @pytest_asyncio.fixture

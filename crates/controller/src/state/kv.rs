@@ -2,7 +2,7 @@
 // Copyright 2026 The TransferQueue Team
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
 use super::{
@@ -80,6 +80,7 @@ impl ControllerState {
         name: &str,
         keys: &[&str],
         create: bool,
+        select_fields: Option<&[&str]>,
     ) -> StateResult<BatchMeta> {
         if create {
             if name == PUBLIC_PARTITION
@@ -97,8 +98,25 @@ impl ControllerState {
             return Ok(BatchMeta::default());
         };
         let rows = partition.rows_for_keys(keys);
-        let fields = partition.fields_ready_in_all(&rows);
-        Ok(partition.snapshot(name, &rows, &fields, "force_fetch"))
+        let mut common = partition.fields_ready_in_all(&rows);
+        // A ready batch stays ready even when the projection selects no fields.
+        let mode = if common.is_empty() {
+            "force_fetch"
+        } else {
+            "fetch"
+        };
+        let Some(requested) = select_fields else {
+            return Ok(partition.snapshot(name, &rows, &common, mode));
+        };
+        let mut remaining: HashSet<_> = common.iter().copied().collect();
+        let fields: Vec<_> = requested
+            .iter()
+            .copied()
+            .filter(|f| remaining.remove(f))
+            .collect();
+        // BatchMeta.select_fields also keeps reserved backend metadata.
+        common.retain(|f| f.starts_with('_') || !remaining.contains(f));
+        Ok(partition.snapshot_with_backend_fields(name, &rows, &fields, &common, mode))
     }
 
     pub(super) fn kv_list(&self, body: &Map) -> StateResult<Map> {
@@ -279,7 +297,7 @@ impl ControllerState {
                 ));
             }
         }
-        let metadata = self.kv_retrieve_meta(name, &keys, true)?;
+        let metadata = self.kv_retrieve_meta(name, &keys, true, None)?;
         let partition = &self.partitions[name];
         let merge_plan = fields
             .into_iter()
@@ -453,7 +471,9 @@ mod tests {
         let initial = row_capacity(partition);
         assert_eq!(partition.insert(2, &mut state.allocator), [0, 1]);
 
-        let first = state.kv_retrieve_meta("p", &["z", "a", "z"], true).unwrap();
+        let first = state
+            .kv_retrieve_meta("p", &["z", "a", "z"], true, None)
+            .unwrap();
         assert_eq!(first.indexes, [2, 3, 2]);
         let partition = &state.partitions["p"];
         let key_capacity = (partition.keys.capacity(), partition.index_keys.capacity());
@@ -481,7 +501,7 @@ mod tests {
         // Read-only retrieve on a missing partition neither creates it nor allocates indexes.
         assert!(
             state
-                .kv_retrieve_meta("p_kv", &["k0"], false)
+                .kv_retrieve_meta("p_kv", &["k0"], false, None)
                 .unwrap()
                 .indexes
                 .is_empty()
@@ -512,7 +532,9 @@ mod tests {
 
         // Unfinalized writes stay invisible to consumers while `kv_describe` and `kv_prepare_update` track them.
         assert_eq!(ready_fields(&state, "p_kv", "k0"), strs(&[]));
-        let hidden = state.kv_retrieve_meta("p_kv", &["k0"], false).unwrap();
+        let hidden = state
+            .kv_retrieve_meta("p_kv", &["k0"], false, None)
+            .unwrap();
         assert!(hidden.schema.is_empty() && hidden.status == vec![0]);
 
         let (_, clear_body) = state
@@ -635,7 +657,7 @@ mod tests {
     fn kv_clear_fields_and_validate_dump_schema() {
         let mut state = ControllerState::new(1, 1);
         let idx = state
-            .kv_retrieve_meta("p_dump", &["k0"], true)
+            .kv_retrieve_meta("p_dump", &["k0"], true, None)
             .unwrap()
             .indexes[0];
         notify(

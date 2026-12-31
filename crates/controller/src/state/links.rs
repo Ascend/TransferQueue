@@ -546,7 +546,7 @@ mod tests {
     fn kv_link_validation_and_public_reference_protection() {
         let mut state = ControllerState::new(1, 1);
         let pub_meta = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready", "pub_unready"], true)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready", "pub_unready"], true, None)
             .unwrap();
         notify(
             &mut state,
@@ -587,7 +587,7 @@ mod tests {
         );
 
         let conflict = state
-            .kv_retrieve_meta("conflict_p", &["priv", "other"], true)
+            .kv_retrieve_meta("conflict_p", &["priv", "other"], true, None)
             .unwrap();
         notify(
             &mut state,
@@ -624,7 +624,7 @@ mod tests {
         kv_link(&mut state, "train", &["s0"], &["pub_ready"], &["prompt"]).unwrap();
         assert!(
             state
-                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true)
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true, None)
                 .err()
                 .unwrap()
                 .contains("are linked by keys")
@@ -653,7 +653,7 @@ mod tests {
         );
 
         let alt_idx = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_alt"], true)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_alt"], true, None)
             .unwrap()
             .indexes[0];
         notify(
@@ -666,7 +666,7 @@ mod tests {
         kv_link(&mut state, "train", &["s0"], &["pub_alt"], &["prompt"]).unwrap();
         assert!(
             state
-                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true)
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_ready"], true, None)
                 .is_ok()
         );
     }
@@ -675,7 +675,7 @@ mod tests {
     fn public_link_refresh_unlink_and_orphan_reclamation() {
         let mut state = ControllerState::new(1, 1);
         let pub_meta = state
-            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_used", "pub_staged"], true)
+            .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_used", "pub_staged"], true, None)
             .unwrap();
         let used_idx = pub_meta.indexes[0];
         notify(
@@ -697,7 +697,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_staged", "pub_used"], false)
+                .kv_retrieve_meta(PUBLIC_PARTITION, &["pub_staged", "pub_used"], false, None)
                 .unwrap()
                 .status,
             [1, 1]
@@ -725,7 +725,7 @@ mod tests {
         );
         assert_eq!(
             state
-                .kv_retrieve_meta("train", &["s0"], false)
+                .kv_retrieve_meta("train", &["s0"], false, None)
                 .unwrap()
                 .status,
             vec![0]
@@ -738,7 +738,9 @@ mod tests {
             jagged_prompt,
             true,
         );
-        let refreshed = state.kv_retrieve_meta("train", &["s0"], false).unwrap();
+        let refreshed = state
+            .kv_retrieve_meta("train", &["s0"], false, None)
+            .unwrap();
         assert_eq!(refreshed.status, vec![1]);
         let (_, prompt_schema) = refreshed
             .schema
