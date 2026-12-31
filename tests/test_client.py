@@ -846,6 +846,15 @@ class TestClientKVInterface:
     """Tests for client KV interface methods."""
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("fields", [b"", b"score", [123], ["score", 123]])
+    async def test_kv_get_rejects_invalid_field_names_before_rpc(self, fields):
+        client = AsyncTransferQueueClient.__new__(AsyncTransferQueueClient)
+        client._request_controller = AsyncMock()
+        with pytest.raises(TypeError, match="select_fields"):
+            await client.async_kv_retrieve_meta("a", "train", select_fields=fields)
+        client._request_controller.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize("keys, error", [([], ValueError), (["a", 1], TypeError), (42, TypeError)])
     async def test_async_kv_clear_validates_keys_before_marking(self, monkeypatch, keys, error):
         client = AsyncTransferQueueClient.__new__(AsyncTransferQueueClient)

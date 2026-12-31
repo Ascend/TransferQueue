@@ -26,8 +26,10 @@ import pytest
 import pytest_asyncio
 import torch
 import zmq
+from omegaconf import OmegaConf
 from tensordict import NonTensorStack, TensorDict
 
+from transfer_queue import interface
 from transfer_queue.client import AsyncTransferQueueClient
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.metadata import BatchMeta
@@ -109,6 +111,30 @@ async def test_kv_projection_matches_select_fields_on_the_wire(monkeypatch, cont
         unready = await client.async_kv_retrieve_meta(["a", "c"], "train", select_fields=["score"])
         assert not unready.is_ready
         assert not unready.field_names
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("controller_cls", [TransferQueueController, RustControllerActor], ids=["python", "rust"])
+async def test_kv_get_accepts_iterable_field_names(monkeypatch, controller_cls):
+    if controller_cls is RustControllerActor:
+        pytest.importorskip("transfer_queue._controller_engine")
+    with (
+        local_storage_manager(monkeypatch, 1, controller_cls) as (controller, manager, _),
+        closing(AsyncTransferQueueClient("TQ_CLIENT_fields", controller.get_zmq_server_info())) as client,
+        patch.object(client, "storage_manager", manager, create=True),
+    ):
+        monkeypatch.setattr(interface, "_maybe_create_tq_client", lambda: client)
+        data = TensorDict({"score": torch.tensor([1, 2]), "other": torch.tensor([3, 4])}, batch_size=[2])
+        meta = await interface.async_kv_batch_put(["a", "b"], "train", fields=data)
+        for fields in (OmegaConf.create(["score"]), {"score": 1}.keys(), data.select("score").keys()):
+            result = await interface.async_kv_batch_get(meta.keys, "train", select_fields=fields)
+            assert set(result.keys()) == {"score"}
+            assert torch.equal(result["score"], data["score"])
+
+        # Checking membership in meta.fields must not exhaust a single-pass iterator.
+        result = await interface.async_kv_batch_get_by_meta(meta, select_fields=iter(["score"]))
+        assert set(result.keys()) == {"score"}
+        assert torch.equal(result["score"], data["score"])
 
 
 @pytest_asyncio.fixture

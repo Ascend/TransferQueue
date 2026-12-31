@@ -17,6 +17,7 @@ import asyncio
 import os
 import threading
 import weakref
+from collections.abc import Iterable
 from functools import wraps
 from typing import Any, Callable
 
@@ -72,6 +73,17 @@ def _normalize_kv_keys(keys: list[str] | str) -> list[str]:
     if not all(isinstance(key, str) for key in keys):
         raise TypeError("Not all elements in `keys` are strings.")
     return keys
+
+
+def _normalize_select_fields(fields: str | Iterable[str]) -> list[str]:
+    if isinstance(fields, str):
+        return [fields]
+    if isinstance(fields, bytes | bytearray):
+        raise TypeError("`select_fields` requires a string or an iterable of strings.")
+    names = fields if isinstance(fields, list) else list(fields)
+    if not all(isinstance(name, str) for name in names):
+        raise TypeError("All elements in `select_fields` must be strings.")
+    return names
 
 
 def _finish_before_cancelling(operation):
@@ -816,7 +828,7 @@ class AsyncTransferQueueClient:
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
-        select_fields: list[str] | str | None = None,
+        select_fields: str | Iterable[str] | None = None,
     ) -> BatchMeta:
         """Return metadata for keys in a partition, optionally registering missing keys.
 
@@ -828,16 +840,14 @@ class AsyncTransferQueueClient:
                 None keeps all common fields. Selection does not change batch readiness.
 
         Raises:
-            TypeError: If keys is neither a string nor a list of strings.
+            TypeError: If keys or select_fields contain invalid names.
             ValueError: If keys is an empty list.
         """
         keys = _normalize_kv_keys(keys)
 
         body: dict[str, Any] = {"keys": keys, "partition_id": partition_id, "create": create}
-        if isinstance(select_fields, str):
-            select_fields = [select_fields]
         if select_fields is not None:
-            body["select_fields"] = select_fields
+            body["select_fields"] = _normalize_select_fields(select_fields)
         try:
             response_msg = await self._request_controller(
                 request_type=ZMQRequestType.KV_RETRIEVE_META,
@@ -1532,7 +1542,7 @@ class TransferQueueClient(AsyncTransferQueueClient):
         keys: list[str] | str,
         partition_id: str,
         create: bool = False,
-        select_fields: list[str] | str | None = None,
+        select_fields: str | Iterable[str] | None = None,
     ) -> BatchMeta:
         """Blocking counterpart of ``AsyncTransferQueueClient.async_kv_retrieve_meta``."""
         return self._run_coroutine(
