@@ -289,6 +289,9 @@ impl FieldState {
 #[derive(Deserialize, Serialize)]
 struct PartitionState {
     created_at: f64,
+    // A clear issued before this partition existed can only target an earlier use of its name.
+    #[serde(skip)]
+    created_after_clear_id: u64,
     indexes: Vec<GlobalIndex>,
     seqs: Vec<u64>,
     next_seq: u64,
@@ -314,12 +317,13 @@ struct PartitionState {
 }
 
 impl PartitionState {
-    fn new(units: usize) -> Self {
+    fn new(units: usize, created_after_clear_id: u64) -> Self {
         Self {
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64(),
+            created_after_clear_id,
             indexes: Vec::new(),
             seqs: Vec::new(),
             next_seq: 0,
@@ -1434,7 +1438,9 @@ impl ControllerState {
                     }
                 }
                 ClearTarget::Partition(name) => {
-                    if let Some(partition) = self.partitions.get(&name) {
+                    if let Some(partition) = self.partitions.get(&name)
+                        && id > partition.created_after_clear_id
+                    {
                         cleared = partition.indexes.len() - partition.reserved.len();
                         self.clear_partition(&name);
                         removed = Some(name);
@@ -1579,7 +1585,7 @@ impl ControllerState {
         if self.partitions.contains_key(name) {
             return;
         }
-        let mut partition = PartitionState::new(self.allocator.reusable.len());
+        let mut partition = PartitionState::new(self.allocator.reusable.len(), self.next_clear_id);
         partition.reserve_rows(self.preallocate);
         for _ in 0..self.preallocate {
             let row = partition.add_row(&mut self.allocator);
@@ -1915,7 +1921,7 @@ mod tests {
             reusable: vec![VecDeque::new(); 2],
             refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(2);
+        let mut partition = PartitionState::new(2, 0);
 
         // Allocate 70 rows (spanning two 64-bit bitmap words) starting at a large sparse GlobalIndex.
         let rows = partition.insert(70, &mut allocator);
@@ -1970,7 +1976,7 @@ mod tests {
             reusable: vec![VecDeque::new(); 1],
             refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(1);
+        let mut partition = PartitionState::new(1, 0);
         let rows = partition.insert(3, &mut allocator);
         let indexes = partition.indexes.clone();
 
@@ -2134,7 +2140,7 @@ mod tests {
             reusable: vec![VecDeque::new(); 1],
             refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(1);
+        let mut partition = PartitionState::new(1, 0);
         let rows = partition.insert(3, &mut allocator);
         let indexes = partition.indexes.clone();
 

@@ -343,6 +343,8 @@ class DataPartitionStatus:
 
     partition_id: str
     created_at: float = field(default_factory=time.time)
+    # A clear issued before this partition existed can only target an earlier use of its name.
+    created_after_clear_id: int = field(default=0, kw_only=True)
 
     # Production status tensor - dynamically expandable
     # Values: 0 = not produced, 1 = ready for consumption
@@ -932,6 +934,8 @@ class DataPartitionStatus:
         snapshot = cls.__new__(cls)
 
         for name, value in self.__dict__.items():
+            if name == "created_after_clear_id":
+                continue  # Clear IDs are local to the running controller.
             if isinstance(value, Tensor):
                 new_val = value.clone().detach()
             else:
@@ -1243,7 +1247,9 @@ class TransferQueueController:
             logger.warning(f"Partition {partition_id} already exists")
             return False
 
-        self.partitions[partition_id] = DataPartitionStatus(partition_id=partition_id)
+        self.partitions[partition_id] = DataPartitionStatus(
+            partition_id=partition_id, created_after_clear_id=self._next_clear_id
+        )
 
         # Pre-allocate global indexes for consumer consumption tracking
         global_indexes = self.index_manager.allocate_indexes(partition_id, count=TQ_PRE_ALLOC_SAMPLE_NUM)
@@ -2723,13 +2729,14 @@ class TransferQueueController:
         return self._make_response(request_msg, ZMQRequestType.MARK_CLEARING_RESPONSE, body)
 
     def _handle_finish_clear_request(self, request_msg: ZMQMessage) -> ZMQMessage:
-        pending = self._pending_clears.pop(request_msg.body["clear_id"], None)
+        clear_id = request_msg.body["clear_id"]
+        pending = self._pending_clears.pop(clear_id, None)
         cleared = 0
         if pending is not None:
             try:
                 if pending.partition_id is not None:
                     partition = self._get_partition(pending.partition_id)
-                    if partition is not None:
+                    if partition is not None and clear_id > partition.created_after_clear_id:
                         cleared = partition.total_samples_num
                         self.clear_partition(pending.partition_id)
                 elif not pending.fields_only:

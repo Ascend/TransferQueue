@@ -944,6 +944,42 @@ async def test_clear_holds_indexes_until_all_storage_calls_finish(clear_client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_to_finish", [0, 1])
+async def test_late_clear_preserves_recreated_partition(clear_client, first_to_finish):
+    """After recreation, the late ID can be less than or equal to the last issued ID."""
+    client = clear_client
+    old = await client.async_kv_retrieve_meta("old", "train", create=True)
+    pending = []
+    for _ in range(2):
+        marked = await client._request_controller(
+            ZMQRequestType.MARK_CLEARING, ZMQRequestType.MARK_CLEARING_RESPONSE, {"partition_id": "train"}
+        )
+        await client.storage_manager.clear_data(marked.body["metadata"][0])
+        pending.append(marked.body["clear_id"])
+
+    async def finish(clear_id):
+        reply = await client._request_controller(
+            ZMQRequestType.FINISH_CLEAR, ZMQRequestType.FINISH_CLEAR_RESPONSE, {"clear_id": clear_id}
+        )
+        return reply.body["cleared_samples"]
+
+    assert await finish(pending.pop(first_to_finish)) == 1
+    assert await client.async_get_partition_list() == []
+    new = await client.async_kv_retrieve_meta("new", "train", create=True)
+    new = await client.async_put(TensorDict({"x": torch.tensor([[22]])}, batch_size=1), metadata=new)
+    assert new.global_indexes != old.global_indexes
+
+    assert await finish(pending.pop()) == 0
+    assert await client.async_kv_exists(["new"], "train") == {"new": ["x"]}
+    assert (await client.async_get_data(new))["x"].unbind()[0].item() == 22
+    reused = await client.async_kv_retrieve_meta("reused", "other", create=True)
+    assert reused.global_indexes == old.global_indexes
+
+    await client.async_clear_partition("train")
+    assert await client.async_get_partition_list() == ["other"]
+
+
+@pytest.mark.asyncio
 async def test_clear_completion_is_consumed_once_after_restore(clear_client, tmp_path):
     """A repeated completion must not touch a row that reused the old index."""
     client = clear_client
