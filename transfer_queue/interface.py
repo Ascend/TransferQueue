@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import time
 from collections import Counter, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from importlib import resources
 from pathlib import Path
@@ -47,7 +48,7 @@ from tensordict import TensorDict
 from tensordict.tensorclass import NonTensorStack
 
 from transfer_queue import data_dump
-from transfer_queue.client import TransferQueueClient
+from transfer_queue.client import TransferQueueClient, _normalize_select_fields
 from transfer_queue.controller import PUBLIC_PARTITION, TransferQueueController
 from transfer_queue.kv_lock import _close_lock_managers, _lock_settings, _start_lock_managers
 from transfer_queue.metadata import KVBatchMeta
@@ -498,7 +499,7 @@ def kv_batch_put(
     )
 
 
-def kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str] | str | None = None) -> TensorDict:
+def kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: str | Iterable[str] | None = None) -> TensorDict:
     """Get data from TransferQueue using KVBatchMeta.
 
     This is a convenience method for retrieving data using KVBatchMeta returned
@@ -508,10 +509,7 @@ def kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str] | str | Non
     Args:
         meta: KVBatchMeta object returned from a previous put operation (e.g., kv_put,
               kv_batch_put). It contains keys, partition_id, and fields information.
-        select_fields: Optional field(s) to retrieve, which overrides the fields
-                       recorded in the given KVBatchMeta. If None, uses all fields
-                       from meta.fields. Can be a single field name (str) or a list
-                       of field names.
+        select_fields: A field name or an iterable of field names. None uses all fields in meta.fields.
 
     Returns:
         TensorDict with the requested data
@@ -541,7 +539,7 @@ def kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str] | str | Non
 def kv_batch_get(
     keys: list[str] | str,
     partition_id: str,
-    select_fields: list[str] | str | None = None,
+    select_fields: str | Iterable[str] | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
 ) -> TensorDict:
@@ -552,7 +550,7 @@ def kv_batch_get(
     Args:
         keys: Single key or list of keys to retrieve
         partition_id: Partition containing the keys
-        select_fields: Optional field(s) to retrieve. If None, retrieves all fields. Fields
+        select_fields: A field name or an iterable of field names. None retrieves all fields. Fields
             not ready in every key (missing, or not finalized) are omitted from the result.
         data_parser: Advanced. Optional ``data_parser(data, args) -> dict`` that each storage
             unit runs on its share of the batch before replying, so only the parsed values cross
@@ -1085,7 +1083,7 @@ async def async_kv_batch_put(
     )
 
 
-async def async_kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str] | str | None = None) -> TensorDict:
+async def async_kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: str | Iterable[str] | None = None) -> TensorDict:
     """Asynchronously get data from TransferQueue using KVBatchMeta.
 
     This is a convenience method for retrieving data using KVBatchMeta returned
@@ -1095,10 +1093,7 @@ async def async_kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str]
     Args:
         meta: KVBatchMeta object returned from a previous put operation (e.g., async_kv_put,
               async_kv_batch_put). It contains keys, partition_id, and fields information.
-        select_fields: Optional field(s) to retrieve, which overrides the fields
-                       recorded in the given KVBatchMeta. If None, uses all fields
-                       from meta.fields. Can be a single field name (str) or a list
-                       of field names.
+        select_fields: A field name or an iterable of field names. None uses all fields in meta.fields.
 
     Returns:
         TensorDict with the requested data
@@ -1124,28 +1119,21 @@ async def async_kv_batch_get_by_meta(meta: KVBatchMeta, select_fields: list[str]
     if meta.partition_id is None:
         raise ValueError("Must provide partition_id in the input KVBatchMeta.")
 
-    fields_to_fetch: list[str] | None
+    fields_to_fetch = meta.fields
     if select_fields is not None:
-        if isinstance(select_fields, str):
-            fields_to_fetch = [select_fields]
-        else:
-            fields_to_fetch = select_fields
-
-        assert fields_to_fetch is not None
+        fields_to_fetch = _normalize_select_fields(select_fields)
         if meta.fields is None or any(f not in meta.fields for f in fields_to_fetch):
             raise ValueError(
                 f"Some fields assigned in select_fields not found in the metadata. "
                 f"Assigned: {fields_to_fetch}; Fields in KVBatchMeta: {meta.fields}."
             )
-    else:
-        fields_to_fetch = meta.fields
     return await async_kv_batch_get(keys=meta.keys, partition_id=meta.partition_id, select_fields=fields_to_fetch)
 
 
 async def async_kv_batch_get(
     keys: list[str] | str,
     partition_id: str,
-    select_fields: list[str] | str | None = None,
+    select_fields: str | Iterable[str] | None = None,
     data_parser: Callable[[dict[str, list], list | None], dict[str, list]] | None = None,
     parser_args: list | None = None,
 ) -> TensorDict:
@@ -1156,7 +1144,7 @@ async def async_kv_batch_get(
     Args:
         keys: Single key or list of keys to retrieve
         partition_id: Partition containing the keys
-        select_fields: Optional field(s) to retrieve. If None, retrieves all fields. Fields
+        select_fields: A field name or an iterable of field names. None retrieves all fields. Fields
             not ready in every key (missing, or not finalized) are omitted from the result.
         data_parser: Advanced. Optional parser the storage units run before replying; see
             ``kv_batch_get`` for its contract and constraints.
@@ -1186,7 +1174,9 @@ async def async_kv_batch_get(
     """
     tq_client = _maybe_create_tq_client()
 
-    batch_meta = await tq_client.async_kv_retrieve_meta(keys=keys, partition_id=partition_id, create=False)
+    batch_meta = await tq_client.async_kv_retrieve_meta(
+        keys=keys, partition_id=partition_id, select_fields=select_fields
+    )
 
     if batch_meta.size == 0:
         raise ValueError("keys or partition were not found!")
@@ -1198,13 +1188,6 @@ async def async_kv_batch_get(
         raise ValueError(
             f"{len(missing)} of {len(requested)} keys were not found in partition {partition_id!r}: {missing[:20]}"
         )
-
-    if select_fields is not None:
-        if isinstance(select_fields, str):
-            fields_to_fetch = [select_fields]
-        else:
-            fields_to_fetch = select_fields
-        batch_meta = batch_meta.select_fields(fields_to_fetch)
 
     if not batch_meta.is_ready:
         raise ValueError("Some fields are not ready in all the requested keys!")
