@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use super::{
     ControllerState, LocalRow, PUBLIC_PARTITION, PartitionState, StateResult, flag, strings,
@@ -57,12 +58,19 @@ impl ControllerState {
     pub(super) fn register_keys(&mut self, name: &str, keys: &[&str]) {
         self.create_partition(name);
         let partition = &mut self.partitions[name];
+        // Later batches may be entirely overwrites. Counting new keys needs a second pass.
+        if partition.keys.is_empty() {
+            partition.reserve_rows(keys.len());
+            partition.keys.reserve(keys.len());
+            partition.index_keys.reserve(keys.len());
+        }
         for &key in keys {
             if !partition.keys.contains_key(key) {
-                let row = partition.insert(1, &mut self.allocator)[0];
+                let row = partition.insert_row(&mut self.allocator);
                 let index = partition.indexes[row];
-                partition.keys.insert(key.to_owned(), index);
-                partition.index_keys.insert(index, key.to_owned());
+                let key = Arc::from(key);
+                partition.keys.insert(Arc::clone(&key), index);
+                partition.index_keys.insert(index, key);
             }
         }
     }
@@ -111,7 +119,7 @@ impl ControllerState {
                             Some(raw) => raw.decode()?,
                             None => Value::Map(Vec::new()),
                         };
-                        Ok((key.as_str().into(), tag))
+                        Ok((key.as_ref().into(), tag))
                     })
                     .collect::<StateResult<Vec<_>>>()?;
                 Ok((name.as_str().into(), Value::Map(keys)))
@@ -199,7 +207,7 @@ impl ControllerState {
                                 .index_keys
                                 .get(source)
                                 .ok_or_else(|| format!("public row {source} has no key"))?;
-                            Ok((name.as_str().into(), target.as_str().into()))
+                            Ok((name.as_str().into(), target.as_ref().into()))
                         })
                         .collect::<StateResult<Vec<_>>>()?
                 }
@@ -417,6 +425,37 @@ mod tests {
         field(field(&res, "ready").unwrap().as_map().unwrap(), key)
             .unwrap()
             .clone()
+    }
+
+    #[test]
+    fn inserts_reuse_reserved_rows_and_share_keys_across_indexes() {
+        let mut state = ControllerState::new(2, 8);
+        state.create_partition("p");
+        let row_capacity =
+            |p: &PartitionState| (p.indexes.capacity(), p.seqs.capacity(), p.rows.capacity());
+        let partition = &mut state.partitions["p"];
+        let initial = row_capacity(partition);
+        assert_eq!(partition.insert(2, &mut state.allocator), [0, 1]);
+
+        let first = state.kv_retrieve_meta("p", &["z", "a", "z"], true).unwrap();
+        assert_eq!(first.indexes, [2, 3, 2]);
+        let partition = &state.partitions["p"];
+        let key_capacity = (partition.keys.capacity(), partition.index_keys.capacity());
+
+        let mut mixed = ["z"; 32];
+        mixed[1] = "new";
+        state.register_keys("p", &mixed);
+        let partition = &mut state.partitions["p"];
+        assert_eq!(row_capacity(partition), initial);
+        assert_eq!(
+            (partition.keys.capacity(), partition.index_keys.capacity()),
+            key_capacity
+        );
+        assert_eq!(partition.keys["new"], 4);
+        for (key, &index) in &partition.keys {
+            assert!(Arc::ptr_eq(key, &partition.index_keys[&index]));
+        }
+        assert_eq!(partition.insert(4, &mut state.allocator), [5, 6, 7, 8]);
     }
 
     #[test]

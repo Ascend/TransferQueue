@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use rmpv::Value;
 
@@ -113,7 +113,8 @@ impl ControllerState {
         if file.read_exact(&mut header).is_err() || header.as_slice() != HEADER {
             return Err("unsupported Rust Controller checkpoint format".into());
         }
-        let restored: Self = rmp_serde::from_read(&mut file).map_err(|error| error.to_string())?;
+        let mut restored: Self =
+            rmp_serde::from_read(&mut file).map_err(|error| error.to_string())?;
         if !file
             .fill_buf()
             .map_err(|error| error.to_string())?
@@ -122,6 +123,13 @@ impl ControllerState {
             return Err("trailing bytes in Rust Controller checkpoint".into());
         }
         restored.validate_invariants(units)?;
+        // MessagePack stores the two key maps independently. Restore sharing after checking both.
+        for partition in restored.partitions.values_mut() {
+            for (key, &index) in &partition.keys {
+                let reverse = partition.index_keys.get_mut(&index).expect("validated key");
+                *reverse = Arc::clone(key);
+            }
+        }
         Ok(restored)
     }
 
@@ -499,10 +507,10 @@ mod tests {
         // Runtime settings (`preallocate` and `metrics`), derived `loads`, and reverse link index survive restore.
         assert_eq!(target.preallocate, 9);
         assert!(target.metrics.is_some());
-        assert_eq!(
-            target.partitions["train"].loads.iter().sum::<usize>(),
-            target.partitions["train"].indexes.len()
-        );
+        let train = &target.partitions["train"];
+        assert_eq!(train.loads.iter().sum::<usize>(), train.indexes.len());
+        let (key, index) = train.keys.get_key_value("k0").unwrap();
+        assert!(Arc::ptr_eq(key, &train.index_keys[index]));
         assert!(target.kv_retrieve_meta(pub_part, &["pk"], true).is_err());
         assert_eq!(
             target
@@ -603,6 +611,18 @@ mod tests {
                 .err()
                 .unwrap()
                 .contains("unsupported Rust Controller checkpoint format")
+        );
+
+        let partition = &mut valid.partitions["p0"];
+        partition
+            .index_keys
+            .insert(partition.keys["k0"], "wrong".into());
+        valid.save_checkpoint(ckpt.path()).unwrap();
+        assert!(
+            ControllerState::read_checkpoint(ckpt.path(), Some(2))
+                .err()
+                .unwrap()
+                .contains("invalid reverse")
         );
     }
 }

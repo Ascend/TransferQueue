@@ -278,8 +278,8 @@ struct PartitionState {
     #[serde(skip)]
     loads: Vec<usize>,
     fields: IndexMap<String, FieldState>,
-    keys: IndexMap<String, GlobalIndex>,
-    index_keys: HashMap<GlobalIndex, String>,
+    keys: IndexMap<Arc<str>, GlobalIndex>,
+    index_keys: HashMap<GlobalIndex, Arc<str>>,
     consumed: HashMap<String, Bitmap>,
     #[serde(skip)]
     consumed_cursor: HashMap<String, usize>,
@@ -319,6 +319,13 @@ impl PartitionState {
         }
     }
 
+    fn reserve_rows(&mut self, count: usize) {
+        let additional = count.saturating_sub(self.reserved.len());
+        self.indexes.reserve(additional);
+        self.seqs.reserve(additional);
+        self.rows.reserve(additional);
+    }
+
     fn add_row(&mut self, allocator: &mut IndexAllocator) -> LocalRow {
         let index = allocator.allocate(&mut self.loads);
         let row = self.indexes.len();
@@ -346,17 +353,18 @@ impl PartitionState {
         true
     }
 
+    fn insert_row(&mut self, allocator: &mut IndexAllocator) -> LocalRow {
+        let row = match self.reserved.pop_first() {
+            Some(index) => self.rows[&index],
+            None => self.add_row(allocator),
+        };
+        self.activate_row(row);
+        row
+    }
+
     fn insert(&mut self, count: usize, allocator: &mut IndexAllocator) -> Vec<LocalRow> {
-        (0..count)
-            .map(|_| {
-                let row = match self.reserved.pop_first() {
-                    Some(index) => self.rows[&index],
-                    None => self.add_row(allocator),
-                };
-                self.activate_row(row);
-                row
-            })
-            .collect()
+        self.reserve_rows(count);
+        (0..count).map(|_| self.insert_row(allocator)).collect()
     }
 
     fn fetch(&mut self, fields: &[&str], task: &str, count: usize) -> Vec<LocalRow> {
@@ -1176,7 +1184,7 @@ impl ControllerState {
                             partition
                                 .index_keys
                                 .get(&global_index(index)?)
-                                .map_or(Value::Nil, |key| key.as_str().into()),
+                                .map_or(Value::Nil, |key| key.as_ref().into()),
                         );
                     }
                 }
@@ -1457,6 +1465,7 @@ impl ControllerState {
             return;
         }
         let mut partition = PartitionState::new(self.allocator.reusable.len());
+        partition.reserve_rows(self.preallocate);
         for _ in 0..self.preallocate {
             let row = partition.add_row(&mut self.allocator);
             partition.reserved.insert(partition.indexes[row]);
@@ -1466,7 +1475,7 @@ impl ControllerState {
         if partition.indexes.len() > 1 {
             partition.indexes.sort_unstable();
             for (row, &index) in partition.indexes.iter().enumerate() {
-                partition.rows.insert(index, row);
+                *partition.rows.get_mut(&index).expect("preallocated row") = row;
             }
         }
         self.partitions.insert(name.to_owned(), partition);
@@ -1582,22 +1591,19 @@ impl ControllerState {
         if partition.index_keys.is_empty() {
             return Vec::new();
         }
+        let lookup = |idx| Some((idx, partition.index_keys.get(&idx)?.to_string()));
         match indexes {
             Some(requested) => requested
                 .iter()
                 .filter_map(|&idx| {
                     let &row = partition.rows.get(&idx)?;
-                    partition
-                        .active
-                        .get(row)
-                        .then(|| partition.index_keys.get(&idx).map(|key| (idx, key.clone())))
-                        .flatten()
+                    partition.active.get(row).then(|| lookup(idx)).flatten()
                 })
                 .collect(),
             None => partition
                 .active_indexes()
                 .into_iter()
-                .filter_map(|idx| partition.index_keys.get(&idx).map(|key| (idx, key.clone())))
+                .filter_map(lookup)
                 .collect(),
         }
     }
