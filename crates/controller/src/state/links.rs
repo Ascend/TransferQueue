@@ -347,7 +347,7 @@ impl ControllerState {
                     .index_keys
                     .get(source)
                     .cloned()
-                    .unwrap_or_else(|| source.to_string())
+                    .unwrap_or_else(|| source.to_string().into())
             })
             .collect();
         let examples = examples.into_sorted_vec().join(", ");
@@ -475,7 +475,7 @@ impl ControllerState {
         let metadata = public.mark_clearing(PUBLIC_PARTITION, &indexes);
         let mut keys: Vec<_> = indexes
             .iter()
-            .filter_map(|index| public.index_keys.get(index).cloned())
+            .filter_map(|index| public.index_keys.get(index).map(ToString::to_string))
             .collect();
         keys.sort_unstable();
         (metadata, keys)
