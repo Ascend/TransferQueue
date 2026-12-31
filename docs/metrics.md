@@ -233,9 +233,9 @@ A common concern is whether consumed samples are being properly cleared from sto
 Compares the **actual sample count** (not request count) between production and consumption:
 
 - `rate(tq_controller_request_samples_total{op_type="NOTIFY_DATA_UPDATE"})` — samples produced/s
-- `rate(tq_controller_request_samples_total{op_type="CLEAR_META"})` — samples cleared/s
+- `rate(tq_controller_request_samples_total{op_type="FINISH_CLEAR"})` — samples cleared/s
 
-> **Why sample count, not request rate?** A single `CLEAR_META` request can batch-clear hundreds of samples. Comparing request rates would be misleading.
+A single `FINISH_CLEAR` can remove a whole partition. The counter includes only active rows actually removed. Field-only clears, unused reservations and repeated completions add zero.
 
 | Observation | Meaning |
 |-------------|---------|

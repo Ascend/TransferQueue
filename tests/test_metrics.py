@@ -227,11 +227,11 @@ class TestMeasureContextManager:
             with exporter.measure("GET_META"):
                 pass
         for _ in range(2):
-            with exporter.measure("CLEAR_PARTITION"):
+            with exporter.measure("FINISH_CLEAR"):
                 pass
 
         assert exporter.request_total.labels(op_type="GET_META")._value.get() == 3.0
-        assert exporter.request_total.labels(op_type="CLEAR_PARTITION")._value.get() == 2.0
+        assert exporter.request_total.labels(op_type="FINISH_CLEAR")._value.get() == 2.0
 
 
 # ---------------------------------------------------------------------------

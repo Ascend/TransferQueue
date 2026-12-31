@@ -561,109 +561,54 @@ class AsyncTransferQueueClient:
 
         return results
 
-    @_finish_before_cancelling
-    async def async_clear_partition(self, partition_id: str):
-        """Remove a partition's payloads and controller metadata.
+    async def async_clear_partition(self, partition_id: str) -> None:
+        """Remove a partition's payloads and metadata. A missing partition is a no-op."""
+        await self._clear(
+            ZMQRequestType.MARK_CLEARING, ZMQRequestType.MARK_CLEARING_RESPONSE, {"partition_id": partition_id}
+        )
 
-        Rows are marked unready before their payloads and metadata are removed.
-        A missing partition is a no-op. Raise RuntimeError if clearing fails.
-        """
-        try:
-            self._require_storage_manager()
-
-            if not self._controller:
-                raise RuntimeError("No controller registered")
-
-            batches = await self._mark_clearing_in_controller(partition_id=partition_id)
-
-            if not batches:
-                logger.warning(
-                    f"[{self.client_id}]: Trying to clear a non-existent partition {partition_id}. "
-                    f"No action will be taken."
-                )
-                return
-
-            await self._clear_marked_data(batches)
-
-            # Release controller metadata and indexes
-            await self._clear_partition_in_controller(partition_id)
-
-            logger.debug(f"[{self.client_id}]: Clear operation for partition_id {partition_id} completed.")
-        except Exception as e:
-            raise RuntimeError(f"Error in clear operation: {str(e)}") from e
+    async def async_clear_samples(self, metadata: BatchMeta) -> None:
+        """Remove the specified samples, including their stored but unready fields."""
+        if metadata.size:
+            await self._clear(
+                ZMQRequestType.MARK_CLEARING,
+                ZMQRequestType.MARK_CLEARING_RESPONSE,
+                {"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids},
+            )
 
     @_finish_before_cancelling
-    async def async_clear_samples(self, metadata: BatchMeta):
-        """Remove the samples described by metadata from storage and the controller.
+    async def _clear(
+        self,
+        request_type: ZMQRequestType,
+        response_type: ZMQRequestType,
+        body: dict[str, Any],
+        *,
+        clear_fields: bool = False,
+    ) -> list[str]:
+        """Keep the marked indexes reserved until storage has finished deleting their payloads."""
+        self._require_storage_manager()
+        if not self._controller:
+            raise RuntimeError("No controller registered")
 
-        Rows are marked unready before their payloads and metadata are removed.
-        An empty batch is a no-op. Raise RuntimeError if clearing fails.
-        """
-        try:
-            self._require_storage_manager()
+        response = await self._request_controller(request_type, response_type, body)
+        clear_id = response.body["clear_id"]
+        # Returning the full reply would keep its batches alive in the shielded task's result.
+        keys: list[str] = response.body.get("keys", [])
+        if clear_id is None:
+            return keys
 
-            if metadata.size == 0:
-                logger.warning(f"[{self.client_id}]: Empty BatchMeta provided to clear_samples. No action taken.")
-                return
+        for metadata in response.body["metadata"]:
+            if clear_fields:
+                await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
+            elif metadata.field_names or not isinstance(self.storage_manager, KVStorageManager):
+                # SimpleStorage must remove the row even if it has no fields.
+                await self.storage_manager.clear_data(metadata)
 
-            if not self._controller:
-                raise RuntimeError("No controller registered")
-
-            # Mark as pending deletion so consumers cannot read stale data
-            batches = await self._mark_clearing_in_controller(metadata)
-
-            # Clear storage unit data
-            await self._clear_marked_data(batches)
-
-            # Release controller metadata and indexes
-            await self._clear_meta_in_controller(metadata)
-
-            logger.debug(f"[{self.client_id}]: Clear operation for batch {metadata} completed.")
-        except Exception as e:
-            raise RuntimeError(f"Error in clear_samples operation: {str(e)}") from e
-
-    async def _mark_clearing_in_controller(
-        self, metadata: BatchMeta | None = None, *, partition_id: str | None = None
-    ) -> list[BatchMeta]:
-        """Mark rows unready and return their stored fields, grouped by partition."""
-        body = (
-            {"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids}
-            if metadata is not None
-            else {"partition_id": partition_id}
-        )
-        response = await self._request_controller(
-            request_type=ZMQRequestType.MARK_CLEARING,
-            response_type=ZMQRequestType.MARK_CLEARING_RESPONSE,
-            body=body,
-        )
-        return response.body["metadata"]
-
-    async def _clear_marked_data(self, batches: list[BatchMeta]) -> None:
-        """Delete payloads using the controller's complete deletion metadata."""
-        for metadata in batches:
-            # Only the controller can confirm that a row has no stored fields.
-            # SimpleStorage must still remove its rows, even when they have no fields.
-            if not metadata.field_names and isinstance(self.storage_manager, KVStorageManager):
-                continue
-            await self.storage_manager.clear_data(metadata)
-
-    async def _clear_meta_in_controller(self, metadata: BatchMeta):
-        """Remove sample metadata from the controller; raise RuntimeError on failure."""
-
+        # An interrupted storage call must not make its indexes available to another key.
         await self._request_controller(
-            request_type=ZMQRequestType.CLEAR_META,
-            response_type=ZMQRequestType.CLEAR_META_RESPONSE,
-            body={"global_indexes": metadata.global_indexes, "partition_ids": metadata.partition_ids},
+            ZMQRequestType.FINISH_CLEAR, ZMQRequestType.FINISH_CLEAR_RESPONSE, {"clear_id": clear_id}
         )
-
-    async def _clear_partition_in_controller(self, partition_id):
-        """Remove a partition's controller metadata; raise RuntimeError on failure."""
-
-        await self._request_controller(
-            request_type=ZMQRequestType.CLEAR_PARTITION,
-            response_type=ZMQRequestType.CLEAR_PARTITION_RESPONSE,
-            body={"partition_id": partition_id},
-        )
+        return keys
 
     # ==================== Status Query API ====================
     async def async_get_consumption_status(
@@ -873,44 +818,22 @@ class AsyncTransferQueueClient:
         merge_plan = serial_utils.decode_field_schema(response_msg.body["merge_plan"])
         return response_msg.body["metadata"], merge_plan
 
-    @_finish_before_cancelling
     async def async_kv_clear_keys(self, keys: list[str] | str, partition_id: str) -> None:
         """Mark existing keys unready, then remove their payloads and metadata."""
-        keys = _normalize_kv_keys(keys)
-        try:
-            self._require_storage_manager()
-            response = await self._request_controller(
-                request_type=ZMQRequestType.KV_MARK_CLEARING,
-                response_type=ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
-                body={"keys": keys, "partition_id": partition_id},
-            )
-            batches = response.body["metadata"]
-            if batches:
-                [metadata] = batches
-                await self._clear_marked_data(batches)
-                await self._clear_meta_in_controller(metadata)
-        except Exception as e:
-            raise RuntimeError(f"Error in kv_clear operation: {e}") from e
-
-    @_finish_before_cancelling
-    async def async_kv_clear_fields(self, keys: list[str], partition_id: str, fields: list[str]) -> None:
-        """Clear fields of existing keys while keeping the keys, tags and consumption status.
-
-        The controller marks the fields as unproduced before storage deletes them, so no
-        reader sees a ready field whose value is gone.
-        """
-        metadata = await self._kv_clear_fields_in_controller(keys, partition_id, fields)
-        if metadata.size > 0:
-            await self.storage_manager.clear_data(metadata, fields=metadata.field_names)
-
-    async def _kv_clear_fields_in_controller(self, keys: list[str], partition_id: str, fields: list[str]) -> BatchMeta:
-        """Clear fields in the controller and return the cleared cells' metadata."""
-        response_msg = await self._request_controller(
-            request_type=ZMQRequestType.KV_CLEAR_FIELDS,
-            response_type=ZMQRequestType.KV_CLEAR_FIELDS_RESPONSE,
-            body={"keys": keys, "partition_id": partition_id, "fields": fields},
+        await self._clear(
+            ZMQRequestType.KV_MARK_CLEARING,
+            ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
+            {"keys": _normalize_kv_keys(keys), "partition_id": partition_id},
         )
-        return response_msg.body["metadata"]
+
+    async def async_kv_clear_fields(self, keys: list[str], partition_id: str, fields: list[str]) -> None:
+        """Clear fields of existing keys while keeping the keys, tags and consumption status."""
+        await self._clear(
+            ZMQRequestType.KV_MARK_CLEARING,
+            ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
+            {"keys": keys, "partition_id": partition_id, "fields": fields},
+            clear_fields=True,
+        )
 
     async def async_kv_retrieve_keys(
         self,
@@ -1087,22 +1010,13 @@ class AsyncTransferQueueClient:
             body={"global_indexes": global_indexes},
         )
 
-    @_finish_before_cancelling
     async def async_clear_unlinked_public(self, stale_keys: list[str] | None = None) -> list[str]:
-        """Delete unlinked public keys and return their names; see ``kv_clear_unlinked_public``."""
-        metadata, keys = await self._mark_unlinked_public_clearing(stale_keys)
-        if metadata.size > 0:
-            await self._clear_marked_data([metadata])
-            await self._clear_meta_in_controller(metadata)
-        return keys
-
-    async def _mark_unlinked_public_clearing(self, stale_keys: list[str] | None) -> tuple[BatchMeta, list[str]]:
-        response = await self._request_controller(
-            request_type=ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING,
-            response_type=ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE,
-            body={"stale_keys": stale_keys},
+        """Delete unlinked public keys and return their names. See ``kv_clear_unlinked_public``."""
+        return await self._clear(
+            ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING,
+            ZMQRequestType.MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE,
+            {"stale_keys": stale_keys},
         )
-        return response.body["metadata"], response.body["keys"]
 
     def close(self) -> None:
         """Close storage, pooled sockets, and the client's ZMQ context.

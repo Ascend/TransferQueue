@@ -50,17 +50,24 @@ impl Metrics {
             .buckets
             .partition_point(|&threshold| threshold < elapsed);
         stats.counts[bucket] += 1;
-        let record_samples = match request.request_type.as_str() {
-            "CLEAR_META" => reply.is_some(),
-            "NOTIFY_DATA_UPDATE" => {
-                matches!(reply, Some(Body::Fields(fields)) if field(fields, "success").and_then(Value::as_bool) == Some(true))
+        if let Some(Body::Fields(fields)) = reply {
+            match request.request_type.as_str() {
+                "FINISH_CLEAR" => {
+                    stats.samples += field(fields, "cleared_samples")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default();
+                }
+                "NOTIFY_DATA_UPDATE"
+                    if field(fields, "success").and_then(Value::as_bool) == Some(true) =>
+                {
+                    if let Some(indexes) =
+                        field(&request.body, "global_indexes").and_then(Value::as_array)
+                    {
+                        stats.samples += indexes.len() as u64;
+                    }
+                }
+                _ => {}
             }
-            _ => false,
-        };
-        if record_samples
-            && let Some(indexes) = field(&request.body, "global_indexes").and_then(Value::as_array)
-        {
-            stats.samples += indexes.len() as u64;
         }
     }
 }
@@ -275,15 +282,27 @@ mod tests {
             Some(0.5)
         );
 
-        state
+        let (_, marked) = state
             .execute(&req(
-                "CLEAR_META",
+                "MARK_CLEARING",
                 vec![
                     ("global_indexes".into(), Value::Array(vec![k1_idx.into()])),
                     ("partition_ids".into(), Value::Array(vec!["p_m".into()])),
                 ],
             ))
             .unwrap();
+        let Body::MetadataList(_, extra) = marked else {
+            panic!("expected marked rows")
+        };
+        let finish = req(
+            "FINISH_CLEAR",
+            vec![(
+                "clear_id".into(),
+                field(&extra, "clear_id").unwrap().clone(),
+            )],
+        );
+        state.execute(&finish).unwrap();
+        state.execute(&finish).unwrap();
         let after_clear = state.metrics_snapshot();
         assert_eq!(
             field(&after_clear, "global_index_reusable")
@@ -292,7 +311,7 @@ mod tests {
             Some(1)
         );
         let reqs = field(&after_clear, "requests").unwrap().as_map().unwrap();
-        let clear_stats = field(reqs, "CLEAR_META").unwrap().as_map().unwrap();
+        let clear_stats = field(reqs, "FINISH_CLEAR").unwrap().as_map().unwrap();
         assert_eq!(field(clear_stats, "samples").unwrap().as_u64(), Some(1));
         let unknown_stats = field(reqs, "UNKNOWN_RPC").unwrap().as_map().unwrap();
         assert_eq!(field(unknown_stats, "errors").unwrap().as_u64(), Some(1));

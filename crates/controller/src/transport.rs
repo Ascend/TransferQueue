@@ -274,7 +274,7 @@ fn execute_request(
                 Body::Fields(vec![("success".into(), true.into())]),
             ))
         }
-        "GET_META" | "CLEAR_PARTITION" if custom_sampler.is_some() => {
+        "GET_META" | "FINISH_CLEAR" if custom_sampler.is_some() => {
             let sampler = custom_sampler.as_deref().expect("checked is_some");
             execute_with_custom_sampler(state, sampler, metrics_enabled, request, raw_frames)
         }
@@ -296,7 +296,13 @@ fn execute_with_custom_sampler(
             Ok(None) => lock_state(state)?.apply(request),
             Err(err) => Err(err),
         },
-        "CLEAR_PARTITION" => execute_custom_clear_partition(state, sampler, &request.body),
+        "FINISH_CLEAR" => {
+            let (reply, partition) = lock_state(state)?.finish_clear(&request.body)?;
+            if let Some(name) = partition {
+                sampler.clear_cache(&name)?;
+            }
+            Ok(("FINISH_CLEAR_RESPONSE", reply))
+        }
         _ => unreachable!(),
     };
     if let Some(started) = started
@@ -309,25 +315,6 @@ fn execute_with_custom_sampler(
         );
     }
     result
-}
-
-fn execute_custom_clear_partition(
-    state: &Mutex<ControllerState>,
-    sampler: &dyn SamplerBackend,
-    body: &wire::Map,
-) -> std::result::Result<(&'static str, Body), String> {
-    let partition_id = wire::text(body, "partition_id")?;
-    if lock_state(state)?.has_partition(partition_id) {
-        sampler.clear_cache(partition_id)?;
-        lock_state(state)?.clear_partition(partition_id);
-    }
-    Ok((
-        "CLEAR_PARTITION_RESPONSE",
-        Body::Fields(vec![(
-            "message".into(),
-            "Clear partition operation completed".into(),
-        )]),
-    ))
 }
 
 fn execute_custom_fetch(
@@ -779,15 +766,35 @@ mod tests {
             "SAVE_CONTROLLER_CHECKPOINT_RESPONSE"
         );
 
-        let clear = request_frame(
-            "CLEAR_PARTITION",
+        let mark = request_frame(
+            "MARK_CLEARING",
             "c1",
             Value::Map(vec![("partition_id".into(), "p0".into())]),
         );
-        assert_eq!(
-            dispatch("ctrl", &state, &sampler, &metrics_enabled, &[clear]).kind,
-            "CLEAR_PARTITION_RESPONSE"
+        let reply = dispatch("ctrl", &state, &sampler, &metrics_enabled, &[mark]);
+        let Body::MetadataList(_, extra) = reply.body else {
+            panic!("expected marked rows")
+        };
+        let clear = request_frame(
+            "FINISH_CLEAR",
+            "c1",
+            Value::Map(vec![(
+                "clear_id".into(),
+                wire::field(&extra, "clear_id").unwrap().clone(),
+            )]),
         );
+        let frames = [clear];
+        for expected in [4, 0] {
+            let reply = dispatch("ctrl", &state, &sampler, &metrics_enabled, &frames);
+            assert_eq!(reply.kind, "FINISH_CLEAR_RESPONSE");
+            let Body::Fields(fields) = reply.body else {
+                panic!("expected completion")
+            };
+            assert_eq!(
+                wire::field(&fields, "cleared_samples"),
+                Some(&expected.into())
+            );
+        }
         assert_eq!(*mock.cleared.lock().unwrap(), vec!["p0".to_owned()]);
 
         let load = request_frame(

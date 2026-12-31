@@ -73,6 +73,9 @@ impl Bitmap {
 struct IndexAllocator {
     next: GlobalIndex,
     reusable: Vec<VecDeque<GlobalIndex>>,
+    // One owner per allocated row, plus one reference per outstanding storage clear.
+    #[serde(skip)]
+    refs: Vec<u16>,
 }
 
 impl IndexAllocator {
@@ -90,6 +93,7 @@ impl IndexAllocator {
             .expect("at least one storage unit");
         loads[unit] += 1;
         if let Some(index) = self.reusable[unit].pop_front() {
+            self.refs[index as usize] = 1;
             return index;
         }
         while self.next % units != unit as u64 {
@@ -98,12 +102,30 @@ impl IndexAllocator {
         }
         let index = self.next;
         self.next += 1;
+        self.refs.resize(index as usize, 0);
+        self.refs.push(1);
         index
     }
 
+    fn retain(&mut self, batches: &[BatchMeta]) -> StateResult<()> {
+        // Marking already deduplicated each partition. Check the whole request before incrementing.
+        let indexes = batches.iter().flat_map(|batch| &batch.indexes);
+        if indexes.clone().any(|&i| self.refs[i as usize] == u16::MAX) {
+            return Err("too many overlapping clears for one index".into());
+        }
+        for &i in indexes {
+            self.refs[i as usize] += 1;
+        }
+        Ok(())
+    }
+
     fn release(&mut self, index: GlobalIndex) {
-        let unit = (index % self.reusable.len() as u64) as usize;
-        self.reusable[unit].push_back(index);
+        let count = &mut self.refs[index as usize];
+        *count = count.checked_sub(1).expect("index must have a reference");
+        if *count == 0 {
+            let unit = (index % self.reusable.len() as u64) as usize;
+            self.reusable[unit].push_back(index);
+        }
     }
 }
 
@@ -267,6 +289,9 @@ impl FieldState {
 #[derive(Deserialize, Serialize)]
 struct PartitionState {
     created_at: f64,
+    // A clear issued before this partition existed can only target an earlier use of its name.
+    #[serde(skip)]
+    created_after_clear_id: u64,
     indexes: Vec<GlobalIndex>,
     seqs: Vec<u64>,
     next_seq: u64,
@@ -292,12 +317,13 @@ struct PartitionState {
 }
 
 impl PartitionState {
-    fn new(units: usize) -> Self {
+    fn new(units: usize, created_after_clear_id: u64) -> Self {
         Self {
             created_at: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs_f64(),
+            created_after_clear_id,
             indexes: Vec::new(),
             seqs: Vec::new(),
             next_seq: 0,
@@ -942,10 +968,25 @@ fn flag(fields: &Map, key: &str, default: bool) -> StateResult<bool> {
     })
 }
 
+enum ClearTarget {
+    Rows,
+    Fields,
+    Partition(String),
+}
+
+struct PendingClear {
+    target: ClearTarget,
+    indexes: Vec<(String, Vec<GlobalIndex>)>,
+}
+
 #[derive(Deserialize, Serialize)]
 pub(crate) struct ControllerState {
     partitions: IndexMap<String, PartitionState>,
     allocator: IndexAllocator,
+    #[serde(skip)]
+    next_clear_id: u64,
+    #[serde(skip)]
+    pending_clears: HashMap<u64, PendingClear>,
     preallocate: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) sampler_state: Option<serde_bytes::ByteBuf>,
@@ -960,7 +1001,10 @@ impl ControllerState {
             allocator: IndexAllocator {
                 next: 0,
                 reusable: vec![VecDeque::new(); units],
+                refs: Vec::new(),
             },
+            next_clear_id: 0,
+            pending_clears: HashMap::new(),
             preallocate,
             sampler_state: None,
             metrics: None,
@@ -1125,29 +1169,17 @@ impl ControllerState {
                 ))
             }
             "MARK_CLEARING" => {
-                let metadata = self.mark_clearing(body)?;
-                Ok(("MARK_CLEARING_RESPONSE", Body::MetadataList(metadata)))
-            }
-            "CLEAR_META" => {
-                self.clear_meta(body)?;
+                let batches = self.mark_clearing(body)?;
+                let target = match field(body, "partition_id") {
+                    Some(_) => ClearTarget::Partition(text(body, "partition_id")?.into()),
+                    None => ClearTarget::Rows,
+                };
                 Ok((
-                    "CLEAR_META_RESPONSE",
-                    Body::Fields(vec![(
-                        "message".into(),
-                        "Clear samples operation completed".into(),
-                    )]),
+                    "MARK_CLEARING_RESPONSE",
+                    self.begin_clear(batches, target, Vec::new())?,
                 ))
             }
-            "CLEAR_PARTITION" => {
-                self.clear_partition(text(body, "partition_id")?);
-                Ok((
-                    "CLEAR_PARTITION_RESPONSE",
-                    Body::Fields(vec![(
-                        "message".into(),
-                        "Clear partition operation completed".into(),
-                    )]),
-                ))
-            }
+            "FINISH_CLEAR" => Ok(("FINISH_CLEAR_RESPONSE", self.finish_clear(body)?.0)),
             "RESET_CONSUMPTION" => {
                 let name = text(body, "partition_id")?;
                 if let Some(partition) = self.partitions.get_mut(name) {
@@ -1225,14 +1257,18 @@ impl ControllerState {
                     ),
                 ))
             }
-            "KV_MARK_CLEARING" => Ok((
-                "KV_MARK_CLEARING_RESPONSE",
-                Body::MetadataList(self.kv_mark_clearing(body)?),
-            )),
-            "KV_CLEAR_FIELDS" => Ok((
-                "KV_CLEAR_FIELDS_RESPONSE",
-                Body::Metadata(self.kv_clear_fields(body)?, Vec::new()),
-            )),
+            "KV_MARK_CLEARING" => {
+                // Field-only clears keep the row owner; drop field metadata now and hold row refs until FINISH_CLEAR.
+                let (batches, target) = if field(body, "fields").is_some_and(|v| !v.is_nil()) {
+                    (vec![self.kv_clear_fields(body)?], ClearTarget::Fields)
+                } else {
+                    (self.kv_mark_clearing(body)?, ClearTarget::Rows)
+                };
+                Ok((
+                    "KV_MARK_CLEARING_RESPONSE",
+                    self.begin_clear(batches, target, Vec::new())?,
+                ))
+            }
             "VALIDATE_DUMP_SCHEMA" => {
                 self.validate_dump_schema(body)?;
                 Ok((
@@ -1260,7 +1296,11 @@ impl ControllerState {
                 let (metadata, keys) = self.mark_unlinked_public_clearing(body)?;
                 Ok((
                     "MARK_UNLINKED_PUBLIC_CLEARING_RESPONSE",
-                    Body::Metadata(metadata, vec![("keys".into(), Value::Array(keys))]),
+                    self.begin_clear(
+                        vec![metadata],
+                        ClearTarget::Rows,
+                        vec![("keys".into(), Value::Array(keys))],
+                    )?,
                 ))
             }
             "SAVE_CONTROLLER_CHECKPOINT" => {
@@ -1358,9 +1398,71 @@ impl ControllerState {
         Ok(batches)
     }
 
-    fn clear_meta(&mut self, body: &Map) -> StateResult<()> {
-        self.clear_meta_grouped(partition_indexes(body)?);
-        Ok(())
+    fn begin_clear(
+        &mut self,
+        mut batches: Vec<BatchMeta>,
+        target: ClearTarget,
+        mut extra: Map,
+    ) -> StateResult<Body> {
+        // An empty but existing partition still owns its sampler cache.
+        let clear_partition = matches!(
+            &target,
+            ClearTarget::Partition(name) if self.partitions.contains_key(name)
+        );
+        batches.retain(|batch| !batch.indexes.is_empty());
+        let id = if batches.is_empty() && !clear_partition {
+            Value::Nil
+        } else {
+            self.allocator.retain(&batches)?;
+            let indexes = batches
+                .iter()
+                .map(|batch| (batch.partition_id.clone(), batch.indexes.clone()))
+                .collect();
+            self.next_clear_id += 1;
+            self.pending_clears
+                .insert(self.next_clear_id, PendingClear { target, indexes });
+            self.next_clear_id.into()
+        };
+        extra.push(("clear_id".into(), id));
+        Ok(Body::MetadataList(batches, extra))
+    }
+
+    // Return the removed partition so a custom sampler can clear its cache outside the mutex.
+    pub(crate) fn finish_clear(&mut self, body: &Map) -> StateResult<(Body, Option<String>)> {
+        let id = field(body, "clear_id")
+            .and_then(Value::as_u64)
+            .ok_or("missing clear_id")?;
+        let mut cleared = 0;
+        let mut removed = None;
+        if let Some(pending) = self.pending_clears.remove(&id) {
+            match pending.target {
+                ClearTarget::Rows => {
+                    for (name, indexes) in &pending.indexes {
+                        cleared += self.clear_rows(name, indexes);
+                    }
+                }
+                ClearTarget::Partition(name) => {
+                    if let Some(partition) = self.partitions.get(&name)
+                        && id > partition.created_after_clear_id
+                    {
+                        cleared = partition.indexes.len() - partition.reserved.len();
+                        self.clear_partition(&name);
+                        removed = Some(name);
+                    }
+                }
+                ClearTarget::Fields => {}
+            }
+            // Other clears may have removed some owners. Always release the original marked set.
+            for (_, indexes) in pending.indexes {
+                for index in indexes {
+                    self.allocator.release(index);
+                }
+            }
+        }
+        Ok((
+            Body::Fields(vec![("cleared_samples".into(), cleared.into())]),
+            removed,
+        ))
     }
 
     pub(crate) fn clear_meta_rows(
@@ -1368,19 +1470,22 @@ impl ControllerState {
         indexes: &[GlobalIndex],
         partitions: &[String],
     ) -> StateResult<()> {
-        self.clear_meta_grouped(group_partition_indexes(indexes, partitions)?);
+        for (name, indexes) in group_partition_indexes(indexes, partitions)? {
+            self.clear_rows(name, &indexes);
+        }
         Ok(())
     }
 
-    fn clear_meta_grouped(&mut self, partitions: BTreeMap<&str, Vec<GlobalIndex>>) {
-        for (name, indexes) in partitions {
-            if name == PUBLIC_PARTITION {
-                self.unlink_public_rows(&indexes);
-            }
-            if let Some(partition) = self.partitions.get_mut(name) {
-                partition.clear_data(&indexes, &mut self.allocator);
-            }
+    fn clear_rows(&mut self, name: &str, indexes: &[GlobalIndex]) -> usize {
+        if name == PUBLIC_PARTITION {
+            self.unlink_public_rows(indexes);
         }
+        let Some(partition) = self.partitions.get_mut(name) else {
+            return 0;
+        };
+        let before = partition.indexes.len();
+        partition.clear_data(indexes, &mut self.allocator);
+        before - partition.indexes.len()
     }
 
     pub(crate) fn clear_partition(&mut self, name: &str) -> bool {
@@ -1484,7 +1589,7 @@ impl ControllerState {
         if self.partitions.contains_key(name) {
             return;
         }
-        let mut partition = PartitionState::new(self.allocator.reusable.len());
+        let mut partition = PartitionState::new(self.allocator.reusable.len(), self.next_clear_id);
         partition.reserve_rows(self.preallocate);
         for _ in 0..self.preallocate {
             let row = partition.add_row(&mut self.allocator);
@@ -1795,6 +1900,7 @@ mod tests {
         let mut allocator = IndexAllocator {
             next: 0,
             reusable: vec![VecDeque::new(); 3],
+            refs: Vec::new(),
         };
         // Unit 0 already holds two samples from another partition; new allocations steer to units 1 and 2.
         let mut loads = vec![2, 0, 0];
@@ -1817,8 +1923,9 @@ mod tests {
         let mut allocator = IndexAllocator {
             next: 1_000_000,
             reusable: vec![VecDeque::new(); 2],
+            refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(2);
+        let mut partition = PartitionState::new(2, 0);
 
         // Allocate 70 rows (spanning two 64-bit bitmap words) starting at a large sparse GlobalIndex.
         let rows = partition.insert(70, &mut allocator);
@@ -1871,8 +1978,9 @@ mod tests {
         let mut allocator = IndexAllocator {
             next: 0,
             reusable: vec![VecDeque::new(); 1],
+            refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(1);
+        let mut partition = PartitionState::new(1, 0);
         let rows = partition.insert(3, &mut allocator);
         let indexes = partition.indexes.clone();
 
@@ -2034,8 +2142,9 @@ mod tests {
         let mut allocator = IndexAllocator {
             next: 0,
             reusable: vec![VecDeque::new(); 1],
+            refs: Vec::new(),
         };
-        let mut partition = PartitionState::new(1);
+        let mut partition = PartitionState::new(1, 0);
         let rows = partition.insert(3, &mut allocator);
         let indexes = partition.indexes.clone();
 
