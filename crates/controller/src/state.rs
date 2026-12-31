@@ -1201,6 +1201,10 @@ impl ControllerState {
                     ),
                 ))
             }
+            "KV_MARK_CLEARING" => Ok((
+                "KV_MARK_CLEARING_RESPONSE",
+                Body::MetadataList(self.kv_mark_clearing(body)?),
+            )),
             "KV_CLEAR_FIELDS" => Ok((
                 "KV_CLEAR_FIELDS_RESPONSE",
                 Body::Metadata(self.kv_clear_fields(body)?, Vec::new()),

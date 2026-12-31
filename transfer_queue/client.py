@@ -62,6 +62,18 @@ def _status_tensor(raw: bytes, shape: tuple[int, ...]) -> torch.Tensor:
     return torch.frombuffer(bytearray(raw), dtype=torch.int8).reshape(shape)
 
 
+def _normalize_kv_keys(keys: list[str] | str) -> list[str]:
+    if isinstance(keys, str):
+        return [keys]
+    if not isinstance(keys, list):
+        raise TypeError("Only string or list of strings are allowed as `keys`.")
+    if not keys:
+        raise ValueError("Received an empty list as keys.")
+    if not all(isinstance(key, str) for key in keys):
+        raise TypeError("Not all elements in `keys` are strings.")
+    return keys
+
+
 def _finish_before_cancelling(operation):
     """Finish a clear operation before propagating the caller's cancellation."""
 
@@ -816,16 +828,7 @@ class AsyncTransferQueueClient:
             TypeError: If keys is neither a string nor a list of strings.
             ValueError: If keys is an empty list.
         """
-        if isinstance(keys, str):
-            keys = [keys]
-        elif isinstance(keys, list):
-            if len(keys) < 1:
-                raise ValueError("Received an empty list as keys.")
-            # validate all the elements are str
-            if not all(isinstance(k, str) for k in keys):
-                raise TypeError("Not all elements in `keys` are strings.")
-        else:
-            raise TypeError("Only string or list of strings are allowed as `keys`.")
+        keys = _normalize_kv_keys(keys)
 
         try:
             response_msg = await self._request_controller(
@@ -855,6 +858,25 @@ class AsyncTransferQueueClient:
         )
         merge_plan = serial_utils.decode_field_schema(response_msg.body["merge_plan"])
         return response_msg.body["metadata"], merge_plan
+
+    @_finish_before_cancelling
+    async def async_kv_clear_keys(self, keys: list[str] | str, partition_id: str) -> None:
+        """Mark existing keys unready, then remove their payloads and metadata."""
+        keys = _normalize_kv_keys(keys)
+        try:
+            self._require_storage_manager()
+            response = await self._request_controller(
+                request_type=ZMQRequestType.KV_MARK_CLEARING,
+                response_type=ZMQRequestType.KV_MARK_CLEARING_RESPONSE,
+                body={"keys": keys, "partition_id": partition_id},
+            )
+            batches = response.body["metadata"]
+            if batches:
+                [metadata] = batches
+                await self._clear_marked_data(batches)
+                await self._clear_meta_in_controller(metadata)
+        except Exception as e:
+            raise RuntimeError(f"Error in kv_clear operation: {e}") from e
 
     @_finish_before_cancelling
     async def async_kv_clear_fields(self, keys: list[str], partition_id: str, fields: list[str]) -> None:

@@ -308,6 +308,22 @@ impl ControllerState {
         Ok((metadata, merge_plan))
     }
 
+    pub(super) fn kv_mark_clearing(&mut self, body: &Map) -> StateResult<Vec<BatchMeta>> {
+        let name = text(body, "partition_id")?;
+        let keys = strings(body, "keys")?;
+        let Some(partition) = self.partitions.get(name) else {
+            return Ok(Vec::new());
+        };
+        let indexes: Vec<_> = keys
+            .into_iter()
+            .filter_map(|key| partition.keys.get(key).copied())
+            .collect();
+        if indexes.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.mark_clearing_grouped([(name, indexes)].into())
+    }
+
     pub(super) fn kv_clear_fields(&mut self, body: &Map) -> StateResult<BatchMeta> {
         let name = text(body, "partition_id")?;
         let keys = strings(body, "keys")?;
@@ -535,6 +551,45 @@ mod tests {
             true,
         );
         assert_eq!(ready_fields(&state, "p_kv", "k0"), strs(&["ids"]));
+    }
+
+    #[test]
+    fn kv_mark_clearing_marks_only_existing_keys_and_returns_stored_fields() {
+        let mut state = ControllerState::new(1, 0);
+        let request = Request {
+            request_type: "KV_MARK_CLEARING".into(),
+            sender_id: "test".into(),
+            body: vec![
+                ("partition_id".into(), "train".into()),
+                ("keys".into(), strs(&["b", "missing", "a", "b"])),
+            ],
+        };
+        assert!(state.kv_mark_clearing(&request.body).unwrap().is_empty());
+        assert!(state.list_partitions().is_empty());
+
+        state.register_keys("train", &["keep"]);
+        assert!(state.kv_mark_clearing(&request.body).unwrap().is_empty());
+        state.register_keys("train", &["a", "b"]);
+        for key in ["keep", "a", "b"] {
+            let index = state.partitions["train"].keys[key];
+            let fields = vec![(key.into(), tensor_schema("int64", &[1]))];
+            notify(&mut state, "train", index, fields, key != "b");
+        }
+        let ("KV_MARK_CLEARING_RESPONSE", Body::MetadataList(batches)) =
+            state.execute(&request).unwrap()
+        else {
+            panic!("expected deletion metadata");
+        };
+        assert_eq!(batches.len(), 1);
+        let partition = &state.partitions["train"];
+        assert_eq!(
+            batches[0].indexes,
+            [partition.keys["a"], partition.keys["b"]]
+        );
+        assert_eq!(batches[0].schema.len(), 2);
+        assert_eq!(ready_fields(&state, "train", "a"), strs(&[]));
+        assert_eq!(ready_fields(&state, "train", "keep"), strs(&["keep"]));
+        assert!(!partition.keys.contains_key("missing"));
     }
 
     #[test]
