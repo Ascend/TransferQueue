@@ -175,6 +175,19 @@ class TestBatchMetaColumnar:
         assert restored.extra_info == {"step": 42}
         assert restored.custom_meta == [{"score": 0.9}, {"score": 0.8}]
 
+    @pytest.mark.parametrize("validate", [True, False])
+    def test_concat_dense_chunks_with_different_shapes(self, validate):
+        first, second = self._make_batch(batch_size=3).chunk(2)
+        second.field_schema["field_a"]["shape"] = (5,)
+        second.field_schema["field_b"]["shape"] = [2]
+
+        result = BatchMeta.concat([first, second], validate=validate)
+
+        assert result.get_shapes("field_a") == [(2,), (2,), (5,)]
+        assert result.field_schema["field_a"]["is_nested"] is True
+        assert result.field_schema["field_a"]["shape"] is None
+        assert result.field_schema["field_b"] == first.field_schema["field_b"]
+
     def test_concat_extra_info_scalar_conflict_raises_value_error(self):
         """concat raises ValueError when scalar extra_info values conflict."""
         batch1 = BatchMeta(
